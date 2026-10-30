@@ -1,0 +1,6 @@
+build/
+cmake-build-*/
+.pixi/
+/hello_world.mp4
+__pycache__/
+*.py[cod]

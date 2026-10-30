@@ -1,0 +1,153 @@
+# Architecture and API boundaries
+
+**Status:** The public AV API now has separate typed VideoDecoder and
+VideoEncoder interfaces, callback output and asynchronous flush. Dataset uses
+owning Images for video and opaque Bytes for data. Codec registration and typed
+data serialization remain deferred. No Python/JavaScript bindings are being
+introduced. The current native builds pass 15/15 GCC 12 tests and 21/21
+GStreamer/NVIDIA tests. Prior browser checks predate the backend-owned frame
+change; updated Chromium and Firefox tests each passed 19 supported cases,
+skipping explicitly unsupported HEVC.
+
+## Source organization
+
+```text
+mpds-core/
+├── include/mpds/             # Public C++ APIs, organized by domain
+│   ├── codecs/
+│   ├── container/
+│   ├── datatypes/
+│   └── utils/
+├── src/
+│   ├── codecs/
+│   │   ├── av_common/        # Private shared codec lifecycle
+│   │   │   ├── codec.hpp
+│   │   │   └── codec.cpp
+│   │   ├── av_gstreamer/     # Native GStreamer backend
+│   │   │   └── codec.cpp
+│   │   └── av_webcodecs/      # WebAssembly-only WebCodecs backend
+│   │       ├── codec.cpp
+│   │       └── webcodecs.mjs  # Browser transport, not a binding
+│   ├── container/
+│   │   └── mp4.cpp
+│   ├── datatypes/
+│   │   ├── buffer.cpp
+│   │   ├── tensor.cpp
+│   │   └── image.cpp
+│   ├── utils/                # Fraction, IO, async primitives
+│   ├── metadata.cpp
+│   └── dataset.cpp
+├── tests/
+│   └── browser/              # Real browser runner + C++ WASM fixtures
+├── bindings/
+│   ├── js/                   # Deferred
+│   └── python/               # Deferred
+├── benchmarks/
+├── thirdparty/
+└── docs/
+    └── _internal/           # Engineering protocol and audit
+```
+
+The backend files own native/browser interactions. A single private
+`src/codecs/av_common/codec.{hpp,cpp}` pair owns the shared callback state machine,
+command ordering, flush barriers and cancellation. Private pipeline/host
+transport types are not installed. Packet representation conversions live in
+`container/mp4.cpp`; explicit CPU I420 packing lives in `datatypes/image.cpp`.
+There are no separate transport, factory or MP4 backend headers.
+
+`include/mpds` contains supported public APIs only. GPAC callback declarations
+and handles live directly in `mp4.cpp`. Dataset has no container constructor,
+track-registration hooks, test friendship or DatasetAccess layer. Tests use
+public create/open factories. Reference-test convenience code belongs in
+`tests/`; plain MP4 reference inputs are explicitly remuxed with an MPDS schema
+before Dataset reads. Deferred binding drafts are not an active consumer.
+
+## Responsibilities
+
+| Layer | Owns | Excludes |
+| --- | --- | --- |
+| `codecs` | Media encode/decode, backend/device selection, raw frame negotiation, asynchronous codec lifecycle; future data codecs | MP4 sample indexing and Dataset selection |
+| `container` | MP4 track IDs, samples, sample descriptions, timing/indexing, seeking, persistence | Feature serialization and codec policies |
+| `datatypes` | `Buffer`, `Tensor`, `Image`, device/plane/stride and value ownership | Format- or backend-specific behavior |
+| `Metadata` | Declarative MPDS schema and feature properties | Runtime encoder/device choice |
+| `Dataset` | MPDS metadata-driven feature resolution, asynchronous reads/writes, sparse coordinates, independent seeks, lifetime and errors | GStreamer, GPAC and codec-specific internals |
+
+**Native video frame layout:** A single VideoFrame type retains backend-owned
+frame storage until pixel access is requested. GStreamer retains GstSample and
+maps I420/NV12 planes on demand; WebCodecs retains transferred browser bytes and
+normalizes their layout on demand. Image describes pixel storage and strides,
+not color metadata. Color interpretation remains in the codecs. Native
+hardware-frame zero-copy and cross-backend interop are not yet implemented.
+
+A Dataset is an **MPDS dataset backed by MP4**. Generic MP4 inspection belongs
+to MP4Container. Dataset::open rejects files without MPDS metadata.
+
+## Codec and Dataset API
+
+`codecs/av_codec.hpp` contains VideoDecoder, VideoEncoder, their configuration,
+init callbacks, VideoFrame, EncodedVideoChunk and output metadata. It contains
+no mixed raw/encoded buffer, polling session, backend configuration, raw-input
+descriptor or capability query. EncodedVideoChunk uses Key/Delta and exact
+Fraction timestamps; optional decode_timestamp is an explicit native/container
+extension because WebCodecs does not expose DTS. MJPEG uses the native codec
+string `mjpeg`; H.264/HEVC/AV1 use RFC 6381 strings.
+
+Configure before decode/encode. Outputs and errors run on the caller-owned,
+asynchronous serial schedule. flush queues immediately and resolves after prior
+inputs and their output callbacks, retaining configuration. A decoder requires
+a key chunk after configure/flush. reset aborts queued work/flushes and returns
+to Unconfigured; close is final and idempotent. Backend errors close the codec.
+Queued callbacks from an old configuration are suppressed. Callback code may
+close or destroy its codec. The dispatcher must outlive the codec and pending
+operations. Calls on a codec must be serialized.
+
+GStreamer EOS is terminal, so reusable flush currently recreates its private
+pipeline before resolving. The shared implementation also recreates browser
+transports at that boundary. This cost has not been benchmarked. Reusable native flush and key requests have direct typed API coverage.
+Hardware resource/state transitions still require fresh validation.
+
+GStreamer caps/elements/CUDA contexts and typed factories are in
+`codecs/gstreamer.hpp`; browser factories are in `codecs/webcodecs.hpp`.
+GStreamer generic bitrate is rejected: pipeline property units differ by
+encoder, so use explicit typed backend properties. Browser encoding currently
+supports H.264, configured bitrate and floating-point framerate; other encoder
+families remain unsupported. MP4 sample-description/packet conversions are
+public container interoperability operations in `codecs/bitstream.hpp`.
+
+Dataset::create(path/FileIO, schema, schedule, encoder_factory) accepts a factory
+returning a configured VideoEncoder per video feature. Dataset::open accepts a
+VideoDecoder factory; Dataset configures decoders from persisted descriptions.
+Video rows carry Image, opaque data rows carry Bytes. No public packed-video
+byte compatibility path remains. Runtime backend choices do not enter metadata.
+Encoder output metadata supplies the decoder description; missing initial
+metadata or changed descriptions fail closed because MP4 renegotiation is not
+implemented. Dataset caches descriptions across chunks that omit metadata.
+
+Dataset constructs its container internally. Native callers can omit the serial
+schedule; WASM callers must supply one. Creation still blocks on initialization
+and must become asynchronous before browser event-loop creation is supported.
+Do not call the synchronous create factory on its own dispatcher thread.
+
+Each feature has its own exact Fraction clock. Construction only stores the
+components; numeric use validates, and component access reduces without mutable
+caches. Parsing validates external clocks immediately. Whole-row keys/types and
+clock representability are checked before submission; downstream failures after
+side effects make a writer unusable. Dimension/layout checks remain codec-owned.
+Concurrent reads/writes and a custom data-codec registry are future work.
+
+## Correctness gates for API changes
+
+- Preserve existing Python-created MPDS media, feature types, and
+  metadata semantics, but do not mechanically port PyAV stream hooks.
+- When typed data codecs are reintroduced, validate JSON, NPY and
+  ArrayCodec against independent fixtures; reject pickled/object NPY
+  arrays by default. Until then, retain their encoded bytes exactly.
+- Preflight a whole row's keys, values and timestamp representability
+  before submitting to codecs; fail closed after partial side effects.
+- Make sparse/multitrack seeking correct with independent keyframe
+  boundaries, B-frames, exact timestamps and delayed output.
+- Keep ownership valid beyond parser, codec, Dataset and device
+  lifetimes. Use real native/browser/hardware implementations for
+  codec validation; no fake WebCodecs backend.
+
+See [Development Plan R3](dev-plan-r3.md) for priorities and active work.

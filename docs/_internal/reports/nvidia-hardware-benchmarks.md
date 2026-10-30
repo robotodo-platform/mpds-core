@@ -1,0 +1,199 @@
+# NVIDIA hardware H.264 Dataset benchmarks and reset investigation
+
+**Updated:** 29 October 2026. **Hardware:** GeForce RTX 4060, NVIDIA driver
+610.57.04, GStreamer 1.28.8. All operations use the native MP4-backed
+`Dataset` API. Measurements use synthetic moving YUV420 video stored in a
+memory-backed MP4. These are exploratory **throughput** comparisons, not
+quality-/bitrate-matched encoder results.
+
+## Method
+
+- x264: `x264enc` speed-preset 1, GOP 16, B=0/B=2, I420 input. NVENC:
+  `nvh264enc` default preset, GOP 16, B=0/B=2, NV12 input. Both use
+  `h264parse`; encode times include first-frame startup, Dataset writes,
+  final encoder flush and MP4 close.
+- Software decode: `h264parse ! avdec_h264 ! videoconvert`, four FFmpeg
+  workers. Hardware: `h264parse ! nvh264dec ! cudadownload ! videoconvert`.
+  Both return **CPU I420** bytes. GPU upload/download, conversion, and
+  synchronization are part of the measured operation.
+- Compare decoder outputs on **the same encoded MP4**. A fresh Dataset/codec
+  session is created for each first-frame/sequential, random, and random-batch
+  workload; setup is excluded, while the first decode's lazy initialization
+  is counted. Use the same deterministic random request sequence.
+- 720p: 96 encoded frames and 48 random requests; 1080p: 64 frames and 32
+  requests. Each number is the median of **three serial Release executions**
+  with `G_DEBUG=fatal-criticals`; milliseconds per frame/read. Correctness
+  checks include buffer dimensions and a lossy-tolerant luma marker.
+
+## Encoding
+
+| Resolution / B-frames | x264 (ms/frame) | NVENC (ms/frame) | NVENC speedup | x264 KB/frame | NVENC KB/frame |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 720p, B=0 | 2.497 | 1.098 | 2.27× | 9.82 | 51.91 |
+| 720p, B=2 | 3.889 | 1.229 | 3.16× | 9.39 | 48.85 |
+| 1080p, B=2 | 8.985 | 2.629 | 3.42× | 8.84 | 67.75 |
+
+The GPU streams are around 5–8× larger. The encoder settings and quality
+levels are **not matched**: these are not compression-efficiency comparisons.
+
+## Decoding: direct input and matched source MP4
+
+| Encoded MP4 | Decoder | First frame (ms) | Steady sequential (ms/frame) | Random (ms/read) | Random batch (ms/frame) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 720p B=0 x264 | avdec | 4.351 | 0.333 | 4.089 | 1.009 |
+| | NVDEC | 15.740 | 1.306 | 10.234 | 3.058 |
+| 720p B=0 NVENC | avdec | 8.478 | 0.746 | 13.527 | 1.739 |
+| | NVDEC | 17.566 | 1.430 | 13.874 | 3.379 |
+| 720p B=2 x264 | avdec | 4.494 | 0.387 | 4.957 | 1.159 |
+| | NVDEC | 15.588 | 1.306 | 11.995 | 3.044 |
+| 720p B=2 NVENC | avdec | 28.363 | 2.251 | 47.391 | 5.255 |
+| | NVDEC | 19.038 | 1.413 | 14.653 | 3.439 |
+| 1080p B=2 x264 | avdec | 6.776 | 0.950 | 8.995 | 2.897 |
+| | NVDEC | 19.525 | 2.799 | 21.960 | 6.556 |
+| 1080p B=2 NVENC | avdec | 54.965 | 3.805 | 70.823 | 10.348 |
+| | NVDEC | 29.485 | 2.990 | 25.669 | 6.935 |
+
+For NVDEC, queued input was slightly faster on sequential/batch workloads
+but significantly slower for individual random seeks. Queued NVDEC B=2
+random-read medians were 35.407 ms (720p x264), 39.658 ms (720p NVENC),
+47.632 ms (1080p x264), and 54.964 ms (1080p NVENC). Direct mode was
+11.995, 14.653, 21.960 and 25.669 ms on the same respective streams.
+
+Overall, NVENC markedly improves encoding throughput. NVDEC is **not
+universally faster** than CPU decoding with CPU-resident I420 output. The
+relative decoding performance depends on the encoded bitstream and random
+versus sequential access; no GPU-resident or zero-copy output is measured.
+
+## NVDEC queued reset correctness: reproduced and fixed
+
+**Before fix:** Full-resolution and even a 320×180 Dataset benchmark
+reproduced a GStreamer critical assertion under `G_DEBUG=fatal-criticals`:
+
+```text
+gst_nv_decoder_negotiate: assertion 'input_state != nullptr' failed
+```
+
+A native GDB backtrace on the appsrc streaming thread placed the assertion
+inside `gst_nv_decoder_output_picture` while a new **stream-start** sticky
+event invoked `gst_h264_decoder_drain_output_queue`. The previous generation
+had asynchronously produced decoded pictures, but the queued pipeline's
+`NULL → PLAYING` restart had already invalidated its decoder input state.
+
+**Codec-layer fix:** Before the queued pipeline transitions to NULL, push
+`FLUSH_START` followed by `FLUSH_STOP` downstream from the source pad, then
+wait for the NULL transition and restart. This discards delayed decoder
+pictures before destroying the old state; no changes to Dataset, MP4Container,
+feature handlers, or decoder factory configuration are needed. The existing
+direct-mode in-place flush remains unchanged.
+
+**Validation after fix:** The 320×180 smoke test, 720p B=0/B=2, and 1080p
+B=2 full Dataset benchmarks all pass with `G_DEBUG=fatal-criticals`,
+including **three serial Release runs per full-resolution case** with zero
+GLib criticals/warnings. The opt-in NVIDIA queued/direct tests compare every
+I420 byte against an independent software decoder of the **same NVENC MP4**,
+including B=0/B=2, nonzero presentation origin, forward/backward/repeated
+seeks. The CUDA-free regression suite and selected ASan/UBSan tests also
+pass. A new opt-in CTest `mpds_nvidia_dataset_benchmark_smoke` enforces the
+formerly failing fatal-critical scenario.
+
+These checks establish correctness only for the tested RTX/GStreamer/software
+configurations. They do **not** establish Jetson V4L2/NVMM behavior or
+GPU-resident image-buffer semantics.
+
+## CUDA context and decoder lifetime
+
+GStreamer lifecycle traces for the short opt-in tests (two encoded streams,
+one NVENC and one NVDEC session per stream) showed:
+
+| Event | NVDEC queued | NVDEC direct |
+| --- | ---: | ---: |
+| New CUDA contexts, including encoder | 4 | 4 |
+| Decoder-object finalizations | 8 | 2 |
+| Decoder negotiation log lines | 32 (~8 cycles) | 8 (~2 cycles) |
+| GLib criticals | 0 | 0 |
+
+With no explicit context sharing, CUDA contexts are created **per codec
+session, not per seek**. The direct path avoids much of the decoder
+reinitialization on seeks. These events are not a direct measurement of GPU
+utilization.
+
+### Explicit GStreamer CUDA context sharing (verified)
+
+The AV backend now exposes `av::make_gstreamer_cuda_context(device_id)` and
+an optional `GStreamerPipeline::cuda_context` shared pointer. Independent
+encoder/decoder sessions can use the *same* GStreamer CUDA device context;
+its lifetime is tied to reference-counted session/configuration ownership,
+not to Dataset or feature handlers. There is no automatic global cache.
+The implementation uses GStreamer's supported `GstContext` propagation and
+is compiled only when its CUDA runtime library is found; the CUDA developer
+SDK is not required merely to use its opaque context API. The caller must
+choose an appropriate device for all sessions receiving the context.
+
+Across 320×180 smoke tests, GStreamer logged **one CUDA context creation**
+with sharing, instead of separate contexts for codec sessions. Both queued
+and direct NVIDIA Dataset tests pass byte-exact software H.264 comparison
+with and without sharing, including B=0/B=2 and independent seeks.
+
+Three-run Release medians for B=2, same Dataset MP4 workloads and request
+sequences, `G_DEBUG=fatal-criticals` on an RTX 4060:
+
+| Setup operation | 720p fresh | 720p shared | 1080p fresh | 1080p shared |
+| --- | ---: | ---: | ---: | ---: |
+| NVENC session | 71.64 ms | 0.34 ms | 73.93 ms | 0.31 ms |
+| NVDEC direct, NVENC MP4 | 76.18 ms | 1.56 ms | 79.13 ms | 1.41 ms |
+| NVDEC queued, NVENC MP4 | 74.45 ms | 1.39 ms | 77.70 ms | 1.34 ms |
+| Initial CUDA context (once) | — | 83.02 ms | — | 84.44 ms |
+
+The shared-mode setup figures **exclude the separately measured initial
+context creation**. For many independent sessions on one GPU this can
+amortize the initial ~84 ms cost; for a single session it may not help.
+The observed steady NVDEC and random-read latencies changed little:
+720p NVENC B=2 direct steady 1.397 → 1.411 ms/frame and random reads
+14.748 → 14.718 ms/read; 1080p steady 3.055 → 2.888 ms/frame and random
+25.551 → 25.378 ms/read (fresh → shared). Do not claim a per-frame
+throughput win from this optimization.
+
+Example of sharing an AV-layer context across custom GStreamer pipelines:
+
+```cpp
+auto cuda = mpds::av::make_gstreamer_cuda_context(0);
+mpds::av::GStreamerPipeline encoder = /* typed encoder configuration */;
+mpds::av::GStreamerPipeline decoder = /* typed decoder configuration */;
+encoder.cuda_context = cuda;
+decoder.cuda_context = cuda;
+```
+
+The current `CodecSession`/Dataset output remains CPU bytes. Native
+Jetson AGX Thor B=0 V4L2/NVMM encode/decode has subsequently been validated
+in [the Thor report](jetson-thor-hardware-validation.md). However, Thor
+V4L2 B-frame MP4 is affected by incorrect PTS/DTS despite actual B-slices;
+GPU-resident output and concurrent multi-device stress remain separate
+validation work. This feature does **not** create a new feature handler
+or Dataset codec-registration API.
+
+## Reproduction
+
+```sh
+# CUDA-capable desktop machine with the listed GStreamer elements:
+cmake -S . -B build/pixi -DMPDS_TEST_NVIDIA=ON
+cmake --build build/pixi --target mpds_gstreamer_tests mpds_nvidia_dataset_bench
+ctest --test-dir build/pixi -R 'mpds_nvidia' --output-on-failure
+
+# For measurements use an optimized build:
+cmake -S . -B build/bench -DCMAKE_BUILD_TYPE=Release -DMPDS_BUILD_BENCHMARKS=ON
+cmake --build build/bench --target mpds_nvidia_dataset_bench
+G_DEBUG=fatal-criticals ./build/bench/mpds_nvidia_dataset_bench 1280 720 96 48 2
+G_DEBUG=fatal-criticals ./build/bench/mpds_nvidia_dataset_bench 1920 1080 64 32 2
+G_DEBUG=fatal-criticals ./build/bench/mpds_nvidia_dataset_bench 1280 720 96 48 0
+
+# Compare fresh CUDA contexts with one explicitly shared AV context:
+MPDS_BENCH_SHARE_CUDA_CONTEXT=1 G_DEBUG=fatal-criticals \
+  ./build/bench/mpds_nvidia_dataset_bench 1280 720 96 48 2
+```
+
+**Next hardware work:** Validate Jetson Orin V4L2/NVMM separately, resolve
+the Thor B-frame presentation-timestamp issue, and test GPU-resident
+output and concurrent/multi-device context lifetime where supported.
+Explicit CUDA context sharing is opt-in and verified on RTX and Thor's
+CUDA codec path; it is not an NVMM/V4L2 sharing contract. Custom
+feature-handler and Dataset API design is a separate P1 gate.

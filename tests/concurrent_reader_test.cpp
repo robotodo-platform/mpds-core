@@ -1,0 +1,205 @@
+#include "mpds/container/mp4.hpp"
+#include "mpds/dataset.hpp"
+#include "test_executor.hpp"
+
+#include <atomic>
+#include <barrier>
+#include <cassert>
+#include <chrono>
+#include <cstdio>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <memory>
+#include <thread>
+#include <vector>
+
+static mpds::utils::Fraction N(std::int64_t nanoseconds) {
+    return mpds::utils::Fraction::nanoseconds(nanoseconds);
+}
+
+using namespace mpds;
+using namespace mpds::av;
+
+// Slow offset-based storage with no shared cursor and no lock around read_at().
+class SlowFile final : public utils::FileIO {
+  public:
+    explicit SlowFile(std::vector<std::uint8_t> bytes) : bytes_(std::move(bytes)) {}
+
+    std::uint64_t size() const override {
+        return bytes_.size();
+    }
+
+    std::size_t read_at(std::uint64_t offset, std::span<std::uint8_t> target) override {
+        if (delay_.load()) {
+            auto active = active_.fetch_add(1) + 1;
+            auto current = max_active_.load();
+            while (current < active && !max_active_.compare_exchange_weak(current, active)) {
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        auto n = std::size_t{0};
+        if (offset < bytes_.size()) {
+            n = std::min(target.size(), bytes_.size() - static_cast<std::size_t>(offset));
+            std::copy_n(bytes_.data() + offset, n, target.data());
+        }
+        bytes_read_.fetch_add(n);
+        if (delay_.load())
+            active_.fetch_sub(1);
+        return n;
+    }
+
+    void write_at(std::uint64_t, std::span<const std::uint8_t>) override {
+        throw std::logic_error("immutable file");
+    }
+
+    void truncate(std::uint64_t) override {
+        throw std::logic_error("immutable file");
+    }
+
+    void flush() override {}
+
+    void enable_delay() {
+        delay_ = true;
+    }
+
+    std::size_t bytes_read() const {
+        return bytes_read_;
+    }
+
+    unsigned max_parallel_reads() const {
+        return max_active_;
+    }
+
+  private:
+    const std::vector<std::uint8_t> bytes_;
+    std::atomic<bool> delay_{false};
+    std::atomic<unsigned> active_{0}, max_active_{0};
+    std::atomic<std::size_t> bytes_read_{0};
+};
+
+int main() {
+    std::ifstream file(std::string(MPDS_FIXTURE_DIR) + "/multi_codec.mp4", std::ios::binary);
+    assert(file.good());
+    auto io = std::make_shared<SlowFile>(
+        std::vector<std::uint8_t>(std::istreambuf_iterator<char>{file}, {}));
+    auto primary = std::make_shared<MP4Container>(io);
+    // Open-GOP AVC sync validation must inspect NAL headers only, not load
+    // every marked keyframe's entire compressed payload to build an index.
+    const auto before_sync = io->bytes_read();
+    assert(primary->find_sync_sample_index(1, 12) == 0);
+    assert(io->bytes_read() - before_sync < 1024);
+    constexpr int workers = 8;
+    // Multiple clients may request a fork simultaneously; the shared index is
+    // initialized exactly once and GPAC handles are created independently.
+    std::barrier fork_start(workers);
+    std::vector<std::shared_ptr<MP4Container>> raced_forks(workers);
+    std::atomic<bool> forks_ok{true};
+    std::vector<std::thread> fork_threads;
+    for (int i = 0; i < workers; ++i) {
+        fork_threads.emplace_back([&, i] {
+            try {
+                fork_start.arrive_and_wait();
+                raced_forks[i] = primary->fork_reader();
+            } catch (const std::exception& e) {
+                forks_ok = false;
+                std::cerr << "fork construction error: " << e.what() << "\n";
+            } catch (...) {
+                forks_ok = false;
+                std::cerr << "fork construction unknown error\n";
+            }
+        });
+    }
+    for (auto& t : fork_threads)
+        t.join();
+    assert(forks_ok);
+    auto first = raced_forks[0];
+    std::vector<std::shared_ptr<MP4Container>> readers;
+    for (int i = 0; i < workers; ++i)
+        readers.push_back(first->fork_reader());
+    assert(readers[0]->metadata("sample_todo") == primary->metadata("sample_todo"));
+    std::vector<std::vector<Sample>> expected(5);
+    for (std::size_t track = 0; track < 5; ++track)
+        for (std::size_t sample = 0; sample < primary->count(track); ++sample)
+            expected[track].push_back(primary->read_sample(track, sample));
+
+    // Timestamp, sync and metadata queries on forked readers do not touch remote data.
+    const auto before = io->bytes_read();
+    for (int i = 0; i < 100; ++i)
+        for (auto& reader : readers)
+            for (std::size_t track = 0; track < 5; ++track) {
+                assert(reader->count(track) == expected[track].size());
+                assert(reader
+                           ->find_sample_index(track, expected[track][0].timestamp,
+                                               MP4Container::SearchMode::Before)
+                           .has_value());
+                reader->find_sync_sample_index(track, 0);
+                reader->metadata("sample_todo");
+            }
+    assert(io->bytes_read() == before);
+
+    io->enable_delay();
+    std::atomic<bool> correct{true};
+    std::barrier start(workers);
+    std::vector<std::thread> threads;
+    for (int w = 0; w < workers; ++w) {
+        threads.emplace_back([&, w] {
+            try {
+                auto& reader = *readers[w];
+                start.arrive_and_wait();
+                for (int i = 0; i < 40; ++i) {
+                    const auto track = static_cast<std::size_t>((w + i) % 5);
+                    const auto sample =
+                        static_cast<std::size_t>((w + i * 3) % expected[track].size());
+                    const auto actual = reader.read_sample(track, sample);
+                    const auto& want = expected[track][sample];
+                    if (actual.payload != want.payload || actual.timestamp != want.timestamp ||
+                        actual.dts != want.dts || actual.keyframe != want.keyframe)
+                        correct = false;
+                }
+            } catch (...) {
+                correct = false;
+            }
+        });
+    }
+    for (auto& thread : threads)
+        thread.join();
+    assert(correct);
+    // Even with slow remote-like reads, no MPDS-wide I/O mutex serializes workers.
+    assert(io->max_parallel_reads() >= 2);
+
+    // Independent public Dataset readers share immutable FileIO, never a codec.
+    auto dataset_file = std::make_shared<mpds::utils::MemoryFile>();
+    {
+        auto writer = mpds::Dataset::create(
+            dataset_file,
+            mpds::Metadata::parse(
+                R"({"features":{"data":{"type":"application/octet-stream","time_base":"1/1000"}}})"));
+        for (std::size_t i = 0; i < expected[4].size(); ++i)
+            writer->write(mpds::Timestamp(i, 1000), {{"data", expected[4][i].payload}}).get();
+        writer->close().get();
+    }
+    std::vector<std::thread> dataset_workers;
+    for (int w = 0; w < workers; ++w) {
+        dataset_workers.emplace_back([&] {
+            try {
+                TestExecutor executor;
+                auto dataset = mpds::Dataset::open(dataset_file, executor.schedule());
+                for (std::size_t i = 0; i < expected[4].size(); ++i) {
+                    const auto row = dataset->read(mpds::Timestamp(i, 1000)).get();
+                    if (std::get<Bytes>(row.at("data")) != expected[4][i].payload)
+                        correct = false;
+                }
+                dataset->close().get();
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "concurrent Dataset reader failed: %s\n", e.what());
+                correct = false;
+            } catch (...) {
+                correct = false;
+            }
+        });
+    }
+    for (auto& thread : dataset_workers)
+        thread.join();
+    assert(correct);
+}

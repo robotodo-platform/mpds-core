@@ -1,0 +1,713 @@
+# Random-access video decoding: MPDS vs TorchCodec
+
+Profiled 28 October 2026 on an Intel i5-12400F (12 logical CPUs). MPDS uses
+GStreamer 1.28.8 with its FFmpeg 9.0.2 libavcodec plugin. TorchCodec 0.9.0
+uses the system FFmpeg 5 libavcodec in this environment. The measurements
+compare complete software-decoding paths, **not the same FFmpeg binary**.
+
+## Reproduction
+
+Build `mpds_dataset_bench` in Release mode. With TorchCodec and its matching
+PyTorch wheel installed, run the **single** comparison script:
+
+```sh
+build/torchcodec-venv/bin/python benchmarks/torchcodec_compare.py \
+  build/bench/mpds_dataset_bench --runs 5 --threads 1 --profile
+```
+
+The script exports the exact MP4 files and random indices from the MPDS
+benchmark, uses those same bytes in TorchCodec, and reports per-request wall
+time, process CPU time, and voluntary context switches. MPDS returns I420
+bytes; TorchCodec returns RGB tensors. Decoder construction is excluded.
+
+## Matched benchmark (five runs)
+
+64x64 H.264 at 25 fps, 96 frames, GOP length 12, 64 random requests per run.
+Values below are microseconds per requested frame, median over five runs:
+
+| Workload | MPDS Dataset | TorchCodec (one FFmpeg thread) |
+| --- | ---: | ---: |
+| B=0 sequential | 65.3 | 67.4 |
+| B=0 random | 1734.7 | 368.0 |
+| B=0 random batch | 91.4 | 86.0 |
+| B=2 sequential | 45.3 | 52.6 |
+| B=2 random | 1767.2 | 402.5 |
+| B=2 random batch | 65.8 | 81.5 |
+
+Across 320 random requests per B-frame configuration, per-request profiling
+showed the following medians and average context-switch counts:
+
+| B=2 random | MPDS (auto FFmpeg threads) | TorchCodec (one thread) |
+| --- | ---: | ---: |
+| Wall-time p50 | 2284 us | 367 us |
+| Process CPU-time p50 | 3654 us | 367 us |
+| Voluntary context switches per read (mean) | 109 | ~0 |
+
+This process-wide CPU counter includes GStreamer streaming and FFmpeg decoder
+workers. The profile itself adds measurement overhead; do not substitute these
+numbers for uninstrumented end-to-end latency.
+
+## Decoder-call counts: the principal finding
+
+We temporarily intercepted `avcodec_send_packet`, `avcodec_receive_frame`, and
+`avcodec_flush_buffers` through an external, **non-shipping** shared-library
+probe. For the same 64 random requests:
+
+| Video | MPDS submitted packets | TorchCodec submitted packets | MPDS produced frames | TorchCodec produced frames |
+| --- | ---: | ---: | ---: | ---: |
+| B=0 | 1622 | 401 | 1267 | 401 |
+| B=2 | 1666 | 518 | 1261 | 401 |
+
+MPDS includes 20 ms for already-queued decoder work to finish after the last
+query; TorchCodec is synchronous. The immediate MPDS counts were already 1614
+and 1660 packets, respectively. Thus the additional post-query work is small
+relative to the excess. TorchCodec B=2 also made 60 decoder flush calls, so
+its advantage is **not** simply fewer seeks.
+
+For a control experiment, the MPDS GStreamer decoder was restricted to **one**
+FFmpeg worker. Its B=2 counts were still 1310 submitted packets and 1236
+decoded frames, with ~1820 us process CPU-time p50 and ~27 voluntary context
+switches per read. Reducing threads substantially reduced CPU and scheduling
+overhead without eliminating over-decoding. The one-thread override was not
+retained as a default.
+
+### Why this happens
+
+In `Dataset::read_impl`, the loop drains available outputs then immediately
+submits the next MP4 packet whenever no target frame is ready. With an
+asynchronous GStreamer pipeline, the absence of output at this instant does
+**not** mean the decoder needs another input packet. Consequently Dataset can
+enqueue many packets beyond the target's dependencies. The decoder then
+processes speculative data, consuming CPU and causing contention across seeks.
+
+TorchCodec v0.9.0's `SingleStreamDecoder::decodeAVFrame()` is synchronous: it
+tries `receiveFrame` first, and calls `sendPacket` when `receiveFrame` returns
+`EAGAIN`. This naturally limits work to frames necessary for the target.
+
+GStreamer pad probes corroborate that the extra time is upstream of appsink:
+for B=2 random requests the first output after reset spent approximately
+954 us between submission and decoder input, 732 us from decoder input to
+output, and 77 us between reaching appsink and application drain. These are
+**instrumented per-buffer intervals**, not independently additive components
+of the total Dataset read latency.
+
+## Conclusions and next checks
+
+1. **Primary confirmed inefficiency:** excessive speculative packet feeding
+   and decoding relative to TorchCodec on the same random requests.
+2. **Amplifier:** GStreamer auto decoder threading raises process CPU use and
+   context switching. Configuring four frame-decoder workers improved small
+   benchmarks but caused an independent-fixture correctness failure; no
+   threading override is accepted without full validation.
+3. **Other measured cost:** resetting the retained GStreamer graph through
+   NULL/PLAYING takes around 0.5 ms; it remains relevant but is not the only
+   bottleneck.
+4. **Low-ROI optimization:** parser, conversion, and appsink-to-application
+   delivery are small compared with the input backlog and decoder delay.
+
+Next experiment: design an asynchronous, target-aware feeding strategy that
+increases input only when needed for decoder progress, while proving correct
+B-frame reordering and delayed output. A fixed `appsrc` queue cap of 4 or 16
+buffers already regressed random-read performance. Avoid committing to a new
+decoder backend or to higher GStreamer thread priority before testing a
+correct receive-driven coordination policy. The existing `CodecSession`
+boundary must continue owning codec behavior; Dataset owns MP4 seeking.
+
+## Quick causal check: packet pacing
+
+A temporary diagnostic inserted a configurable pause **after each compressed
+packet submission** in `Dataset::read_impl`. The same encoded B=2 workload
+and random queries were benchmarked three times for each setting, with a
+per-read count of Dataset-side packet submissions. None of this diagnostic
+code was retained.
+
+| Requested delay | Mean packets per random read | Median random-read time |
+| --- | ---: | ---: |
+| 0 us | 37.3 | 1807 us |
+| `std::this_thread::yield()` | 37.3 | 1796 us |
+| 10 us sleep | 21.6 | 2022 us |
+| 50 us sleep | 17.0 | 2327 us |
+| 100 us sleep | 16.8 | 3146 us |
+
+The pause **causally reduces speculative submissions**: a 50-us requested
+sleep cuts the packet count by approximately 54%. But it **increases**
+end-to-end latency. These requested sleeps are not guarantees of actual
+sleep duration, and the diagnostic logging adds overhead relative to the
+regular benchmark.
+
+This validates that MPDS submits packets before asynchronous decoding catches
+up. It **does not establish** that eliminating those submissions, by itself,
+would recover TorchCodec's latency: naïve pacing starves necessary decoder
+input. A future experiment must provide asynchronous input-demand feedback
+and check both packet counts and elapsed time without sleeping arbitrarily.
+
+## Input-consumption feedback experiment
+
+A second temporary experiment exposed a backend-neutral `input_ready()` check
+and installed GStreamer pad probes to signal when a submitted access unit
+reached either the `appsrc` source pad or the `avdec_h264` sink pad. Dataset
+would await a codec activity notification rather than submit while the
+configured number of access units were outstanding. This tested actual
+streaming-thread progress, instead of using timers or arbitrary sleeps.
+
+For the same B=2 Release benchmark, three-run medians (µs/random read):
+
+| Outstanding input window | Appsrc source feedback | Decoder sink feedback |
+| --- | ---: | ---: |
+| Unbounded (baseline) | 1777 | 1777 |
+| 1 | 2045 | 2096 |
+| 2 | 2019 | 2060 |
+| 4 | 2240 | 2002 |
+| 8 | 1977 | 1981 |
+| 16 | 1914 | 1920 |
+
+The tests passed with window size 1, including H.264 B-frame decoding and
+the Dataset benchmark smoke test, but both feedback locations consistently
+regressed end-to-end random seek. Sequential and batched reads were largely
+unchanged. These methods identify when GStreamer has **taken or passed a
+packet downstream**, not when FFmpeg's decoder needs another packet (`EAGAIN`).
+Waking Dataset on every consumed packet also adds scheduling overhead.
+
+**Decision:** discard both feedback implementations and the new virtual
+method; keep the original code and unrestricted stream feeding. Meaningful
+input demand must instead be established at the decoder's actual consumption
+boundary or from a target-aware decoding policy with safe B-frame lookahead.
+Do not infer demand from GStreamer pad-level consumption alone.
+
+## Hardware `perf` profiling (29 October 2026)
+
+Kernel profiling became available with `kernel.perf_event_paranoid=1`.
+`perf` 6.1.176 was unpacked **locally** into `build/perf-tools/` without changing
+the system installation. Temporary CPU profiling drivers and the sampled
+`perf.data` files are under that ignored build directory. No production code
+was modified by this investigation.
+
+The two drivers read the **same exported MP4 bytes** and exact same random
+frame indices used by `benchmarks/torchcodec_compare.py`. Each performs 64
+random Dataset / TorchCodec reads per iteration; repeated iterations provide
+enough samples. MPDS uses its normal `Dataset`, `MP4Container`, `CodecSession`
+and GStreamer pipeline. The TorchCodec driver uses `VideoDecoder` with
+`seek_mode="exact"` and `num_ffmpeg_threads=1`. Dataset output size and a
+lossy-tolerant luma marker, and TorchCodec timestamps, were checked.
+
+### CPU sampling
+
+`perf record -e cycles:u -F 499 --call-graph dwarf,8192` collected 9,181
+samples for the B=2 MPDS run (2,688 reads), and about 2,159 for TorchCodec
+(5,760 reads), with no lost samples reported. The profile is **CPU cycles**,
+not elapsed-time attribution; TorchCodec's profile also includes Python
+import/initialization. The decoder versions also differ (FFmpeg 9 in MPDS
+versus system FFmpeg 5 in TorchCodec).
+
+| CPU-cycle samples by module | MPDS B=0 | MPDS B=2 | TorchCodec B=0 | TorchCodec B=2 |
+| --- | ---: | ---: | ---: | ---: |
+| libavcodec | 16.9% | 18.5% | 42.9% | 50.7% |
+| libc | 35.8% | 35.9% | 10.7% | 11.9% |
+| GStreamer core | 20.1% | 19.0% | — | — |
+| GObject + GLib | 15.0% | 14.3% | — | — |
+| Python interpreter | — | — | 35.9% | 27.0% |
+
+MPDS's largest exclusive hotspots include `strcmp`, `malloc`, `free`,
+`gst_value_intersect`, `gst_value_compare_string`, and GObject value/type
+handling. The sampled call chains show these operations under
+`gst_caps_intersect_full`, `gst_pad_peer_query_caps`,
+`gst_h264_parse_update_src_caps`, `gst_ffmpegviddec_handle_frame`, and
+`gst_app_src_negotiate`. This implicates **caps negotiation and pipeline
+coordination**, not only H.264 frame computation. It does not by itself
+identify the exact number of renegotiations per seek.
+
+### Performance counters (B=2, 2,048 random requests per process)
+
+`perf stat -r 2 -e task-clock,cycles,instructions,context-switches,cpu-migrations`
+reported:
+
+| Measurement | MPDS | TorchCodec |
+| --- | ---: | ---: |
+| Wall time | 4.14 s | 2.50 s |
+| Process task-clock | 7.19 s | 2.47 s |
+| Hardware CPU cycles | 27.67 billion | 9.82 billion |
+| Voluntary + involuntary context switches | 218,466 | 58 |
+
+These are **whole-process counters** including setup and destruction; the
+TorchCodec numbers include Python imports, so they should not be treated as
+per-read steady-state ratios. They are consistent with earlier per-request
+measurements of substantial MPDS thread scheduling and CPU overhead.
+
+### Controlled pipeline ablation (B=2, 1,024 reads per run)
+
+Three-run `perf stat` measurements on a temporary, independent C++ driver.
+The original Dataset and codec implementations were unchanged. The H.264
+decoder naturally produces the expected 8-bit I420 output for **this**
+fixture; none of the following variants was adopted as a general-purpose
+decoder default.
+
+| GStreamer processing chain | Wall time per read | Instructions per 1,024 reads |
+| --- | ---: | ---: |
+| `h264parse → avdec_h264 → videoconvert → I420 capsfilter` | 2,000 µs | 20.91 billion |
+| `h264parse → avdec_h264 → I420 capsfilter` | **1,431 µs** | **14.16 billion** |
+| `h264parse → avdec_h264 → videoconvert` | 2,522 µs | 27.55 billion |
+| `h264parse → avdec_h264` | 1,405 µs | 14.11 billion |
+
+Omitting `videoconvert` while retaining the enforced I420 output improved
+end-to-end random-read latency **28%**, despite no changes to Dataset packet
+feeding or GStreamer reset. This establishes that redundant format-conversion
+insertion and its negotiation overhead have a substantial causal cost.
+
+An additional control omitted `videoconvert` and limited `avdec_h264` to one
+worker: **1,364 µs/read**, 6.24 billion CPU cycles and 28,570 context
+switches per 1,024 reads, compared with 1,431 µs/read, 11.50 billion cycles
+and 110,154 switches with automatic decoder threading. Threading affects CPU
+and scheduling markedly, but little of the remaining wall-clock latency.
+
+**Revised conclusion:** surplus packet submissions are real but have not been
+proven to cause the main latency gap. Native CPU sampling points to GStreamer
+caps/value negotiation and allocation, and ablation confirms an unnecessary
+`videoconvert` stage is costly for these I420 fixtures. Even without that
+stage and with one decoder worker, ~1.36 ms/read remains; examine reset and
+first-frame startup on the critical path next, rather than assume backpressure
+will fix it. Removing conversion globally would be incorrect for codecs or
+pixel formats where conversion is necessary.
+
+## Reset-to-first-output and minimal GStreamer graph (29 October 2026)
+
+Temporary pad probes during Dataset random reads measured the initial
+`PLAYING → NULL → PLAYING` reset and first packet/frame transitions. The
+`set_state(NULL)` call took approximately 0.1–0.4 ms, the subsequent
+`set_state(PLAYING)` call around 0.04–0.07 ms; first packet submission to
+the `appsrc` output pad around 0.3 ms, and first submission to the decoder
+sink around 0.9–1.0 ms. Decoder output can be reordered relative to the
+first input packet, so those intervals do not represent per-packet compute
+time. All diagnostic hooks were removed after the experiment.
+
+Two reset shortcuts were tested and **rejected**:
+
+- Resetting only to `READY` (instead of `NULL`) caused a missing requested
+  frame in the Dataset benchmark. The existing reset semantics are necessary
+  until a correct alternative is demonstrated.
+- Skipping baseline source-caps installation in `rewind` passed the smoke
+  test, but five-run Release median individual-random latency was unchanged:
+  B=0 1702→1691 µs; B=2 1725→1730 µs.
+
+The benchmark's original GStreamer decoder graph contains
+`appsrc → h264parse → avdec_h264 → videoconvert → I420 capsfilter → appsink`.
+An independent, temporary Dataset driver then tested whether the container's
+AVC-aligned access units and codec extradata allow the decoder to be fed
+without `h264parse`. The following graphs all passed 64×64 H.264 B=2
+random-frame checks (96 frames, GOP 12), with decoded output size and luma
+marker verification:
+
+| Intermediate GStreamer elements | Wall time/read | CPU instructions per 1,024 reads |
+| --- | ---: | ---: |
+| `h264parse → avdec_h264 → videoconvert → I420 capsfilter` | 2002 µs | 20.88 billion |
+| `h264parse → avdec_h264 → I420 capsfilter` | 1420 µs | 14.13 billion |
+| `avdec_h264 → I420 capsfilter` | **1347 µs** | **13.23 billion** |
+| `avdec_h264` (no output filter) | **1336 µs** | **13.13 billion** |
+
+Results are three-run `perf stat` means and compare the **same MP4 and
+random indices** with the same Dataset API. This demonstrates that the
+existing input bitstream can be fed directly to `avdec_h264` for the tested
+file; it does **not** establish that parsers or converters can be omitted for
+other codecs, raw NAL formats, or hardware decoders. An output capsfilter
+remains useful when the output pixel format must be guaranteed.
+
+Encoder-side evaluation also removed `h264parse`, using
+`appsrc → x264enc → AVC/AU capsfilter → appsink`. The smoke and full
+Dataset encoding/decoding benchmarks passed. FFprobe verified H.264 Main,
+YUV420P, B=2, and 42 bytes of extradata in the produced MP4. Encoding
+throughput did not improve materially. This is a potential simplification
+for the specific x264 AVC case, but encoder bitstream requirements must be
+validated before broad adoption.
+
+**Architecture:** Even the minimal graph retains GStreamer input/output
+delivery (`appsrc`, `appsink`), pad negotiation, events, and state handling.
+Using `GstBin` instead of `GstPipeline`, or linking standalone elements
+manually, does not make those requirements disappear and introduces lifecycle
+work. Avoid replacing the codec backend merely to remove a container object;
+prefer eliminating proven-unnecessary processing elements first.
+
+## Retained benchmark configuration: minimal AVC decoder (29 October 2026)
+
+Based on the native `perf` sampling and controlled graph ablations above,
+`benchmarks/dataset_bench.cpp` now uses the **codec-specific** graph
+`appsrc → avdec_h264 → I420 capsfilter → appsink` for the MP4 AVC test
+streams. This is a configuration change in the public Dataset benchmark, not
+a generic change to `GStreamerCodecBackend`. Other codec or bitstream
+configurations retain control over required parsers and converters.
+
+`tests/gstreamer_test.cpp` now runs a separate minimal AVC configuration
+through both the MP4 decoder bridge and Dataset reads. Its coverage includes
+0/2 B-frames, negative initial DTS, nonzero frame origins, independently
+seeking H.264 tracks with mismatched GOP boundaries, and the existing AVC
+MP4 fixture. This catches incorrect shortcut assumptions without changing
+the general decoding pipeline used by other tests.
+
+Five-run Release comparison using the existing **single**
+`benchmarks/torchcodec_compare.py` script, same MP4 bytes and exact random
+indices, with TorchCodec 0.9.0 configured for one FFmpeg worker:
+
+| Workload | MPDS original (µs/frame) | MPDS minimal AVC (µs/frame) | TorchCodec (µs/frame) |
+| --- | ---: | ---: | ---: |
+| B=0 sequential | 64.3 | **55.9** | 67.2 |
+| B=0 random | 1740.8 | **1106.3** | 374.4 |
+| B=0 random batch | 91.1 | **87.5** | 83.9 |
+| B=2 sequential | 45.1 | **43.2** | 53.2 |
+| B=2 random | 1785.2 | **1122.4** | 395.9 |
+| B=2 random batch | 67.9 | **62.4** | 82.3 |
+
+Original figures come from a preceding three-run comparison; optimized
+figures from five runs. The gain is approximately **36–37%** on individual
+random reads, reducing the B=2 TorchCodec gap from ~4.5× to **2.84×**.
+Both decoders remain competitive on sequential and batched workloads.
+
+Validation: all 14 Debug CTest targets passed and the three selected
+ASan/UBSan targets passed with leak detection disabled. The remaining
+~1.12 ms B=2 random-read latency is not yet attributable to one operation;
+continue profiling the reset/first-output and GStreamer scheduling paths,
+rather than changing packet feed logic without critical-path evidence.
+
+## Profile-driven decoder-thread configuration (29 October 2026)
+
+After minimizing the AVC graph, profiling the **first frame after reset**
+showed that decoder worker count is a major driver of startup latency.
+`strace -f -c -e clone3` found **2,163 thread-creation syscalls** for the
+default automatic-threading full Dataset benchmark, **373 with two workers**,
+and **731 with four workers**. The GStreamer streaming task alone does not
+account for these differences; a shared GStreamer task pool failed to reduce
+the `clone3` count at all (2,163 with or without the pool).
+
+With the minimal AVC graph, 159 instrumented reset-to-first-output events
+showed these medians (microseconds; first packet and output are not
+necessarily the same presentation frame due to reordering):
+
+| Reset/first-output stage | Auto FFmpeg threads | 4 threads |
+| --- | ---: | ---: |
+| `set_state(NULL)` + wait | 423 | 209 |
+| Restart to `PLAYING` | 25 | 23 |
+| First packet submission to decoder input | 324 | 113 |
+| First packet submission to first Dataset drain | 821 | 404 |
+
+These are temporary, instrumented measurements; the probes were removed.
+An attempted *flushing seek* with an `appsrc` seek-data callback reduced
+reset time from hundreds of microseconds to tens, but shifted the delay to
+input delivery. Five-run medians changed B=2 random reads from 1304 to
+1298 microseconds (no useful improvement). No seek/reset changes were retained.
+
+The existing `benchmarks/dataset_bench.cpp` now sets `avdec_h264.max-threads`
+to **4** for the synthetic MP4 AVC benchmark. This is a **benchmark fixture
+configuration only**, not a global codec default: the best count depends on
+CPU topology, resolution, simultaneous tracks and power constraints.
+`MPDS_BENCH_DECODER_THREADS=0` selects FFmpeg automatic threading; the
+environment variable can override the profiled count on an embedded target.
+
+Seven paired, uncontended Release runs of the identical Dataset workload:
+
+| Workload | Auto threading (µs/frame) | 4 workers (µs/frame) | Improvement |
+| --- | ---: | ---: | ---: |
+| H.264 B=0 random | 1098.5 | 710.3 | 35.3% |
+| H.264 B=2 random | 1124.8 | 721.7 | 35.8% |
+| H.264 B=2 sequential | 44.6 | 26.4 | 40.8% |
+| H.264 B=2 random batch | 62.7 | 44.5 | 29.1% |
+| Mixed H.264+JSON B=2 random | 1127.3 | 722.8 | 35.9% |
+
+For the original comparison with TorchCodec using **one** FFmpeg worker,
+seven runs gave MPDS B=2 random **716.6 µs** and TorchCodec **394.2 µs**
+(1.82×). Comparisons with TorchCodec at four workers should be made separately:
+with other stress jobs sharing the CPU, five runs gave MPDS B=2 random 854.7
+µs and TorchCodec 394.6 µs. Do not treat that contended run as the final
+uncontended ratio.
+
+The **uncontended, matched-thread** final comparison is reproducible with:
+
+```sh
+build/torchcodec-venv/bin/python benchmarks/torchcodec_compare.py \
+    build/bench/mpds_dataset_bench --runs 5 --mpds-threads 4 --threads 4
+```
+
+| Workload | MPDS 4 workers (µs/frame) | TorchCodec 4 workers (µs/frame) |
+| --- | ---: | ---: |
+| B=0 sequential | 41.1 | 28.0 |
+| B=0 random | 721.9 | 291.4 |
+| B=0 random batch | 55.6 | 53.5 |
+| B=2 sequential | 27.9 | 25.3 |
+| B=2 random | **723.6** | **325.3** |
+| B=2 random batch | **43.4** | **56.3** |
+
+At matched worker counts, the isolated B=2 random-read gap is **2.22×**.
+This compares different FFmpeg versions and output formats (MPDS I420,
+TorchCodec RGB), so it remains an end-to-end implementation comparison,
+not a controlled comparison of identical underlying codec libraries.
+
+Correctness: the optimized four-worker configuration passed the independent
+MP4 fixture, B-frame and offset-origin Dataset reads, mismatched-GOP
+two-track seeks, and 50 consecutive GStreamer test-suite runs. Three
+ASan/UBSan targets passed. The general decoder pipeline remains unmodified,
+and the default outside the benchmark does not force four workers.
+
+### Non-P0: hardware decoder/context reuse on Jetson Orin
+
+**Feasibility: plausible, but platform-specific and not yet benchmarked on
+Jetson.** It is important to distinguish hardware *device context reuse*
+from hardware *decoder object reuse*. TorchCodec v0.9.0 implements both:
+
+1. `CudaDeviceInterface.cpp` caches FFmpeg `AVHWDeviceContext` references per
+   GPU across decoder instances (`getHardwareDeviceContext`), and attaches a
+   reference to each new codec context before `avcodec_open2`. Newer FFmpeg
+   versions can use an existing current CUDA context rather than creating one.
+2. `BetaCudaDeviceInterface.cpp` and `NVDECCache.{h,cpp}` cache complete
+   `CUvideodecoder` NVDEC handles across stream instances, keyed by codec,
+   coded size, chroma format, bit depth, and decode-surface count. The local
+   v0.9.0 source has a default maximum of 20 cached decoders per GPU. Reuse
+   calls `flush()` and unmaps outstanding frames before returning a decoder
+   to the cache. The CUDA context and decoder-handle caches solve different
+   problems.
+
+On **Jetson Orin**, NVIDIA's documented `nvv4l2decoder` GStreamer element
+uses the V4L2/NVMM hardware decode path. It is **not** interchangeable with
+TorchCodec's FFmpeg/CUDA `AVHWDeviceContext` or desktop CUVID decoder handle.
+GStreamer's allocator, buffer pools, memory features and hardware-decoder
+state must be handled through the element/plugin's supported API. The local
+x86_64 workstation has the generic `nvh264dec` plugin but not Jetson's
+`nvv4l2decoder`, so it cannot validate Orin-specific lifecycle or latency.
+For GStreamer CUDA-aware elements, **device-context sharing is already
+supported** via the GStreamer `GstContext` mechanism: a `GstCudaContext`
+can be wrapped or created once and propagated using
+`gst_context_new_cuda_context()` and `gst_element_set_context()`. This is
+the low-code equivalent of sharing a CUDA device context on compatible
+elements, but it does **not** guarantee reuse of an NVDEC decoder instance,
+nor that Jetson's V4L2 plugin will consume a CUDA `GstContext`.
+
+The existing `CodecSession` already persists across random reads, retaining
+the GStreamer graph. But the `NULL → PLAYING` reset may release hardware
+decoder resources even though element objects survive. Verify this **on the
+target** by profiling hardware decoder init/teardown, V4L2 ioctls, allocation
+and time to first output. Do not infer retained hardware state from graph
+identity alone. In-place flushing seeks might retain hardware handles, but
+the earlier simplistic flushing seek did not improve software random reads;
+a genuinely correct hardware-aware seek needs proper source repositioning,
+segment/discontinuity delivery, and B-frame/DPB reset semantics.
+
+The current frame output is another boundary: GStreamer `appsink` samples
+are mapped and copied into `MediaBuffer::Bytes`, a CPU-owned vector. `Buffer`
+already supports an opaque device-tagged, reference-counted allocation, but
+the AV `MediaBuffer` contract does **not** yet transport such an allocation,
+the output frame's planes/strides, or synchronization and ownership metadata.
+Using NVMM/CUDA decoding with this path may incur device-to-host copies or
+fail to map the memory. Before promising zero-copy tensors, review **AV-level**
+output types and lifetime contracts; do not introduce GStreamer or NVMM
+details into `Dataset`. Do not blindly remove parsing or disable the decoded
+picture buffer: NVIDIA documents `disable-dpb` only for streams **without**
+B-frames.
+
+**Suggested priority and bounded investigation:**
+
+1. **P2 measurement:** On a Jetson Orin, benchmark `nvv4l2decoder` on Dataset
+   reads with separate initialization, reset, first-output, sequential,
+   random and batch costs; record codec/format, CPU vs NVMM output, memory
+   transfers, power, and multitrack concurrency. Confirm whether each reset
+   tears down the V4L2/NVDEC session. Compare against a persistent session
+   with a supported flushing seek only if correctness can be established.
+2. **P2 design choice:** If retaining an active hardware session is safe and
+   significantly faster, prefer that to a new cache. If hardware teardown
+   remains necessary but recreation dominates time, investigate a bounded,
+   per-device pool **only through supported plugin/element lifecycles**,
+   keyed by codec, dimensions, chroma/bit depth and surface configuration.
+   Explicitly bound idle GPU memory, support eviction, driver reset and EOS,
+   and never reuse a decoder while an output surface is still owned by a
+   caller. Avoid a generic cache abstraction without a measured need.
+3. **Separate zero-copy evaluation:** If the goal is CUDA/Jetson tensor
+   throughput, benchmark CPU copies versus NVMM-backed output before
+   changing the AV frame interface. This may have higher ROI than cross-stream
+   decoder caching for long-lived Dataset sessions.
+
+**Decision:** Do not implement hardware caches now. The current hardware
+context/decoder semantics depend on the Jetson plugin and cannot be validated
+on the workstation. Do not alter `CodecSession` or `Dataset` for speculative
+hardware requirements. Revisit after profiling on Jetson establishes the
+dominant hardware-specific costs and a clean AV-layer contract.
+
+## Confirmed worker-recreation root cause and fix (29 October 2026)
+
+After adding the direct-input decoder path, the full Dataset benchmark still
+showed 53 process-wide `clone3` calls versus 731 with four workers and the
+original queued-input graph. **Whole-benchmark counts include encoder
+initialization and multiple decoder sessions, not only seeks.** A trace
+using the exported B=2 MP4 and exactly the same 64 random indices marked
+each read sequence using `strace -f -tt -e clone,clone3,write`.
+
+Before this fix, four-worker FFmpeg decoding created around 162–165 threads
+during *each* 64-read sequence even when `appsrc` had been eliminated. An
+FFmpeg interposer observed **one `avcodec_open2()` call but ~120
+`avcodec_flush_buffers()` calls** for 64 reads: the decoder was not being
+reopened, but redundant CAPS renegotiation on every flush caused its
+threaded decoding state to be reinitialized.
+
+The codec-layer fix retains the last `sync_caps` and sends a new CAPS event
+only when codec parameters actually differ (`gst_caps_is_equal`). On an
+ordinary seek the direct path sends flushing events and a new segment,
+without re-emitting identical CAPS or stream-start. The queued `appsrc`
+mode remains unchanged for pipelines that require it.
+
+| Isolated four-worker H.264 B=2 run | Thread creations during 64 random reads |
+| --- | ---: |
+| Previous queued-input path | 165, 163, 163 in three runs |
+| Previous direct-input path, redundant CAPS | 165, 162, 162 |
+| **Fixed direct-input path, first pass in a new decoder session** | **4 initial workers** |
+| **Fixed direct-input path, second 64-read pass in same session** | **0** |
+| TorchCodec, four FFmpeg workers after construction | 0 |
+
+Thus the fixed path achieves **zero new threads per seek after decoder
+initialization** while retaining four-way decoding. One-worker decoding also
+avoided repeated thread creation, but in paired Release runs was ~49% slower
+on B=2 random reads and ~87% slower on B=2 random batches than four workers.
+
+A regression test now alternates a **single direct-input decoder** between
+two AVC streams with different codec extradata (with and without B-frames),
+flushing and reconfiguring between streams. It validates frame counts,
+presentation times, buffer sizes, and pixel markers to ensure necessary
+CAPS renegotiation is not suppressed. Full Debug: **14/14**; selected
+ASan/UBSan: **3/3**; repeated GStreamer tests: **100/100**. The reconfiguration
+test also checks empty EOS after reset, without stale output.
+
+Final uncontended Release comparison with 7 runs and **four FFmpeg workers
+for both implementations** (`--mpds-threads 4 --threads 4`):
+
+| B-frame mode/workload | Fixed MPDS Dataset | TorchCodec |
+| --- | ---: | ---: |
+| B=0 sequential | 41.6 µs/frame | 40.2 µs/frame |
+| B=0 random | 340.6 µs/read | 382.7 µs/read |
+| B=0 random batch | 58.3 µs/frame | 68.5 µs/frame |
+| B=2 sequential | 29.9 µs/frame | 36.7 µs/frame |
+| B=2 random | **343.7 µs/read** | **412.5 µs/read** |
+| B=2 random batch | 42.6 µs/frame | 83.2 µs/frame |
+
+TorchCodec also creates worker threads when initializing a new decoder,
+but not on measured seeks. The fixed MPDS path now behaves equivalently:
+four workers are initialized on first decoder use and reused. Decoder
+construction remains excluded from the paired benchmark's steady-state
+latency; output format differs (MPDS I420 vs TorchCodec RGB).
+
+A later clean seven-run comparison, with no concurrent validation workload,
+measured MPDS B=2 individual random reads at **275.7 µs** versus TorchCodec
+**325.4 µs** (four workers each). B=2 batch reads were 40.6 µs/frame for
+MPDS versus 56.6 µs/frame for TorchCodec. Exact latencies fluctuate with
+CPU load; repeat comparisons under matched conditions before drawing
+conclusions from modest differences.
+
+The Dataset benchmark exposes `MPDS_BENCH_DECODER_FEED=direct|queued` for
+paired input-mode profiling. An additional seven-run worker-count comparison
+gave B=2 random-read medians of 487.8 µs (direct, one worker), 376.8 µs
+(direct, two), 344.6 µs (direct, four), and 835.7 µs (queued, four).
+These are **worker counts**, not thread-creation counts. `strace` confirms
+four initial worker creations and zero on the following 64 reads in the
+same session; TorchCodec similarly initializes four workers before the reads.
+
+## P0 direct-decoder hardening: independent frame reference (29 October 2026)
+
+An independent FFmpeg command-line decode is now the pixel-exact reference
+for the **Dataset API**, rather than testing only decoded buffer sizes and
+lossy-tolerant marker pixels. Both `GStreamerInputMode::Queued` and
+`GStreamerInputMode::Direct` run the same deterministic forward, backward,
+duplicate, post-EOS and randomized frame requests, and compare **every
+decoded YUV420P byte** with the corresponding FFmpeg presentation-order
+frame. The existing MP4 fixture exercises VFR, open GOPs and B-frames; FFmpeg
+also generates 720p at 30 fps and 1080p at 30000/1001 fps, with VFR gaps,
+open GOPs, four encoder B-frames and long GOPs. Optional `MPDS_TEST_4K=1`
+adds a 3840×2160 reference stress test. The larger MP4s are generated in
+temporary files during the test and are not stored in the repository.
+
+The new reference first found a **real seeking bug**: an open-GOP B-picture
+can have a presentation time earlier than the preceding sync sample's own
+presentation time. Selecting only that RAP omits references from the prior
+GOP, producing incorrect frame pixels. In `Dataset::read_impl`, start at
+the preceding synchronization point whenever the candidate RAP is presented
+*after* the requested picture. This uses only the container's sample and
+timestamp API; it adds no GStreamer/FFmpeg details to Dataset.
+
+The generated 30-fps / 30000:1001-fps fixtures also exposed GStreamer's
+nanosecond transport limitation. These exact MP4 fractions cannot be
+represented in a `GstClockTime` without rounding. The AV codec backend now
+rounds the transport clock to the nearest nanosecond while preserving a
+per-session map back to the submitted **exact rational** PTS. The decoded
+PTS returned through `CodecSession` is restored exactly, before Dataset's
+timestamp comparison. The map is emptied on reset and each entry retired
+after its decoded frame(s) are drained. If **different** exact timestamps
+would round to the same nanosecond tick while both are pending, the codec
+raises an explicit error instead of silently identifying the wrong frame.
+Output for ordinary nanosecond-representable timestamps is unchanged.
+
+Validation after these changes: **14/14 Debug tests**, **3/3 selected
+ASan/UBSan tests**, and the opt-in 4K reference run pass. Five-run Release
+comparison with four decoder workers on each side (same encoded 64×64 MP4
+and random index order, decoder construction excluded):
+
+| Workload | MPDS (µs/frame) | TorchCodec (µs/frame) |
+| --- | ---: | ---: |
+| B=0 random | 270.6 | 300.1 |
+| B=2 sequential | 28.7 | 26.3 |
+| B=2 random | **290.0** | **335.2** |
+| B=2 random batch | **42.2** | **57.6** |
+
+This is comparable to the pre-hardening direct-decoder baseline; no material
+performance regression was observed. The comparison still uses different
+FFmpeg versions and output pixel layouts. These checks harden the native
+software H.264 path; they do not establish hardware-decoder correctness.
+
+## Investigation: small sequential gap versus TorchCodec (29 October 2026)
+
+The previous five-run B=2 sequential comparison (MPDS 28.7 versus TorchCodec
+26.3 µs/frame) suggested a roughly 2.4 µs/frame deficit. A fresh nine-run
+comparison reproduced a small gap (29.5 versus 27.1 µs/frame), but the
+96-frame average **includes the first decode after session construction**.
+Neither decoder's object construction is timed, yet construction does not
+place both implementations at the same codec-initialization boundary.
+
+Native `strace` with start/end markers surrounding the **first read**, plus
+an `avcodec_open2` interposer on MPDS, confirmed:
+
+- TorchCodec opens its FFmpeg decoder and creates four FFmpeg workers in the
+  excluded `VideoDecoder` constructor; zero threads are created in the first
+  timed read.
+- MPDS constructs the GStreamer graph before the timer, but opens FFmpeg and
+  creates its four workers when the first compressed packet reaches the
+  decoder **inside the timed first Dataset read**. Subsequent sequential
+  reads create no new worker threads.
+
+For an apples-to-apples view of *measured decode* costs, the Dataset benchmark
+now reports `video_read_first_encoded_bframes{0,2}` and
+`video_read_steady_encoded_bframes{0,2}` separately, alongside the original
+96-frame average. The TorchCodec script reports the same three metrics.
+These still use a single newly constructed decoder and 96 sequential frame
+indices; splitting the timer does not prewarm either decoder or exclude the
+first frame from the full sequential metric.
+
+Final nine-run Release medians, identical exported 64×64 H.264 MP4 streams,
+four FFmpeg worker threads on both sides:
+
+| Stream / metric | MPDS | TorchCodec |
+| --- | ---: | ---: |
+| B=2: full sequential average | **27.6 µs/frame** | 26.6 µs/frame |
+| B=2: first frame | **561.9 µs** | 393.9 µs |
+| B=2: frames 1–95 only | **22.5 µs/frame** | 22.7 µs/frame |
+| B=0: full sequential average | 36.4 µs/frame | 27.8 µs/frame |
+| B=0: first frame | 1027.2 µs | 374.8 µs |
+| B=0: frames 1–95 only | 26.0 µs/frame | 24.4 µs/frame |
+
+The first-frame difference for B=2 is about 168 µs, which amortizes to
+approximately 1.75 µs over the 96 frames; small full-run differences also
+vary across repeated runs. An isolated 30-session experiment showed MPDS
+steady-frame median around 19–21 µs, versus TorchCodec around 20–22 µs.
+With repeated sequential passes after the first, MPDS was often faster.
+
+Hardware `perf` CPU-cycle sampling of 150 sessions × 10 sequential passes
+measured **68.5% of MPDS samples in libavcodec, 14.6% in libc, and 2.5% in
+GStreamer core**. This confirms that the remaining steady-state path is
+dominated by codec computation rather than GStreamer negotiation. TorchCodec
+uses another FFmpeg version and produces RGB, while MPDS returns I420; the
+exact native decoder work and output conversion are not equivalent.
+
+A controlled experiment skipped `CodecSession::reset()` on a pristine direct
+codec, but five paired 30-session trials showed no repeatable first-frame
+improvement. This shortcut was **reverted**. The root cause of the observed
+B=2 sequential gap is primarily **different timing boundaries for FFmpeg
+initialization**, not an established MPDS steady-state decoding regression.
+Do not retain speculative changes merely to optimize the 96-frame average.
