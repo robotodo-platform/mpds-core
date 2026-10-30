@@ -78,11 +78,11 @@ class Transport final : public std::conditional_t<Encoding, av::detail::EncoderT
         return false;
     }
 
-    void configure_input(const CodecParameters&) override {}
+    void configure_input(const VideoDecoderConfig&) override {}
 
-    std::optional<CodecParameters> output_parameters() const override {
+    std::optional<VideoDecoderConfig> output_parameters() const override {
         if constexpr (Encoding)
-            return CodecParameters{CodecId::MJPEG, {}, BitstreamFormat::JPEG, 1, 1};
+            return VideoDecoderConfig{"mjpeg", {}, 1, 1};
         return std::nullopt;
     }
 

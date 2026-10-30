@@ -1,5 +1,4 @@
 #include "codec.hpp"
-#include "mpds/codecs/utils.hpp"
 #include <atomic>
 #include <cmath>
 #include <deque>
@@ -32,7 +31,7 @@ struct Core {
 
     struct Output {
         Result buffer;
-        std::optional<CodecParameters> parameters;
+        std::optional<VideoDecoderConfig> parameters;
     };
 
     std::deque<Output> outputs;
@@ -83,7 +82,7 @@ void fail(const std::shared_ptr<Core<Input, Output>>& core, std::exception_ptr e
 
 template <class Input, class Output>
 void deliver(const std::shared_ptr<Core<Input, Output>>& core, Output output,
-             std::optional<CodecParameters> parameters) {
+             std::optional<VideoDecoderConfig> parameters) {
     if (!core->threshold || output.timestamp >= *core->threshold) {
         core->outputs.push_back({std::move(output), std::move(parameters)});
         core->changed->signal();
@@ -195,7 +194,7 @@ class Driver {
     }
 
     void configure(std::function<std::unique_ptr<CodecTransport<Input, Output>>()> factory,
-                   std::optional<CodecParameters> source = {}) {
+                   std::optional<VideoDecoderConfig> source = {}) {
         if (state() == CodecState::Closed)
             throw std::logic_error("codec is closed");
         reset();
@@ -350,7 +349,7 @@ class Decoder final : public VideoDecoder {
     }
 
     void configure(VideoDecoderConfig config) override {
-        driver_.configure(factory_, codec_parameters(config));
+        driver_.configure(factory_, std::move(config));
     }
 
     void decode(EncodedVideoChunk chunk) override {
@@ -433,12 +432,18 @@ class Encoder final : public VideoEncoder {
         auto& parameters = output->parameters;
         if (!parameters)
             throw std::runtime_error("encoder did not provide encoded data/config");
-        if (codec_parameters({config_.codec, {}, 0, 0}).codec != parameters->codec)
+        const auto& expected = config_.codec;
+        const auto& actual = parameters->codec;
+        const bool same_codec =
+            (expected.starts_with("avc1.") || expected.starts_with("avc3."))
+                ? (actual.starts_with("avc1.") || actual.starts_with("avc3."))
+            : (expected.starts_with("hvc1.") || expected.starts_with("hev1."))
+                ? (actual.starts_with("hvc1.") || actual.starts_with("hev1."))
+            : expected.starts_with("av01.") ? actual.starts_with("av01.")
+                                             : expected == actual;
+        if (!same_codec)
             throw std::runtime_error("encoder returned a different configured codec");
-        auto description =
-            parameters->extradata.empty() && parameters->bitstream_format == BitstreamFormat::AnnexB
-                ? VideoDecoderConfig{config_.codec, {}, parameters->width, parameters->height}
-                : decoder_config(*parameters);
+        auto description = *parameters;
         EncodedVideoChunkMetadata metadata;
         if (!metadata_ || *metadata_ != description) {
             metadata.decoder_config = description;

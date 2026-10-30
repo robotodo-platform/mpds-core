@@ -2,7 +2,7 @@
 
 #include "../../utils/async_event.hpp"
 
-#include "mpds/codecs/bitstream.hpp"
+#include "mpds/codecs/av_codec.hpp"
 #include <functional>
 #include <memory>
 #include <optional>
@@ -62,13 +62,13 @@ class CodecTransport {
         notify_activity();
     }
 
-    // Configure the native decoder for the supplied packet representation.
-    // Backends reject incompatible formats instead of converting packets.
-    virtual void configure_input(const CodecParameters& source) = 0;
+    // Configure the decoder using the same config as the typed codec API.
+    // Bitstream representation follows the codec-specific WebCodecs rules.
+    virtual void configure_input(const VideoDecoderConfig& source) = 0;
 
     // Available once an encoder has negotiated its output format/configuration.
     // For decoders, this may remain empty.
-    virtual std::optional<CodecParameters> output_parameters() const {
+    virtual std::optional<VideoDecoderConfig> output_parameters() const {
         return std::nullopt;
     }
 

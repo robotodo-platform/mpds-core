@@ -28,13 +28,13 @@ using detail::EncoderInput;
 namespace {
 
 template <class Output>
-using CodecOutput = std::variant<Output, CodecParameters>;
+using CodecOutput = std::variant<Output, VideoDecoderConfig>;
 
 template <class Input, class Output>
 struct WebCodecsHost {
     std::function<void(const Input&, std::function<void(CodecOutput<Output>)>)> submit;
     std::function<void(std::function<void()>)> flush;
-    std::function<void(const CodecParameters&)> configure_input;
+    std::function<void(const VideoDecoderConfig&)> configure_input;
     std::function<void(std::function<void(std::string)>)> on_error;
 };
 
@@ -61,7 +61,7 @@ class WebCodecsCodecBackend final : public detail::CodecTransport<Input, Output>
                         if (auto* packet = std::get_if<Output>(&output))
                             state->outputs.push_back(std::move(*packet));
                         else
-                            state->description = std::move(std::get<CodecParameters>(output));
+                            state->description = std::move(std::get<VideoDecoderConfig>(output));
                     }
                     if (auto signal = activity.lock())
                         signal->signal();
@@ -113,13 +113,13 @@ class WebCodecsCodecBackend final : public detail::CodecTransport<Input, Output>
         return finishing_ && state_->flushed && state_->outputs.empty();
     }
 
-    std::optional<CodecParameters> output_parameters() const override {
+    std::optional<VideoDecoderConfig> output_parameters() const override {
         check_failed();
         std::lock_guard lock(state_->mutex);
         return state_->description;
     }
 
-    void configure_input(const CodecParameters& source) override {
+    void configure_input(const VideoDecoderConfig& source) override {
         check_failed();
         if (!host_.configure_input)
             throw std::logic_error("encoder transport cannot configure a decoder");
@@ -136,7 +136,7 @@ class WebCodecsCodecBackend final : public detail::CodecTransport<Input, Output>
         std::mutex mutex;
         std::deque<Output> outputs;
         bool flushed = false;
-        std::optional<CodecParameters> description;
+        std::optional<VideoDecoderConfig> description;
         std::optional<std::string> error;
     };
 
@@ -456,14 +456,18 @@ EMSCRIPTEN_KEEPALIVE void mpds_wc_encoded_config(unsigned id, const std::uint8_t
     try {
         if (!avcc || size < 7 || avcc[0] != 1)
             throw std::runtime_error("WebCodecs encoder did not return valid avcC");
-        // CodecTransport can publish updated CodecParameters in its output
-        // stream. Whether a particular container can persist multiple
-        // sample descriptions is a separate container concern.
+        // WebCodecs publishes the decoder configuration alongside encoded chunks.
         state->configured = true;
-        if (state->emit)
-            state->emit(CodecParameters{CodecId::H264, Bytes(avcc, avcc + size),
-                                        BitstreamFormat::LengthPrefixedNAL, state->config.width,
-                                        state->config.height});
+        if (state->emit) {
+            constexpr char hex[] = "0123456789abcdef";
+            std::string codec = "avc1.";
+            for (int i = 1; i <= 3; ++i) {
+                codec.push_back(hex[avcc[i] >> 4]);
+                codec.push_back(hex[avcc[i] & 15]);
+            }
+            state->emit(VideoDecoderConfig{std::move(codec), Bytes(avcc, avcc + size),
+                                           state->config.width, state->config.height});
+        }
     } catch (const std::exception& e) {
         state->error(e.what());
     }
@@ -525,12 +529,12 @@ static std::unique_ptr<DecoderTransport> make_browser_decoder_session() {
     registry.emplace(state->id, state);
 
     WebCodecsHost<EncodedVideoChunk, VideoFrame> host;
-    host.configure_input = [state](const CodecParameters& input) {
-        const auto codec = decoder_config(input).codec;
-        if (input.extradata.size() > INT32_MAX)
+    host.configure_input = [state](const VideoDecoderConfig& input) {
+        if (input.description.size() > INT32_MAX)
             throw std::overflow_error("WebCodecs decoder configuration is too large");
-        if (!wc_configure(state->id, codec.c_str(), input.extradata.data(),
-                          static_cast<int>(input.extradata.size()), input.width, input.height))
+        if (!wc_configure(state->id, input.codec.c_str(), input.description.data(),
+                          static_cast<int>(input.description.size()), input.coded_width,
+                          input.coded_height))
             throw std::runtime_error("WebCodecs VideoDecoder.configure failed");
     };
     host.submit = [state](const EncodedVideoChunk& input,

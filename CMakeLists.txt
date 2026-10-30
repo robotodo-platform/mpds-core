@@ -28,6 +28,7 @@ add_library(mpds_core
   src/datatypes/image.cpp
   src/datatypes/tensor.cpp
   src/codecs/av_common/codec.cpp
+  src/codecs/av_common/bitstream.cpp
   src/utils/fraction.cpp
   src/utils/io.cpp)
 if(NOT EMSCRIPTEN)

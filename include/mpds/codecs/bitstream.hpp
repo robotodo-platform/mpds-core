@@ -4,8 +4,9 @@
 
 namespace mpds::av {
 
-// Backend-neutral description exchanged between a codec and an MP4 bridge.
-// "extradata" holds the codec-specific configuration (e.g., avcC/hvcC/av1C).
+// MP4 sample-description representation and native caps adapter data.
+// The codec driver uses VideoDecoderConfig directly; this structure is not
+// part of codec transport. "extradata" holds avcC/hvcC/av1C, etc.
 enum class CodecId { Unknown, MJPEG, H264, H265, AV1, Data };
 enum class BitstreamFormat { Opaque, JPEG, LengthPrefixedNAL, AnnexB, AV1OBU };
 
@@ -17,8 +18,7 @@ struct CodecParameters {
     std::uint32_t height = 0;
 };
 
-// Explicit bridge between a persisted bitstream description and the public
-// WebCodecs-style decoder configuration. Container clocks stay in the container.
+// MP4/native format boundary, not an intermediate step in codec transport.
 VideoDecoderConfig decoder_config(const CodecParameters& parameters);
 CodecParameters codec_parameters(const VideoDecoderConfig& config);
 

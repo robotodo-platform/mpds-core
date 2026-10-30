@@ -209,6 +209,13 @@ not MPDS metadata.
 | Medium | `dataset.cpp`: per-packet coroutine scheduling; `CodecTransport` event and public `wait_for_output()` mechanisms | Previous reduced-yield tests made seek latency worse; retain event-driven waits. Avoid another generic async-iterator layer without a concrete LOC/performance benefit. |
 | Low | `VideoDecoderInit` and `VideoEncoderInit` contain only identical `Schedule` fields | Small redundant types, but keeping type-specific factory contracts costs little. Consolidate only alongside another API change, not as isolated churn. |
 
+Codec transport now passes `VideoDecoderConfig` directly between the driver
+and GStreamer/WebCodecs. MP4 sample descriptions still use `CodecParameters`
+at the container boundary; their conversion helpers live in
+`av_common/bitstream.cpp` rather than `mp4.cpp`. MP4 data-track configuration
+is a separate container concern, not a reason to expose `CodecParameters` to
+codecs. The existing Dataset-to-container call is unchanged.
+
 The major local x86-64 seek bottlenecks from the separate performance report
 remain FFmpeg decoding, native flush and plugin cold initialization. Packet
 conversion removal does not address the native flush or cold-start costs.

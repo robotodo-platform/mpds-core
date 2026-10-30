@@ -47,7 +47,7 @@ class GStreamerCodecBackend final
     using Input = std::conditional_t<Encoding, detail::EncoderInput, EncodedVideoChunk>;
     using Output = std::conditional_t<Encoding, EncodedVideoChunk, VideoFrame>;
   public:
-    explicit GStreamerCodecBackend(GStreamerPipeline config);
+    explicit GStreamerCodecBackend(GStreamerPipeline config, std::string encoder_codec = {});
     ~GStreamerCodecBackend() override;
     GStreamerCodecBackend(const GStreamerCodecBackend&) = delete;
     GStreamerCodecBackend& operator=(const GStreamerCodecBackend&) = delete;
@@ -57,8 +57,8 @@ class GStreamerCodecBackend final
     void finish() override;
     bool drained() const override;
     bool rewind() override;
-    std::optional<CodecParameters> output_parameters() const override;
-    void configure_input(const CodecParameters& source) override;
+    std::optional<VideoDecoderConfig> output_parameters() const override;
+    void configure_input(const VideoDecoderConfig& source) override;
 
   private:
     std::optional<Output> drain_filtered(std::optional<utils::Fraction> min_pts);
@@ -377,6 +377,7 @@ template <bool Encoding>
 struct GStreamerCodecBackend<Encoding>::Impl {
     GStreamerCodecBackend* owner;
     GStreamerPipeline config;
+    std::string encoder_codec;
     static constexpr bool image_output = !Encoding;
     GstElement* pipeline = nullptr;
     GstElement* source = nullptr;
@@ -402,10 +403,10 @@ struct GStreamerCodecBackend<Encoding>::Impl {
     std::mutex key_request_mutex;
     std::unordered_set<GstClockTime> key_requests;
     std::mutex description_mutex;
-    std::optional<CodecParameters> output_parameters;
+    std::optional<VideoDecoderConfig> output_parameters;
 
-    Impl(GStreamerCodecBackend* o, GStreamerPipeline c)
-        : owner(o), config(std::move(c)) {
+    Impl(GStreamerCodecBackend* o, GStreamerPipeline c, std::string codec)
+        : owner(o), config(std::move(c)), encoder_codec(std::move(codec)) {
         if (sync_feed && config.input_caps.media_type == "video/x-raw")
             throw std::invalid_argument("direct GStreamer input currently supports decoders only");
     }
@@ -649,8 +650,9 @@ struct GStreamerCodecBackend<Encoding>::Impl {
 };
 
 template <bool Encoding>
-GStreamerCodecBackend<Encoding>::GStreamerCodecBackend(GStreamerPipeline config)
-    : impl_(std::make_unique<Impl>(this, std::move(config))) {
+GStreamerCodecBackend<Encoding>::GStreamerCodecBackend(GStreamerPipeline config,
+                                                       std::string encoder_codec)
+    : impl_(std::make_unique<Impl>(this, std::move(config), std::move(encoder_codec))) {
     initialize();
     impl_->start();
 }
@@ -800,8 +802,17 @@ GStreamerCodecBackend<Encoding>::drain_filtered(std::optional<utils::Fraction> m
         std::unique_ptr<GstSample, decltype(&gst_sample_unref)> sample(pulled, &gst_sample_unref);
         auto description = from_caps(gst_sample_get_caps(sample.get()));
         if (description) {
+            VideoDecoderConfig config;
+            if (description->bitstream_format == BitstreamFormat::AnnexB) {
+                // Annex B carries parameter sets in packets. Even if caps
+                // contains codec_data, publishing it as a WebCodecs decoder
+                // description would incorrectly declare length-prefixed NALs.
+                config = {impl_->encoder_codec, {}, description->width, description->height};
+            } else {
+                config = decoder_config(*description);
+            }
             std::lock_guard lock(impl_->description_mutex);
-            impl_->output_parameters = std::move(description);
+            impl_->output_parameters = std::move(config);
         }
         auto* buffer = gst_sample_get_buffer(sample.get());
         auto pts = from_gst(GST_BUFFER_PTS(buffer));
@@ -922,28 +933,29 @@ bool GStreamerCodecBackend<Encoding>::rewind() {
 }
 template <bool Encoding>
 
-std::optional<CodecParameters> GStreamerCodecBackend<Encoding>::output_parameters() const {
+std::optional<VideoDecoderConfig> GStreamerCodecBackend<Encoding>::output_parameters() const {
     std::lock_guard lock(impl_->description_mutex);
     return impl_->output_parameters;
 }
 template <bool Encoding>
 
-void GStreamerCodecBackend<Encoding>::configure_input(const CodecParameters& source) {
+void GStreamerCodecBackend<Encoding>::configure_input(const VideoDecoderConfig& source) {
+    const auto actual = codec_parameters(source);
     auto* caps = build_caps(impl_->config.input_caps);
     auto expected = from_caps(caps);
-    if (!expected || expected->codec != source.codec ||
-        expected->bitstream_format != source.bitstream_format) {
+    if (!expected || expected->codec != actual.codec ||
+        expected->bitstream_format != actual.bitstream_format) {
         gst_caps_unref(caps);
         throw std::invalid_argument("GStreamer input codec mismatch");
     }
-    if (!source.extradata.empty() &&
+    if (!source.description.empty() &&
         expected->bitstream_format == BitstreamFormat::LengthPrefixedNAL) {
-        auto* bytes = gst_buffer_new_allocate(nullptr, source.extradata.size(), nullptr);
+        auto* bytes = gst_buffer_new_allocate(nullptr, source.description.size(), nullptr);
         if (bytes == nullptr) {
             gst_caps_unref(caps);
             throw std::bad_alloc();
         }
-        gst_buffer_fill(bytes, 0, source.extradata.data(), source.extradata.size());
+        gst_buffer_fill(bytes, 0, source.description.data(), source.description.size());
         gst_caps_set_simple(caps, "codec_data", GST_TYPE_BUFFER, bytes, nullptr);
         gst_buffer_unref(bytes);
     }
@@ -1035,7 +1047,7 @@ std::unique_ptr<VideoEncoder> make_gstreamer_encoder(GStreamerPipeline pipeline,
                 throw std::invalid_argument("GStreamer framerate is not representable");
             caps.framerate = {numerator, denominator};
         }
-        return std::make_unique<GStreamerCodecBackend<true>>(std::move(configured));
+        return std::make_unique<GStreamerCodecBackend<true>>(std::move(configured), config.codec);
     });
 }
 
