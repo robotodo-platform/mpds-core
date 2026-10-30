@@ -45,6 +45,13 @@ full benchmark drops from 891 to 63 thread-creation calls. Four-worker B=2
 exact random reads improve from 701 to 267 µs, ahead of TorchCodec's 321 µs
 in the matched run. See the [seek investigation](reports/video-random-seek-profile.md).
 Queued-input/GPU lifecycle and browser/WASM validation remain separate.
+The subsequent post-reuse profile finds that 1280×720 B=2 exact random
+reads are ~7.13 ms in MPDS versus ~7.01 ms in TorchCodec (different FFmpeg
+versions and output formats), with 93% of sampled HD CPU cycles inside
+libavcodec. The remaining local priorities are ~1.24 ms/seek native decoder
+flush overhead, ~24 ms one-time cold initialization, workload-dependent
+FFmpeg thread settings, and avoiding explicit I420 packing. Full measurements,
+controls and caveats are in the same [seek profile](reports/video-random-seek-profile.md).
 
 ## Engineering protocol
 
@@ -58,9 +65,10 @@ in [architecture.md](architecture.md).
 
 - [ ] Eliminate the native **software H.264 random-seek performance
   regression relative to PyAV** without compromising picture identity.
-  Matched I420/CRC tests still show a ~9% gap at 1280×720 on x86-64
-  and ~8% on Thor. Indexing and reset take under 1% of seek time;
-  packet submission/decoded-frame transport dominates. **Do not add
+  Historical matched I420/CRC tests showed a ~9% gap at 1280×720 on x86-64
+  and ~8% on Thor; these have **not** been rerun after the latest reuse fix.
+  New x86-64 sampling finds an ~18% HD seek wall-time share in native reset,
+  while most CPU cycles belong to libavcodec. **Do not add
   a direct libavcodec backend.** Optimize the existing GStreamer
   implementation, first preserving native frame planes, strides,
   ownership and device residency instead of forcing packed I420
@@ -71,9 +79,11 @@ in [architecture.md](architecture.md).
   encoder input now preserve backing buffers rather than requiring
   I420 packing. Typed decoders now return backend-owned VideoFrames, mapped or
   converted to Dataset Images only on demand. Hardware/device-native transport,
-  and the remaining random-seek performance gap remain open. The Thor software
-  correctness failures are resolved; AVC sync verification inspects only NAL
-  headers rather than reading complete keyframe payloads.
+  and cross-platform/high-resolution performance parity remain open.
+  GStreamer direct-input decoder reuse now restores local x86-64 64×64
+  random-seek performance; preserve that gain while investigating HD reset.
+  The Thor software correctness failures are resolved; AVC sync verification
+  inspects only NAL headers rather than reading complete keyframe payloads.
 - [ ] Make Dataset filesystem creation failure-safe: preflight before
   overwriting an existing path and define atomic commit/rollback.
   Successful low-level MP4 finalization now removes trailing bytes in

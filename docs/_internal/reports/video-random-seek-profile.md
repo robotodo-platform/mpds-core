@@ -777,3 +777,151 @@ exercises repeated flush/reset/reconfigure cycles, exact decoded bytes and PTS,
 retained frame ownership across decoder destruction, and alternating AVC
 descriptions with B=0/B=2. Hardware decoder lifetime and browser/WASM behavior
 have not been verified for this change.
+
+## Post-reuse performance audit (30 October 2026)
+
+### Reproduction and limits
+
+Host: Intel Core i5-12400F, Debian Linux x86-64. Optimized C++ build:
+`Release -O3 -UNDEBUG`. MPDS uses GStreamer 1.28.8 with its FFmpeg 9
+`avdec_h264` plugin; TorchCodec 0.9.0 uses a different system FFmpeg.
+Both use CPU decoding, four FFmpeg workers unless a sweep specifies
+otherwise. MPDS returns owning I420 Images; the existing Dataset comparison
+packs I420, whereas TorchCodec returns RGB NHWC tensors. Consequently the
+numbers below are end-to-end workload comparisons, not identical decoder
+compute or pixel conversion comparisons. No hardware/GPU results are implied.
+
+Two separately timed fixtures:
+
+- **Small:** 64×64 AVC, 25 fps, 96 frames, GOP 12, B=0 or B=2, 64 seeded
+  random indices. Five paired runs using
+  `build/torchcodec-venv/bin/python benchmarks/torchcodec_compare.py
+  build/mpds_dataset_bench --runs 5 --mpds-threads 4 --threads 4 --profile`.
+- **HD:** 1280×720 AVC, 25 fps, 160 B=2 frames, with 64 deterministic
+  random indices per pass. The local `build/pyav-compare/source-hd-b2.mp4`
+  was remuxed solely to add MPDS metadata, preserving encoded samples.
+  A temporary isolated driver under ignored `build/perf-reuse/` exercised
+  the actual public Dataset and GStreamer decoder APIs. Four trials of
+  three passes each were used for the HD MPDS/TorchCodec comparison; both
+  used the same frame indices. TorchCodec was warmed by a preliminary frame
+  read, and MPDS's initial startup was amortized across each three-pass
+  measurement; cold-start is reported separately. The output formats differ.
+
+The source benchmark, profiler command and extra scripts live only under the
+ignored `build/` directory; no profiling hooks or test-only packet pacing
+remain in production source. Independent frame-reference tests remain the
+correctness guard, not the lossy marker checks in microbenchmarks.
+
+### Matched performance after decoder reuse
+
+Five-run small-fixture medians (µs/request or µs/frame):
+
+| Workload | MPDS | TorchCodec | Observation |
+| --- | ---: | ---: | --- |
+| B=0 exact random | 274.0 | 289.5 | MPDS 5% faster |
+| B=2 exact random | 275.9 | 321.2 | MPDS 14% faster |
+| B=2 random batch | 37.6 | 55.0 | MPDS 32% faster |
+| B=2 steady sequential | 22.4 | 22.6 | Equivalent at this resolution |
+| B=0 steady sequential | 31.7 | 23.4 | MPDS 35% slower |
+| First measured B=0 decode | **23,781** | 400 | MPDS incurs first-use initialization |
+
+HD B=2 medians, same encoded source and query indices (µs/request):
+
+| Workload | MPDS | TorchCodec |
+| --- | ---: | ---: |
+| Exact random seek | **7,131** | **7,009** |
+| Sequential | **570** | **608** |
+| Random seek, with explicit MPDS `pack_i420` | **7,217** | — |
+| Sequential, with explicit MPDS `pack_i420` | **638** | — |
+
+The HD random difference is approximately 1.7% in this run; do **not**
+infer a new material MPDS regression from it. Conversely, small-frame
+parity does not predict HD throughput. The ~24 ms first-read penalty is a
+one-time GStreamer decoder-element initialization, verified previously by
+reversing benchmark order and pre-instantiating `avdec_h264`. Moving that
+work into startup is not an end-to-end optimization.
+
+### CPU samples and critical-path attribution
+
+`build/perf-tools/perf record -e cycles:u -F 499 --call-graph
+dwarf,8192` sampled isolated Dataset random reads; `perf report` grouped
+exclusive cycles by shared object. Sampling is CPU attribution, **not**
+wall-time decomposition. Zero lost samples were reported.
+
+| CPU module | 64×64 B=2 random (about 1K samples) | 1280×720 B=2 random (about 6K samples) |
+| --- | ---: | ---: |
+| FFmpeg `libavcodec` | 68.0% | **92.9%** |
+| `libc` (allocation and memory operations included) | 16.6% | 5.7% |
+| FFmpeg `libavutil` | 5.1% | below 1% |
+| GStreamer core + GLib + GObject | 5.5% | below 1% |
+| Isolated MPDS driver executable | 2.4% | below 1% |
+
+A **temporary**, subsequently reverted, `Dataset::read_impl` phase probe
+recorded 12 small random passes (discarding the first) and two HD random
+passes (discarding the first). The values below are separate p50 wall
+durations, **not additive**: execution overlaps asynchronous decoder work,
+and a yield interval includes downstream work and wakeups.
+
+| Phase | 64×64 B=2 | 1280×720 B=2 |
+| --- | ---: | ---: |
+| Whole read | 249 µs | 6,547 µs |
+| Reset/reconfigure | **59 µs** | **1,242 µs** |
+| All MP4 packet reads combined | 18 µs | 52 µs |
+| All `decode()` submissions combined | 1.8 µs | 3.7 µs |
+| All coroutine yield intervals combined | 164 µs | 5,058 µs |
+| Output draining / image acceptance | 1.8 µs | 7.5 µs |
+| Mean compressed packets submitted/read | 10.4 | 11.2 |
+
+For HD, reset/reconfiguration is about **18% of the mean request wall
+time** (1.19 / 6.74 ms from the same sample); its p95 is about 2.2 ms.
+This is the largest remaining *plausibly avoidable* seek-specific cost.
+The 5 ms yield interval must **not** be labeled 5 ms of scheduler overhead:
+direct-input GStreamer and FFmpeg also perform decoding during these
+intervals. Prior experiments reducing coroutine yields or pacing input
+made random seeks worse, and were reverted.
+
+### Additional performance issues and decisions
+
+1. **P1 / first-frame latency:** Cold decoder instantiation incurs about
+   **23–24 ms** before the first frame for the small fixture. Most steady
+   measurements exclude or amortize this. Decide whether real-time clients
+   require an explicit eager initialization policy, and measure the total
+   lifetime cost rather than merely moving it out of a timer.
+2. **P1 / HD random-seek reset:** Even with worker reuse, the GStreamer
+   flushing reset takes **~1.24 ms p50** at 720p. Investigate the native
+   flush/DPB/reset critical path under exact-picture reference tests and
+   confirm no stale frames or B-frame dependency violations. Do not silently
+   skip flushing or add a libavcodec backend.
+3. **P1 / worker-count policy depends on workload:** With the HD B=2 source,
+   isolated random-read medians are **13.36 ms (1 worker)**, **9.10 ms
+   (2)**, **7.21 ms (4)** and **7.22 ms (8)**. Sequential medians are
+   **1,609**, **963**, **606** and **475 µs/frame**, respectively. Four
+   workers nearly saturate random-read throughput, whereas eight improve
+   sequential throughput by ~22% over four. Never hardcode eight globally:
+   resolution, source, CPU power budget, concurrency and Jetson hardware
+   are different. Preserve explicit backend tuning and test common defaults.
+4. **P2 / optional image packing:** At 720p, explicitly packing the returned
+   I420 Image adds about **68 µs per steady frame** (~12% of the native
+   570 µs path), or ~86 µs per individual random query (~1%).
+   Dataset already returns owning native Images; do not reintroduce implicit
+   tight-I420 copies for convenience. Quantify actual CPU/device transfer
+   separately on Jetson.
+5. **P2 / small-frame fixed overhead and mixed metadata:** B=0 steady
+   decoding remains ~35% slower than TorchCodec at 64×64, although B=2 is
+   equivalent. This does not establish a codec correctness issue.
+   Seven-run native benchmarks also measure **4.8–5.0 µs** per standalone
+   small opaque row read, versus **0.92 µs/row** for batch reads. There is
+   scope for lower call/scheduling overhead, but its value should be judged
+   against realistic Dataset workloads.
+6. **Lower ROI / per-packet container and adapter overhead:** The measured
+   packet-read total is only **18 µs at 64×64** and **52 µs at 720p** per
+   random request. Encoded submission and output draining are smaller still.
+   Redundant format checks/copies may be cleaned up, but they cannot explain
+   the multi-millisecond HD gap. Avoid new adapter layers.
+
+**Conclusion:** The major typed-codec seek regression is fixed. At HD, decoder
+computation dominates the CPU, and the only remaining large measured
+MPDS-controlled seek cost is flushing/reconfiguration. Focus the next
+correctness-gated experiment there and on cold initialization. Local x86-64
+results do not validate WebCodecs/browser or Jetson/NVIDIA device performance;
+those require their own matched, hardware-specific benchmarks.
