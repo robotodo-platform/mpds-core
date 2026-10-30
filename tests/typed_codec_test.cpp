@@ -28,8 +28,8 @@ struct Counts {
 // it makes no claim about any native or browser codec implementation.
 class Transport final : public av::detail::CodecTransport {
   public:
-    Transport(std::shared_ptr<Counts> counts, bool encoding)
-        : counts_(std::move(counts)), encoding_(encoding) {
+    Transport(std::shared_ptr<Counts> counts, bool encoding, bool bad_rewind = false)
+        : counts_(std::move(counts)), encoding_(encoding), bad_rewind_(bad_rewind) {
         ++counts_->alive;
     }
 
@@ -71,6 +71,12 @@ class Transport final : public av::detail::CodecTransport {
         return finished_ && outputs_.empty();
     }
 
+    bool rewind() override {
+        if (bad_rewind_)
+            throw std::runtime_error("backend rewind failed");
+        return false;
+    }
+
     CodecParameters configure_input(const CodecParameters& config) override {
         return config;
     }
@@ -83,7 +89,7 @@ class Transport final : public av::detail::CodecTransport {
 
   private:
     std::shared_ptr<Counts> counts_;
-    bool encoding_, finished_ = false;
+    bool encoding_, finished_ = false, bad_rewind_ = false;
     std::deque<av::detail::TransportBuffer> outputs_;
 };
 } // namespace
@@ -191,4 +197,21 @@ int main() {
     self.reset();
     executor.sync();
     assert(!self && counts->alive == 0);
+
+    // A backend rewind failure must not strand a canceled flush waiter.
+    auto failing_rewind = av::detail::make_video_decoder({executor.schedule()}, [counts] {
+        return std::make_unique<Transport>(counts, false, true);
+    });
+    failing_rewind->configure({"mjpeg", {}, 1, 1});
+    failing_rewind->decode({{12}, utils::Fraction{}});
+    auto pending = failing_rewind->flush();
+    failing_rewind->reset();
+    rejects([&] { pending.get(); });
+    assert(failing_rewind->state() == CodecState::Unconfigured && counts->alive == 0);
+    failing_rewind->configure({"mjpeg", {}, 1, 1});
+    failing_rewind->decode({{13}, utils::Fraction{}});
+    failing_rewind->wait_for_output().get();
+    auto recovered = failing_rewind->try_receive();
+    assert(recovered && test::pixel(recovered->image()) == 13);
+    failing_rewind->close();
 }

@@ -103,11 +103,10 @@ utils::Task<void> pump(std::shared_ptr<Core> core) {
 
                 if (core->flushing) {
                     if (core->session->drained()) {
-                        // GStreamer EOS is terminal for its pipeline. Recreate
-                        // its private transport, retaining the public config,
-                        // before resolving the reusable WebCodecs-style flush.
-                        auto replacement = core->restart();
-                        core->session = std::move(replacement);
+                        // Reuse native decoder workers when the backend can
+                        // flush its own state. Other backends restart after EOS.
+                        if (!core->session->rewind())
+                            core->session = core->restart();
                         core->idle = true;
                         core->complete(std::exchange(core->flushing, {}));
                         core->changed->signal();
@@ -187,18 +186,29 @@ class Driver {
         return core_->queued_inputs;
     }
 
-    void configure(TransportFactory factory) {
+    std::optional<CodecParameters> configure(TransportFactory factory,
+                                             std::optional<CodecParameters> source = {}) {
         if (state() == CodecState::Closed)
             throw std::logic_error("codec is closed");
-        auto session = factory();
         reset();
+        auto session = spare_ ? std::move(spare_) : factory();
+        std::optional<CodecParameters> expected;
+        if (source)
+            expected = session->configure_input(*source);
+        auto create = [factory = std::move(factory), source]() {
+            auto session = factory();
+            if (source)
+                (void)session->configure_input(*source);
+            return session;
+        };
         auto core = std::make_shared<Core>();
         core->session = std::move(session);
-        core->restart = std::move(factory);
+        core->restart = std::move(create);
         core->schedule = schedule_;
         core_ = core;
         task_ = std::make_unique<utils::Task<void>>(pump(std::move(core)));
         task_->start();
+        return expected;
     }
 
     void send(TransportBuffer input, bool decoding) {
@@ -291,6 +301,15 @@ class Driver {
         task_.reset();
         if (auto core = std::exchange(core_, {})) {
             std::lock_guard lock(core->mutex);
+            if (next == CodecState::Unconfigured && core->session && !core->error) {
+                try {
+                    if (core->session->rewind())
+                        spare_ = std::move(core->session);
+                } catch (...) {
+                    // A failed rewind cannot prevent pending flush cancellation.
+                    // Destroy this session and construct a new one next time.
+                }
+            }
             try {
                 core->abort(next, aborted());
             } catch (...) {
@@ -298,10 +317,13 @@ class Driver {
                 core->session.reset();
             }
         }
+        if (next == CodecState::Closed)
+            spare_.reset();
     }
 
     utils::Schedule schedule_;
     std::shared_ptr<Core> core_;
+    std::unique_ptr<CodecTransport> spare_;
     std::unique_ptr<utils::Task<void>> task_;
     bool closed_ = false;
 };
@@ -321,13 +343,7 @@ class Decoder final : public VideoDecoder {
 
     void configure(VideoDecoderConfig config) override {
         const auto source = codec_parameters(config);
-        auto expected = std::make_shared<CodecParameters>();
-        auto factory = factory_;
-        driver_.configure([factory, source, expected] {
-            auto session = factory();
-            *expected = session->configure_input(source);
-            return session;
-        });
+        const auto expected = driver_.configure(factory_, source);
         source_ = source;
         expected_ = *expected;
     }

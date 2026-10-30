@@ -749,3 +749,31 @@ correct decoder-session/worker reuse through the native backend's
 supported flush/reset semantics, preserving exact B-frame seek/pixel identity
 and reset cancellation. Do not introduce a libavcodec backend, generic
 adapter abstraction, or merely move startup cost out of a timed section.
+
+## Direct-input decoder reuse restored (30 October 2026)
+
+The typed codec's private driver now retains a transport across explicit
+`reset()` and `configure()` when its backend supports an in-place rewind.
+GStreamer direct-input decoders use downstream flushing events to clear
+queued output and the decoder picture buffer, then send a fresh segment on
+the next input. Identical AVC CAPS remain installed, so FFmpeg workers stay
+alive. After EOS, reusable `flush()` uses the same rewind. Backends without
+rewind support (including queued GStreamer and WebCodecs) retain their prior
+transport-reconstruction behavior. Dataset and public codec interfaces are
+unchanged.
+
+On the same local x86-64 four-worker H.264 benchmark (five runs, 96 frames,
+identical MP4 files and random indices), the B=2 exact random latency drops
+from **701.1 to 267.4 µs/read**, versus **321.0 µs** for TorchCodec 0.9.0.
+B=0 random falls from **665.0 to 263.4 µs/read** versus TorchCodec's
+**285.7 µs**. The full MPDS benchmark's `clone3` count drops from **891 to
+63**. B=2 steady sequential is 21.8 µs/frame versus TorchCodec's 22.0.
+The ~23 ms first GStreamer decoder-element startup cost is unchanged.
+Output conversion (MPDS I420 vs TorchCodec RGB) and underlying FFmpeg versions
+differ, so this remains a Dataset-level comparison.
+
+Native CTest passes all 18 tests. The extended typed direct decoder test
+exercises repeated flush/reset/reconfigure cycles, exact decoded bytes and PTS,
+retained frame ownership across decoder destruction, and alternating AVC
+descriptions with B=0/B=2. Hardware decoder lifetime and browser/WASM behavior
+have not been verified for this change.

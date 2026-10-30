@@ -52,6 +52,7 @@ class GStreamerCodecBackend final : public CodecTransport {
     std::optional<TransportBuffer> drain_at_or_after(utils::Fraction min_pts) override;
     void finish() override;
     bool drained() const override;
+    bool rewind() override;
     std::optional<CodecParameters> output_parameters() const override;
     CodecParameters configure_input(const CodecParameters& source) override;
 
@@ -864,6 +865,35 @@ void GStreamerCodecBackend::finish() {
 bool GStreamerCodecBackend::drained() const {
     impl_->check_bus();
     return impl_->finishing && gst_app_sink_is_eos(GST_APP_SINK(impl_->sink));
+}
+
+bool GStreamerCodecBackend::rewind() {
+    if (!impl_->sync_feed || !impl_->image_output || impl_->bus_error)
+        return false;
+    impl_->check_bus();
+    auto* pad = gst_element_get_static_pad(impl_->source, "src");
+    if (!pad)
+        throw std::runtime_error("GStreamer direct source pad unavailable");
+    const bool started = gst_pad_push_event(pad, gst_event_new_flush_start());
+    const bool stopped = started && gst_pad_push_event(pad, gst_event_new_flush_stop(TRUE));
+    gst_object_unref(pad);
+    if (!stopped)
+        throw std::runtime_error("GStreamer direct decoder flush failed");
+
+    // Clear the decoder DPB and queued samples. Preserve unchanged CAPS
+    // to avoid unnecessary libavcodec worker initialization on each seek.
+    impl_->sync_segment_needed = true;
+    impl_->finishing = false;
+    impl_->eos = false;
+    impl_->first_input_pts.reset();
+    impl_->input_shift = {};
+    impl_->output_shift.reset();
+    impl_->timestamp_remap.clear();
+    {
+        std::lock_guard lock(impl_->key_request_mutex);
+        impl_->key_requests.clear();
+    }
+    return true;
 }
 
 std::optional<CodecParameters> GStreamerCodecBackend::output_parameters() const {

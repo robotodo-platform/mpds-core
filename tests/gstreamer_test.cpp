@@ -197,6 +197,70 @@ void test_typed_native_flush() {
     decoder->close();
 }
 
+// The public typed API must retain a direct-input decoder over repeated
+// random-seek resets and EOS, while preserving pictures owned by the caller.
+void test_typed_direct_decoder_reuse() {
+    using namespace mpds::av;
+    std::ifstream file(std::string(MPDS_FIXTURE_DIR) + "/multi_codec.mp4", std::ios::binary);
+    auto io = std::make_shared<mpds::utils::MemoryFile>();
+    const Bytes bytes(std::istreambuf_iterator<char>{file}, {});
+    io->write_at(0, bytes);
+    MP4Container container(io);
+    const auto source = container.codec_parameters(1);
+    const auto timescale = container.tracks().at(1).timescale;
+    if (source.codec != CodecId::H264 || container.count(1) < 3)
+        throw std::runtime_error("typed reuse test requires a multi-frame AVC fixture");
+
+    auto make_decoder = [] {
+        return make_gstreamer_decoder(avc_decoder_pipeline(4), {test_schedule()});
+    };
+    auto decode = [&](VideoDecoder& decoder) {
+        std::vector<std::pair<mpds::utils::Fraction, Bytes>> frames;
+        for (std::size_t i = 0; i < container.count(1); ++i) {
+            const auto sample = container.read_sample(1, i);
+            decoder.decode(
+                {sample.payload, mpds::utils::Fraction(sample.timestamp, timescale), std::nullopt,
+                 sample.keyframe ? EncodedVideoChunkType::Key : EncodedVideoChunkType::Delta,
+                 mpds::utils::Fraction(sample.dts.value_or(sample.timestamp), timescale)});
+        }
+        decoder.flush().get();
+        while (auto frame = decoder.try_receive())
+            frames.emplace_back(frame->timestamp, pack_i420(frame->image()));
+        return frames;
+    };
+
+    auto fresh = make_decoder();
+    fresh->configure(decoder_config(source));
+    const auto reference = decode(*fresh);
+    if (reference.size() != container.count(1))
+        throw std::runtime_error("reference direct decoder lost frames");
+    fresh->close();
+
+    auto decoder = make_decoder();
+    std::optional<mpds::Image> retained;
+    for (int cycle = 0; cycle < 32; ++cycle) {
+        decoder->configure(decoder_config(source)); // resets an already configured decoder
+        if (decode(*decoder) != reference)
+            throw std::runtime_error("typed direct decoder reuse changed frame pixels/PTS");
+        decoder->reset();
+        decoder->configure(decoder_config(source));
+        const auto sample = container.read_sample(1, 0);
+        decoder->decode({sample.payload, mpds::utils::Fraction(sample.timestamp, timescale),
+                         std::nullopt, EncodedVideoChunkType::Key,
+                         mpds::utils::Fraction(sample.dts.value_or(sample.timestamp), timescale)});
+        decoder->flush().get();
+        auto frame = decoder->try_receive();
+        if (!frame || frame->timestamp != reference.front().first ||
+            pack_i420(frame->image()) != reference.front().second)
+            throw std::runtime_error("typed direct decoder reset lost first frame");
+        if (cycle == 0)
+            retained = frame->image();
+    }
+    decoder->close();
+    if (!retained || pack_i420(*retained) != reference.front().second)
+        throw std::runtime_error("native frame owner did not survive decoder destruction");
+}
+
 void test_native_image_output() {
     std::ifstream file(std::string(MPDS_FIXTURE_DIR) + "/multi_codec.mp4", std::ios::binary);
     const mpds::av::Bytes bytes(std::istreambuf_iterator<char>{file}, {});
@@ -761,6 +825,35 @@ void test_direct_codec_reconfigure() {
     for (int i = 0; i < frames; ++i)
         if (seen[i] != (i >= first))
             throw std::runtime_error("filtered decoder lost or duplicated a retained frame");
+
+    // A public VideoDecoder must also renegotiate a changed AVC description
+    // on a retained pipeline; the private transport test above is insufficient.
+    auto typed = mpds::av::make_gstreamer_decoder(avc_decoder_pipeline(4), {test_schedule()});
+    for (auto* source : {&a, &b, &a, &b}) {
+        const auto parameters = source->codec_parameters(0);
+        typed->configure(mpds::av::decoder_config(parameters));
+        for (std::size_t i = 0; i < source->count(0); ++i) {
+            const auto sample = source->read_sample(0, i);
+            typed->decode({sample.payload, mpds::utils::Fraction(sample.timestamp, 30000),
+                           std::nullopt,
+                           sample.keyframe ? mpds::av::EncodedVideoChunkType::Key
+                                           : mpds::av::EncodedVideoChunkType::Delta,
+                           mpds::utils::Fraction(sample.dts.value_or(sample.timestamp), 30000)});
+        }
+        typed->flush().get();
+        int count = 0;
+        while (auto frame = typed->try_receive()) {
+            const auto timestamp = mpds::utils::Fraction(count, 25);
+            const auto pixels = mpds::av::pack_i420(frame->image());
+            if (frame->timestamp != timestamp || pixels.size() != 64 * 64 * 3 / 2 ||
+                std::abs(int(pixels.front()) - count * 17) > 24 ||
+                (source == &b && pixels != reference[count].data))
+                throw std::runtime_error("typed decoder changed pixels on AVC renegotiation");
+            ++count;
+        }
+        if (count != frames)
+            throw std::runtime_error("typed AVC renegotiation lost frames");
+    }
 }
 
 void test_dataset_two_h264_tracks(bool minimal = false, int workers = 0) {
@@ -1138,6 +1231,7 @@ int main(int argc, char** argv) {
     }
     test_native_lifecycle();
     test_typed_native_flush();
+    test_typed_direct_decoder_reuse();
     test_bframes();
     test_typed_image_encoder();
     test_mp4_decoder_bridge();

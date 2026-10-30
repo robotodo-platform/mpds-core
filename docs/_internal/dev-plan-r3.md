@@ -38,13 +38,13 @@ operations, exposing `try_receive()` and `wait_for_output()` instead of public
 output/error callbacks. Dataset pulls codec outputs directly without its former
 callback queues. Native 18/18 CTest passes; local H.264 Dataset/TorchCodec
 comparisons show no meaningful regression against the previous callback build.
-The earlier typed-codec migration **did** regress direct-input session reuse:
-recreating the GStreamer decoder/its workers on seeks now consumes about
-265 µs per reset/reconfigure, with 891 thread-creation calls in the full
-benchmark. See the [seek investigation](reports/video-random-seek-profile.md).
-Correct retained-session reset is a priority before further packet-feed
-micro-optimizations. Browser/WASM validation of the revised interface remains
-outstanding.
+The earlier typed-codec migration regressed direct-input decoder reuse. The
+subsequent fix preserves a GStreamer direct decoder across resets and EOS;
+in-place flush retains workers when AVC configuration is unchanged. The local
+full benchmark drops from 891 to 63 thread-creation calls. Four-worker B=2
+exact random reads improve from 701 to 267 µs, ahead of TorchCodec's 321 µs
+in the matched run. See the [seek investigation](reports/video-random-seek-profile.md).
+Queued-input/GPU lifecycle and browser/WASM validation remain separate.
 
 ## Engineering protocol
 

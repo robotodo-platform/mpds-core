@@ -57,6 +57,13 @@ class CodecTransport {
     virtual void finish() = 0;
     virtual bool drained() const = 0;
 
+    // Optional in-place reset, including after EOS. A successful reset
+    // discards pending output but retains decoder resources. The default
+    // keeps backends without reusable sessions on the reconstruction path.
+    virtual bool rewind() {
+        return false;
+    }
+
     std::uint64_t activity_version() const {
         return activity_->version();
     }
