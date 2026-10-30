@@ -711,3 +711,41 @@ improvement. This shortcut was **reverted**. The root cause of the observed
 B=2 sequential gap is primarily **different timing boundaries for FFmpeg
 initialization**, not an established MPDS steady-state decoding regression.
 Do not retain speculative changes merely to optimize the 96-frame average.
+
+## Typed-codec lifecycle regression investigation (30 October 2026)
+
+The later typed VideoDecoder/VideoEncoder refactor changed native reset from
+rewinding a retained direct-input pipeline to destroying and constructing a
+new `GStreamerCodecBackend`. Removing the public output callbacks in commit
+`bc0f410` did **not** remove this lifecycle cost. On this local x86-64 host,
+the committed async-pull implementation passes 18/18 native tests but a
+matched four-worker/five-run comparison measures B=2 exact random reads at
+**701.1 µs** versus **319.7 µs** in TorchCodec 0.9.0. Output layouts and
+the underlying FFmpeg versions differ.
+
+Instrumentation on the same full Dataset benchmark (four decoder workers)
+found a median **166 µs** in `decoder.reset()` and **99 µs** in
+`decoder.configure()` for noninitial reconfigurations; about 265 µs of
+the ~700 µs random-read time is spent recreating the decoder. `strace -f -c
+-e clone,clone3` measured **891 clone3 calls**, including initialization,
+writing, reading and seeks, in the clean committed build. The preceding
+direct-input implementation's retained session had only 53 calls in its
+historical full benchmark, with zero new FFmpeg workers on a repeat seek
+pass. This is strong evidence that the typed lifecycle lost worker reuse;
+the runs are from different revisions, so the syscall totals are not a
+fully controlled A/B experiment.
+
+The ~23–24 ms first-read spike is a separate **first decoder element
+instantiation** cost: reversing the order of B=0/B=2 workloads moves the
+spike to whichever runs first. Pre-instantiating `avdec_h264` at benchmark
+startup reduces the first timed read to ~1.1 ms, moving rather than removing
+that initialization cost. The prewarm was not retained.
+
+Two temporary scheduling/transport ablations were rejected: yielding the
+Dataset coroutine every fourth submitted packet worsened random latency,
+while queued GStreamer input remained slower than the direct-input path.
+Both diagnostic changes were reverted. **Next priority:** restore
+correct decoder-session/worker reuse through the native backend's
+supported flush/reset semantics, preserving exact B-frame seek/pixel identity
+and reset cancellation. Do not introduce a libavcodec backend, generic
+adapter abstraction, or merely move startup cost out of a timed section.
