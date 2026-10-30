@@ -26,10 +26,14 @@ struct Counts {
 
 // This controlled transport tests the production async-pull/lifecycle driver;
 // it makes no claim about any native or browser codec implementation.
-class Transport final : public av::detail::CodecTransport {
+template <bool Encoding>
+class Transport final : public std::conditional_t<Encoding, av::detail::EncoderTransport,
+                                                  av::detail::DecoderTransport> {
+    using Input = std::conditional_t<Encoding, av::detail::EncoderInput, EncodedVideoChunk>;
+    using Output = std::conditional_t<Encoding, EncodedVideoChunk, VideoFrame>;
   public:
-    Transport(std::shared_ptr<Counts> counts, bool encoding, bool bad_rewind = false)
-        : counts_(std::move(counts)), encoding_(encoding), bad_rewind_(bad_rewind) {
+    Transport(std::shared_ptr<Counts> counts, bool bad_rewind = false)
+        : counts_(std::move(counts)), bad_rewind_(bad_rewind) {
         ++counts_->alive;
     }
 
@@ -37,34 +41,31 @@ class Transport final : public av::detail::CodecTransport {
         --counts_->alive;
     }
 
-    void submit(av::detail::TransportBuffer input) override {
-        if (!input.data.empty() && input.data[0] == 255)
-            throw std::runtime_error("backend failure");
-        if (encoding_) {
-            input.data = {input.frame ? test::pixel(input.frame->image())
-                                      : test::pixel(*input.image)};
-            input.image.reset();
-            input.frame.reset();
+    void submit(Input input) override {
+        if constexpr (Encoding) {
+            outputs_.emplace_back(Bytes{test::pixel(input.frame.image())},
+                                  input.frame.timestamp, input.frame.duration,
+                                  input.options.key_frame ? EncodedVideoChunkType::Key
+                                                          : EncodedVideoChunkType::Delta);
         } else {
-            input.image = test::gray(input.data.at(0));
-            input.data.clear();
-            input.dts.reset();
+            if (!input.data.empty() && input.data[0] == 255)
+                throw std::runtime_error("backend failure");
+            outputs_.emplace_back(test::gray(input.data.at(0)), input.timestamp, input.duration);
         }
-        outputs_.push_back(std::move(input));
-        notify_activity();
+        this->notify_activity();
     }
 
-    std::optional<av::detail::TransportBuffer> drain() override {
+    std::optional<Output> drain() override {
         if (outputs_.empty())
             return {};
-        auto frame = std::move(outputs_.front());
+        auto output = std::move(outputs_.front());
         outputs_.pop_front();
-        return frame;
+        return output;
     }
 
     void finish() override {
         finished_ = true;
-        notify_activity();
+        this->notify_activity();
     }
 
     bool drained() const override {
@@ -80,15 +81,15 @@ class Transport final : public av::detail::CodecTransport {
     void configure_input(const CodecParameters&) override {}
 
     std::optional<CodecParameters> output_parameters() const override {
-        return encoding_
-                   ? std::optional(CodecParameters{CodecId::MJPEG, {}, BitstreamFormat::JPEG, 1, 1})
-                   : std::nullopt;
+        if constexpr (Encoding)
+            return CodecParameters{CodecId::MJPEG, {}, BitstreamFormat::JPEG, 1, 1};
+        return std::nullopt;
     }
 
   private:
     std::shared_ptr<Counts> counts_;
-    bool encoding_, finished_ = false, bad_rewind_ = false;
-    std::deque<av::detail::TransportBuffer> outputs_;
+    bool finished_ = false, bad_rewind_ = false;
+    std::deque<Output> outputs_;
 };
 } // namespace
 
@@ -110,7 +111,7 @@ int main() {
     std::vector<int> pixels;
     std::vector<utils::Fraction> timestamps;
     auto decoder = av::detail::make_video_decoder(
-        {executor.schedule()}, [counts] { return std::make_unique<Transport>(counts, false); });
+        {executor.schedule()}, [counts] { return std::make_unique<Transport<false>>(counts); });
     assert(decoder->state() == CodecState::Unconfigured && decoder->decode_queue_size() == 0);
     rejects([&] { decoder->decode({{1}, utils::Fraction(1, 3)}); });
     decoder->configure({"mjpeg", {}, 1, 1});
@@ -165,20 +166,25 @@ int main() {
     unsigned encoded = 0;
     auto encoder =
         av::detail::make_video_encoder({executor.schedule()}, [counts](const VideoEncoderConfig&) {
-            return std::make_unique<Transport>(counts, true);
+            return std::make_unique<Transport<true>>(counts);
         });
     encoder->configure({"mjpeg", 1, 1});
     encoder->encode({test::gray(9), utils::Fraction(-5, 11)}, {true});
+    encoder->encode({test::gray(10), utils::Fraction(1, 11)}, {false});
     encoder->flush().get();
     while (auto output = encoder->try_receive()) {
         auto& [chunk, metadata] = *output;
-        assert(chunk.data == Bytes{9});
-        assert(chunk.timestamp == utils::Fraction(-5, 11));
-        assert(chunk.type == EncodedVideoChunkType::Key);
-        assert(metadata.decoder_config && metadata.decoder_config->codec == "mjpeg");
+        assert(chunk.data == Bytes{static_cast<std::uint8_t>(9 + encoded)});
+        assert(chunk.timestamp == (encoded == 0 ? utils::Fraction(-5, 11)
+                                                : utils::Fraction(1, 11)));
+        assert(chunk.type == (encoded == 0 ? EncodedVideoChunkType::Key
+                                          : EncodedVideoChunkType::Delta));
+        assert(static_cast<bool>(metadata.decoder_config) == (encoded == 0));
+        if (metadata.decoder_config)
+            assert(metadata.decoder_config->codec == "mjpeg");
         ++encoded;
     }
-    assert(encoded == 1 && encoder->state() == CodecState::Configured);
+    assert(encoded == 2 && encoder->state() == CodecState::Configured);
     encoder->reset();
     assert(encoder->state() == CodecState::Unconfigured && counts->alive == 0);
     encoder->close();
@@ -186,7 +192,7 @@ int main() {
     // Pulling output does not extend the session lifetime after its owner closes.
     std::unique_ptr<VideoDecoder> self;
     self = av::detail::make_video_decoder(
-        {executor.schedule()}, [counts] { return std::make_unique<Transport>(counts, false); });
+        {executor.schedule()}, [counts] { return std::make_unique<Transport<false>>(counts); });
     self->configure({"mjpeg", {}, 1, 1});
     self->decode({{7}, utils::Fraction{}});
     self->flush().get();
@@ -198,7 +204,7 @@ int main() {
 
     // A backend rewind failure must not strand a canceled flush waiter.
     auto failing_rewind = av::detail::make_video_decoder({executor.schedule()}, [counts] {
-        return std::make_unique<Transport>(counts, false, true);
+        return std::make_unique<Transport<false>>(counts, true);
     });
     failing_rewind->configure({"mjpeg", {}, 1, 1});
     failing_rewind->decode({{12}, utils::Fraction{}});

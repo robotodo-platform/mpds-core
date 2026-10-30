@@ -5,6 +5,7 @@
 #include <deque>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -21,21 +22,22 @@ struct Flush {
     std::exception_ptr error;
 };
 
+template <class Input, class Result>
 struct Core {
     std::recursive_mutex mutex;
     CodecState state = CodecState::Configured;
-    std::unique_ptr<CodecTransport> session;
-    TransportFactory restart;
+    std::unique_ptr<CodecTransport<Input, Result>> session;
+    std::function<std::unique_ptr<CodecTransport<Input, Result>>()> restart;
     utils::Schedule schedule;
 
     struct Output {
-        TransportBuffer buffer;
+        Result buffer;
         std::optional<CodecParameters> parameters;
     };
 
     std::deque<Output> outputs;
     std::shared_ptr<utils::AsyncEvent> changed = std::make_shared<utils::AsyncEvent>();
-    std::deque<std::variant<TransportBuffer, std::shared_ptr<Flush>>> commands;
+    std::deque<std::variant<Input, std::shared_ptr<Flush>>> commands;
     std::shared_ptr<Flush> flushing;
     std::size_t queued_inputs = 0;
     std::optional<utils::Fraction> threshold;
@@ -72,21 +74,24 @@ struct Core {
     }
 };
 
-void fail(const std::shared_ptr<Core>& core, std::exception_ptr error) {
+template <class Input, class Output>
+void fail(const std::shared_ptr<Core<Input, Output>>& core, std::exception_ptr error) {
     std::lock_guard lock(core->mutex);
     if (core->state == CodecState::Configured)
         core->abort(CodecState::Closed, error);
 }
 
-void deliver(const std::shared_ptr<Core>& core, TransportBuffer output,
+template <class Input, class Output>
+void deliver(const std::shared_ptr<Core<Input, Output>>& core, Output output,
              std::optional<CodecParameters> parameters) {
-    if (!core->threshold || output.pts >= *core->threshold) {
+    if (!core->threshold || output.timestamp >= *core->threshold) {
         core->outputs.push_back({std::move(output), std::move(parameters)});
         core->changed->signal();
     }
 }
 
-utils::Task<void> pump(std::shared_ptr<Core> core) {
+template <class Input, class Output>
+utils::Task<void> pump(std::shared_ptr<Core<Input, Output>> core) {
     co_await utils::schedule_on(core->schedule);
     try {
         while (true) {
@@ -115,7 +120,7 @@ utils::Task<void> pump(std::shared_ptr<Core> core) {
                 } else if (!core->commands.empty()) {
                     auto command = std::move(core->commands.front());
                     core->commands.pop_front();
-                    if (auto* input = std::get_if<TransportBuffer>(&command)) {
+                    if (auto* input = std::get_if<Input>(&command)) {
                         --core->queued_inputs;
                         core->session->submit(std::move(*input));
                     } else {
@@ -134,7 +139,9 @@ utils::Task<void> pump(std::shared_ptr<Core> core) {
     }
 }
 
-utils::Task<void> wait_flush(std::shared_ptr<Core> core, std::shared_ptr<Flush> ticket) {
+template <class Input, class Output>
+utils::Task<void> wait_flush(std::shared_ptr<Core<Input, Output>> core,
+                             std::shared_ptr<Flush> ticket) {
     while (true) {
         const auto observed = ticket->changed->version();
         {
@@ -149,6 +156,7 @@ utils::Task<void> wait_flush(std::shared_ptr<Core> core, std::shared_ptr<Flush> 
     }
 }
 
+template <class Input, class Output>
 class Driver {
   public:
     explicit Driver(utils::Schedule schedule) : schedule_(std::move(schedule)) {
@@ -186,7 +194,8 @@ class Driver {
         return core_->queued_inputs;
     }
 
-    void configure(TransportFactory factory, std::optional<CodecParameters> source = {}) {
+    void configure(std::function<std::unique_ptr<CodecTransport<Input, Output>>()> factory,
+                   std::optional<CodecParameters> source = {}) {
         if (state() == CodecState::Closed)
             throw std::logic_error("codec is closed");
         reset();
@@ -199,7 +208,7 @@ class Driver {
                 (void)session->configure_input(*source);
             return session;
         };
-        auto core = std::make_shared<Core>();
+        auto core = std::make_shared<Core<Input, Output>>();
         core->session = std::move(session);
         core->restart = std::move(create);
         core->schedule = schedule_;
@@ -208,21 +217,23 @@ class Driver {
         task_->start();
     }
 
-    void send(TransportBuffer input, bool decoding) {
+    void send(Input input) {
         auto core = checked();
         std::lock_guard lock(core->mutex);
         core->check();
-        if (decoding && core->needs_key && !input.keyframe)
-            throw std::invalid_argument("decoder requires a key chunk after configure/flush");
+        if constexpr (std::is_same_v<Input, EncodedVideoChunk>) {
+            if (core->needs_key && input.type != EncodedVideoChunkType::Key)
+                throw std::invalid_argument("decoder requires a key chunk after configure/flush");
+        }
         core->commands.emplace_back(std::move(input));
         core->idle = false;
         ++core->queued_inputs;
-        if (decoding)
+        if constexpr (std::is_same_v<Input, EncodedVideoChunk>)
             core->needs_key = false;
         core->session->wake();
     }
 
-    std::optional<Core::Output> try_receive() {
+    std::optional<typename Core<Input, Output>::Output> try_receive() {
         auto core = checked();
         std::lock_guard lock(core->mutex);
         core->check();
@@ -288,7 +299,7 @@ class Driver {
     }
 
   private:
-    std::shared_ptr<Core> checked() const {
+    std::shared_ptr<Core<Input, Output>> checked() const {
         if (!core_)
             throw std::logic_error("codec is not configured");
         return core_;
@@ -319,8 +330,8 @@ class Driver {
     }
 
     utils::Schedule schedule_;
-    std::shared_ptr<Core> core_;
-    std::unique_ptr<CodecTransport> spare_;
+    std::shared_ptr<Core<Input, Output>> core_;
+    std::unique_ptr<CodecTransport<Input, Output>> spare_;
     std::unique_ptr<utils::Task<void>> task_;
     bool closed_ = false;
 };
@@ -346,26 +357,14 @@ class Decoder final : public VideoDecoder {
         (void)chunk.timestamp.numerator();
         if (chunk.duration && *chunk.duration < utils::Fraction{})
             throw std::invalid_argument("chunk duration must not be negative");
-        TransportBuffer input{std::move(chunk.data),
-                              chunk.timestamp,
-                              chunk.decode_timestamp,
-                              chunk.duration,
-                              chunk.type == EncodedVideoChunkType::Key,
-                              std::nullopt,
-                              std::nullopt};
-        driver_.send(std::move(input), true);
+        driver_.send(std::move(chunk));
     }
 
     std::optional<VideoFrame> try_receive() override {
         auto output = driver_.try_receive();
         if (!output)
             return std::nullopt;
-        if (output->buffer.frame)
-            return std::move(output->buffer.frame);
-        if (output->buffer.image)
-            return VideoFrame(std::move(*output->buffer.image), output->buffer.pts,
-                              output->buffer.duration);
-        throw std::runtime_error("decoder returned bytes instead of a VideoFrame");
+        return std::move(output->buffer);
     }
 
     utils::Task<void> wait_for_output() override {
@@ -390,7 +389,7 @@ class Decoder final : public VideoDecoder {
 
   private:
     TransportFactory factory_;
-    Driver driver_;
+    Driver<EncodedVideoChunk, VideoFrame> driver_;
 };
 
 class Encoder final : public VideoEncoder {
@@ -423,12 +422,7 @@ class Encoder final : public VideoEncoder {
             throw std::invalid_argument("frame duration must not be negative");
         if (frame.width() != config_.width || frame.height() != config_.height)
             throw std::invalid_argument("frame dimensions do not match encoder configuration");
-        TransportBuffer input;
-        input.pts = frame.timestamp;
-        input.duration = frame.duration;
-        input.keyframe = options.key_frame;
-        input.frame = std::move(frame);
-        driver_.send(std::move(input), false);
+        driver_.send(EncoderInput{std::move(frame), options});
     }
 
     std::optional<EncodedVideoChunkOutput> try_receive() override {
@@ -437,7 +431,7 @@ class Encoder final : public VideoEncoder {
             return std::nullopt;
         auto& packet = output->buffer;
         auto& parameters = output->parameters;
-        if (packet.image || packet.frame || !parameters)
+        if (!parameters)
             throw std::runtime_error("encoder did not provide encoded data/config");
         if (codec_parameters({config_.codec, {}, 0, 0}).codec != parameters->codec)
             throw std::runtime_error("encoder returned a different configured codec");
@@ -450,11 +444,7 @@ class Encoder final : public VideoEncoder {
             metadata.decoder_config = description;
             metadata_ = std::move(description);
         }
-        return EncodedVideoChunkOutput{
-            {std::move(packet.data), packet.pts, packet.duration,
-             packet.keyframe ? EncodedVideoChunkType::Key : EncodedVideoChunkType::Delta,
-             packet.dts},
-            std::move(metadata)};
+        return EncodedVideoChunkOutput{std::move(packet), std::move(metadata)};
     }
 
     utils::Task<void> wait_for_output() override {
@@ -477,7 +467,7 @@ class Encoder final : public VideoEncoder {
     EncoderTransportFactory factory_;
     VideoEncoderConfig config_;
     std::optional<VideoDecoderConfig> metadata_;
-    Driver driver_;
+    Driver<EncoderInput, EncodedVideoChunk> driver_;
 };
 
 } // namespace

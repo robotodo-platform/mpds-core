@@ -22,7 +22,6 @@
 
 namespace mpds::av {
 using detail::CodecTransport;
-using detail::TransportBuffer;
 #ifdef MPDS_HAS_GSTREAMER_CUDA
 struct GStreamerCudaContext {
     explicit GStreamerCudaContext(unsigned int device_id)
@@ -41,15 +40,20 @@ struct GStreamerCudaContext {
 };
 #endif
 
-class GStreamerCodecBackend final : public CodecTransport {
+template <bool Encoding>
+class GStreamerCodecBackend final
+    : public CodecTransport<std::conditional_t<Encoding, detail::EncoderInput, EncodedVideoChunk>,
+                            std::conditional_t<Encoding, EncodedVideoChunk, VideoFrame>> {
+    using Input = std::conditional_t<Encoding, detail::EncoderInput, EncodedVideoChunk>;
+    using Output = std::conditional_t<Encoding, EncodedVideoChunk, VideoFrame>;
   public:
-    explicit GStreamerCodecBackend(GStreamerPipeline config, bool image_output);
+    explicit GStreamerCodecBackend(GStreamerPipeline config);
     ~GStreamerCodecBackend() override;
     GStreamerCodecBackend(const GStreamerCodecBackend&) = delete;
     GStreamerCodecBackend& operator=(const GStreamerCodecBackend&) = delete;
-    void submit(TransportBuffer input) override;
-    std::optional<TransportBuffer> drain() override;
-    std::optional<TransportBuffer> drain_at_or_after(utils::Fraction min_pts) override;
+    void submit(Input input) override;
+    std::optional<Output> drain() override;
+    std::optional<Output> drain_at_or_after(utils::Fraction min_pts) override;
     void finish() override;
     bool drained() const override;
     bool rewind() override;
@@ -57,7 +61,7 @@ class GStreamerCodecBackend final : public CodecTransport {
     void configure_input(const CodecParameters& source) override;
 
   private:
-    std::optional<TransportBuffer> drain_filtered(std::optional<utils::Fraction> min_pts);
+    std::optional<Output> drain_filtered(std::optional<utils::Fraction> min_pts);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
@@ -369,10 +373,11 @@ std::optional<CodecParameters> from_caps(const GstCaps* caps) {
 }
 } // namespace
 
-struct GStreamerCodecBackend::Impl {
+template <bool Encoding>
+struct GStreamerCodecBackend<Encoding>::Impl {
     GStreamerCodecBackend* owner;
     GStreamerPipeline config;
-    bool image_output;
+    static constexpr bool image_output = !Encoding;
     GstElement* pipeline = nullptr;
     GstElement* source = nullptr;
     GstElement* sink = nullptr;
@@ -399,8 +404,8 @@ struct GStreamerCodecBackend::Impl {
     std::mutex description_mutex;
     std::optional<CodecParameters> output_parameters;
 
-    Impl(GStreamerCodecBackend* o, GStreamerPipeline c, bool images)
-        : owner(o), config(std::move(c)), image_output(images) {
+    Impl(GStreamerCodecBackend* o, GStreamerPipeline c)
+        : owner(o), config(std::move(c)) {
         if (sync_feed && config.input_caps.media_type == "video/x-raw")
             throw std::invalid_argument("direct GStreamer input currently supports decoders only");
     }
@@ -643,34 +648,44 @@ struct GStreamerCodecBackend::Impl {
     }
 };
 
-GStreamerCodecBackend::GStreamerCodecBackend(GStreamerPipeline config, bool image_output)
-    : impl_(std::make_unique<Impl>(this, std::move(config), image_output)) {
+template <bool Encoding>
+GStreamerCodecBackend<Encoding>::GStreamerCodecBackend(GStreamerPipeline config)
+    : impl_(std::make_unique<Impl>(this, std::move(config))) {
     initialize();
     impl_->start();
 }
 
-GStreamerCodecBackend::~GStreamerCodecBackend() {
+template <bool Encoding>
+GStreamerCodecBackend<Encoding>::~GStreamerCodecBackend() {
     impl_->close();
 }
 
-void GStreamerCodecBackend::submit(TransportBuffer b) {
+template <bool Encoding>
+void GStreamerCodecBackend<Encoding>::submit(Input input) {
     impl_->check_bus();
     if (impl_->finishing)
         throw std::logic_error("submit after finish");
-    if (b.frame && !b.image)
-        b.image = b.frame->image();
-    if (b.image) {
-        if (!b.data.empty() || impl_->config.input_caps.media_type != "video/x-raw")
-            throw std::invalid_argument("raw Image input requires a raw-video encoder");
-        // Caps are the negotiated backend format. Never implicitly
-        // reinterpret device memory or convert the color matrix.
-        const char* expected_format = b.image->format() == mpds::PixelFormat::YUV420P ? "I420"
-                                      : b.image->format() == mpds::PixelFormat::NV12  ? "NV12"
-                                                                                      : nullptr;
+
+    const Image* image = nullptr;
+    const Bytes* bytes = nullptr;
+    utils::Fraction timestamp;
+    std::optional<utils::Fraction> decode_timestamp, duration;
+    bool keyframe;
+    if constexpr (Encoding) {
+        image = &input.frame.image();
+        timestamp = input.frame.timestamp;
+        duration = input.frame.duration;
+        keyframe = input.options.key_frame;
+        if (image->width() == 0 || image->height() == 0)
+            throw std::invalid_argument("invalid raw video frame");
+        // Caps are the negotiated backend format. Never reinterpret a device
+        // image or silently convert its color matrix.
+        const char* expected_format = image->format() == mpds::PixelFormat::YUV420P ? "I420"
+                                      : image->format() == mpds::PixelFormat::NV12  ? "NV12"
+                                                                                     : nullptr;
         if (!expected_format || (impl_->config.input_caps.memory_feature &&
                                  *impl_->config.input_caps.memory_feature != "memory:SystemMemory"))
             throw std::invalid_argument("unsupported Image format or memory domain");
-
         bool format_declared = false;
         for (const auto& [key, value] : impl_->config.input_caps.strings) {
             if (key == "format") {
@@ -683,50 +698,63 @@ void GStreamerCodecBackend::submit(TransportBuffer b) {
             throw std::invalid_argument("Image input requires an explicit raw-video format");
         for (const auto& [key, value] : impl_->config.input_caps.integers) {
             if ((key == "width" &&
-                 (value <= 0 || b.image->width() != static_cast<std::uint32_t>(value))) ||
+                 (value <= 0 || image->width() != static_cast<std::uint32_t>(value))) ||
                 (key == "height" &&
-                 (value <= 0 || b.image->height() != static_cast<std::uint32_t>(value))))
+                 (value <= 0 || image->height() != static_cast<std::uint32_t>(value))))
                 throw std::invalid_argument("Image dimensions do not match raw-video caps");
         }
+    } else {
+        bytes = &input.data;
+        timestamp = input.timestamp;
+        decode_timestamp = input.decode_timestamp;
+        duration = input.duration;
+        keyframe = input.type == EncodedVideoChunkType::Key;
     }
+
     auto shift = impl_->input_shift;
     if (!impl_->first_input_pts) {
-        const auto earliest = b.dts && *b.dts < b.pts ? *b.dts : b.pts;
+        const auto earliest = decode_timestamp && *decode_timestamp < timestamp
+                                  ? *decode_timestamp : timestamp;
         if (earliest < utils::Fraction{})
             shift = utils::Fraction{} - earliest;
     }
-    // Validate the transport clock before allocating a GstBuffer or committing
-    // the first-frame mapping. Keep exact rational timestamps in the adapter.
-    const auto pts = to_gst(b.pts + shift);
-    const auto dts = to_gst(b.dts ? std::optional(*b.dts + shift) : std::nullopt);
-    const auto duration = to_gst(b.duration);
-    if (impl_->config.input_caps.media_type != "video/x-raw") {
-        const auto [it, inserted] =
-            impl_->timestamp_remap.try_emplace(pts, Impl::TimestampMapping{b.pts + shift, 0});
-        if (!inserted && it->second.exact != b.pts + shift)
+    // Validate transport clock before allocating the GstBuffer or committing
+    // the first-frame timestamp mapping. Rational PTS remain exact.
+    const auto pts = to_gst(timestamp + shift);
+    const auto dts = to_gst(decode_timestamp ? std::optional(*decode_timestamp + shift)
+                                             : std::nullopt);
+    const auto gst_duration = to_gst(duration);
+    if constexpr (!Encoding) {
+        const auto [it, inserted] = impl_->timestamp_remap.try_emplace(
+            pts, typename Impl::TimestampMapping{timestamp + shift, 0});
+        if (!inserted && it->second.exact != timestamp + shift)
             throw std::invalid_argument("distinct presentation times collide on GstClockTime");
         ++it->second.pending;
     }
-    auto* buffer = b.image ? wrap_cpu_image(*b.image)
-                           : gst_buffer_new_allocate(nullptr, b.data.size(), nullptr);
+    auto* buffer = image ? wrap_cpu_image(*image)
+                         : gst_buffer_new_allocate(nullptr, bytes->size(), nullptr);
     if (!buffer)
         throw std::bad_alloc();
     std::unique_ptr<GstBuffer, decltype(&gst_buffer_unref)> pending(buffer, &gst_buffer_unref);
-    if (!b.image && !b.data.empty())
-        gst_buffer_fill(buffer, 0, b.data.data(), b.data.size());
+    if (bytes && !bytes->empty())
+        gst_buffer_fill(buffer, 0, bytes->data(), bytes->size());
     GST_BUFFER_PTS(buffer) = pts;
     GST_BUFFER_DTS(buffer) = dts;
-    GST_BUFFER_DURATION(buffer) = duration;
-    if (!b.image && !b.keyframe)
-        GST_BUFFER_FLAG_SET(buffer, GST_BUFFER_FLAG_DELTA_UNIT);
+    GST_BUFFER_DURATION(buffer) = gst_duration;
+    if constexpr (!Encoding) {
+        if (!keyframe)
+            GST_BUFFER_FLAG_SET(buffer, GST_BUFFER_FLAG_DELTA_UNIT);
+    }
     const bool first_input = !impl_->first_input_pts;
     if (first_input) {
-        impl_->first_input_pts = b.pts;
+        impl_->first_input_pts = timestamp;
         impl_->input_shift = shift;
     }
-    if (b.image && b.keyframe && !first_input) {
-        std::lock_guard lock(impl_->key_request_mutex);
-        impl_->key_requests.insert(pts);
+    if constexpr (Encoding) {
+        if (keyframe && !first_input) {
+            std::lock_guard lock(impl_->key_request_mutex);
+            impl_->key_requests.insert(pts);
+        }
     }
     GstFlowReturn status;
     if (impl_->sync_feed) {
@@ -746,20 +774,24 @@ void GStreamerCodecBackend::submit(TransportBuffer b) {
         throw std::runtime_error("GStreamer push failed");
 }
 
-std::optional<TransportBuffer> GStreamerCodecBackend::drain() {
+template <bool Encoding>
+std::optional<typename GStreamerCodecBackend<Encoding>::Output>
+GStreamerCodecBackend<Encoding>::drain() {
     return drain_filtered(std::nullopt);
 }
 
-std::optional<TransportBuffer> GStreamerCodecBackend::drain_at_or_after(utils::Fraction min_pts) {
+template <bool Encoding>
+std::optional<typename GStreamerCodecBackend<Encoding>::Output>
+GStreamerCodecBackend<Encoding>::drain_at_or_after(utils::Fraction min_pts) {
     return drain_filtered(min_pts);
 }
 
-std::optional<TransportBuffer>
-GStreamerCodecBackend::drain_filtered(std::optional<utils::Fraction> min_pts) {
+template <bool Encoding>
+std::optional<typename GStreamerCodecBackend<Encoding>::Output>
+GStreamerCodecBackend<Encoding>::drain_filtered(std::optional<utils::Fraction> min_pts) {
     impl_->check_bus();
     while (true) {
-        // New-sample and EOS callbacks wake suspended Dataset operations.
-        // Never block an event-loop or codec worker thread here.
+        // Avoid blocking the serial codec dispatcher on GStreamer output.
         auto* pulled = gst_app_sink_try_pull_sample(GST_APP_SINK(impl_->sink), 0);
         if (!pulled) {
             impl_->check_bus();
@@ -767,79 +799,70 @@ GStreamerCodecBackend::drain_filtered(std::optional<utils::Fraction> min_pts) {
         }
         std::unique_ptr<GstSample, decltype(&gst_sample_unref)> sample(pulled, &gst_sample_unref);
         auto description = from_caps(gst_sample_get_caps(sample.get()));
-        const bool encoding =
-            impl_->config.input_caps.media_type == "video/x-raw" && description.has_value();
         if (description) {
             std::lock_guard lock(impl_->description_mutex);
             impl_->output_parameters = std::move(description);
         }
         auto* buffer = gst_sample_get_buffer(sample.get());
-        TransportBuffer result;
         auto pts = from_gst(GST_BUFFER_PTS(buffer));
-        if (!pts.has_value())
+        if (!pts)
             throw std::runtime_error("GStreamer output has no presentation timestamp");
-        result.pts = *pts;
-        result.dts = from_gst(GST_BUFFER_DTS(buffer));
-        result.duration = from_gst(GST_BUFFER_DURATION(buffer));
-        result.keyframe = !GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_DELTA_UNIT);
+        auto dts = from_gst(GST_BUFFER_DTS(buffer));
+        auto duration = from_gst(GST_BUFFER_DURATION(buffer));
         if (!impl_->output_shift) {
-            // Raw-video encoders such as x264enc move their output clock far into
-            // the future to avoid negative GstClockTime DTS for reordered frames.
-            // The first encoded access unit represents the first submitted frame;
-            // restore the submitted clock, including the original DTS preroll.
-            impl_->output_shift =
-                encoding ? result.pts - *impl_->first_input_pts : impl_->input_shift;
+            // Encoder clocks may be shifted to accommodate reordered DTS.
+            impl_->output_shift = Encoding ? *pts - *impl_->first_input_pts : impl_->input_shift;
         }
-        result.pts = result.pts - *impl_->output_shift;
-        if (!encoding) {
+        *pts = *pts - *impl_->output_shift;
+        if constexpr (!Encoding) {
             const auto it = impl_->timestamp_remap.find(GST_BUFFER_PTS(buffer));
             if (it != impl_->timestamp_remap.end()) {
-                result.pts = it->second.exact - *impl_->output_shift;
+                *pts = it->second.exact - *impl_->output_shift;
                 if (--it->second.pending == 0)
                     impl_->timestamp_remap.erase(it);
             }
         }
-        if (result.dts)
-            result.dts = *result.dts - *impl_->output_shift;
-        if (encoding && impl_->first_input_pts && impl_->config.input_caps.framerate) {
-            const auto frame_rate = *impl_->config.input_caps.framerate;
-            result.pts = restore_encoder_clock(result.pts, *impl_->first_input_pts, frame_rate);
-            if (result.dts)
-                result.dts =
-                    restore_encoder_clock(*result.dts, *impl_->first_input_pts, frame_rate);
+        if (dts)
+            *dts = *dts - *impl_->output_shift;
+        if constexpr (Encoding) {
+            if (impl_->first_input_pts && impl_->config.input_caps.framerate) {
+                const auto frame_rate = *impl_->config.input_caps.framerate;
+                *pts = restore_encoder_clock(*pts, *impl_->first_input_pts, frame_rate);
+                if (dts)
+                    *dts = restore_encoder_clock(*dts, *impl_->first_input_pts, frame_rate);
+            }
         }
-
-        // An earlier picture has already been decoded and updated all codec
-        // state. A seek caller does not need its pixel payload: discard the
-        // sample before mapping/copying often hundreds of kilobytes of data.
-        if (min_pts && result.pts < *min_pts)
+        // Discard preroll before materializing any pixel payload.
+        if (min_pts && *pts < *min_pts)
             continue;
-
-        if (impl_->image_output) {
+        if constexpr (!Encoding) {
             auto* caps = gst_sample_get_caps(sample.get());
             GstVideoInfo info{};
             if (!caps || !gst_video_info_from_caps(&info, caps))
                 throw std::runtime_error("decoded GStreamer frame has invalid video caps");
             auto retained =
                 std::shared_ptr<GstSample>(gst_sample_ref(sample.get()), &gst_sample_unref);
-            result.frame.emplace([retained] { return retain_cpu_image(retained.get()); },
-                                 static_cast<std::uint32_t>(GST_VIDEO_INFO_WIDTH(&info)),
-                                 static_cast<std::uint32_t>(GST_VIDEO_INFO_HEIGHT(&info)),
-                                 result.pts, result.duration);
-            return result;
+            return VideoFrame([retained] { return retain_cpu_image(retained.get()); },
+                              static_cast<std::uint32_t>(GST_VIDEO_INFO_WIDTH(&info)),
+                              static_cast<std::uint32_t>(GST_VIDEO_INFO_HEIGHT(&info)),
+                              *pts, duration);
+        } else {
+            GstMapInfo map{};
+            if (!gst_buffer_map(buffer, &map, GST_MAP_READ))
+                throw std::runtime_error("GStreamer map failed");
+            auto unmap = [&map](GstBuffer* b) { gst_buffer_unmap(b, &map); };
+            std::unique_ptr<GstBuffer, decltype(unmap)> mapped(buffer, unmap);
+            return EncodedVideoChunk{Bytes(map.data, map.data + map.size), *pts, duration,
+                                     GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_DELTA_UNIT)
+                                         ? EncodedVideoChunkType::Delta
+                                         : EncodedVideoChunkType::Key,
+                                     dts};
         }
-
-        GstMapInfo map{};
-        if (!gst_buffer_map(buffer, &map, GST_MAP_READ))
-            throw std::runtime_error("GStreamer map failed");
-        auto unmap = [&map](GstBuffer* b) { gst_buffer_unmap(b, &map); };
-        std::unique_ptr<GstBuffer, decltype(unmap)> mapped(buffer, unmap);
-        result.data.assign(map.data, map.data + map.size);
-        return result;
     }
 }
+template <bool Encoding>
 
-void GStreamerCodecBackend::finish() {
+void GStreamerCodecBackend<Encoding>::finish() {
     impl_->check_bus();
     if (!impl_->finishing) {
         if (impl_->sync_feed) {
@@ -861,13 +884,15 @@ void GStreamerCodecBackend::finish() {
         impl_->finishing = true;
     }
 }
+template <bool Encoding>
 
-bool GStreamerCodecBackend::drained() const {
+bool GStreamerCodecBackend<Encoding>::drained() const {
     impl_->check_bus();
     return impl_->finishing && gst_app_sink_is_eos(GST_APP_SINK(impl_->sink));
 }
+template <bool Encoding>
 
-bool GStreamerCodecBackend::rewind() {
+bool GStreamerCodecBackend<Encoding>::rewind() {
     if (!impl_->sync_feed || !impl_->image_output || impl_->bus_error)
         return false;
     impl_->check_bus();
@@ -895,13 +920,15 @@ bool GStreamerCodecBackend::rewind() {
     }
     return true;
 }
+template <bool Encoding>
 
-std::optional<CodecParameters> GStreamerCodecBackend::output_parameters() const {
+std::optional<CodecParameters> GStreamerCodecBackend<Encoding>::output_parameters() const {
     std::lock_guard lock(impl_->description_mutex);
     return impl_->output_parameters;
 }
+template <bool Encoding>
 
-void GStreamerCodecBackend::configure_input(const CodecParameters& source) {
+void GStreamerCodecBackend<Encoding>::configure_input(const CodecParameters& source) {
     auto* caps = build_caps(impl_->config.input_caps);
     auto expected = from_caps(caps);
     if (!expected || expected->codec != source.codec ||
@@ -938,7 +965,7 @@ std::unique_ptr<VideoDecoder> make_gstreamer_decoder(GStreamerPipeline pipeline,
     if (pipeline.input_caps.media_type == "video/x-raw")
         throw std::invalid_argument("decoder pipeline requires encoded video input");
     return detail::make_video_decoder(std::move(init), [pipeline = std::move(pipeline)] {
-        return std::make_unique<GStreamerCodecBackend>(pipeline, true);
+        return std::make_unique<GStreamerCodecBackend<false>>(pipeline);
     });
 }
 
@@ -1008,7 +1035,7 @@ std::unique_ptr<VideoEncoder> make_gstreamer_encoder(GStreamerPipeline pipeline,
                 throw std::invalid_argument("GStreamer framerate is not representable");
             caps.framerate = {numerator, denominator};
         }
-        return std::make_unique<GStreamerCodecBackend>(std::move(configured), false);
+        return std::make_unique<GStreamerCodecBackend<true>>(std::move(configured));
     });
 }
 

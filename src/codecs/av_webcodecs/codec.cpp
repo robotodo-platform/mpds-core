@@ -21,39 +21,44 @@
 
 namespace mpds::av {
 using detail::CodecTransport;
-using detail::TransportBuffer;
+using detail::DecoderTransport;
+using detail::EncoderTransport;
+using detail::EncoderInput;
 
 namespace {
 
-using CodecOutput = std::variant<TransportBuffer, CodecParameters>;
+template <class Output>
+using CodecOutput = std::variant<Output, CodecParameters>;
 
+template <class Input, class Output>
 struct WebCodecsHost {
-    std::function<void(const TransportBuffer&, std::function<void(CodecOutput)>)> submit;
+    std::function<void(const Input&, std::function<void(CodecOutput<Output>)>)> submit;
     std::function<void(std::function<void()>)> flush;
     std::function<void(const CodecParameters&)> configure_input;
     std::function<void(std::function<void(std::string)>)> on_error;
 };
 
-class WebCodecsCodecBackend final : public CodecTransport {
+template <class Input, class Output>
+class WebCodecsCodecBackend final : public detail::CodecTransport<Input, Output> {
   public:
-    explicit WebCodecsCodecBackend(WebCodecsHost host) : host_(std::move(host)) {
+    explicit WebCodecsCodecBackend(WebCodecsHost<Input, Output> host) : host_(std::move(host)) {
         if (!host_.submit || !host_.flush)
             throw std::invalid_argument("incomplete WebCodecs host");
         attach_error_handler();
     }
 
-    void submit(TransportBuffer input) override {
+    void submit(Input input) override {
         check_failed();
         if (finishing_)
             throw std::logic_error("submit after finish");
         std::weak_ptr<State> weak = state_;
-        auto activity = activity_signal();
+        auto activity = this->activity_signal();
         try {
-            host_.submit(input, [weak, activity](CodecOutput output) {
+            host_.submit(input, [weak, activity](CodecOutput<Output> output) {
                 if (auto state = weak.lock()) {
                     {
                         std::lock_guard lock(state->mutex);
-                        if (auto* packet = std::get_if<TransportBuffer>(&output))
+                        if (auto* packet = std::get_if<Output>(&output))
                             state->outputs.push_back(std::move(*packet));
                         else
                             state->description = std::move(std::get<CodecParameters>(output));
@@ -68,7 +73,7 @@ class WebCodecsCodecBackend final : public CodecTransport {
         }
     }
 
-    std::optional<TransportBuffer> drain() override {
+    std::optional<Output> drain() override {
         check_failed();
         std::lock_guard lock(state_->mutex);
         if (state_->outputs.empty())
@@ -84,7 +89,7 @@ class WebCodecsCodecBackend final : public CodecTransport {
             return;
         finishing_ = true;
         std::weak_ptr<State> weak = state_;
-        auto activity = activity_signal();
+        auto activity = this->activity_signal();
         try {
             host_.flush([weak, activity] {
                 if (auto state = weak.lock()) {
@@ -129,7 +134,7 @@ class WebCodecsCodecBackend final : public CodecTransport {
   private:
     struct State {
         std::mutex mutex;
-        std::deque<TransportBuffer> outputs;
+        std::deque<Output> outputs;
         bool flushed = false;
         std::optional<CodecParameters> description;
         std::optional<std::string> error;
@@ -147,7 +152,7 @@ class WebCodecsCodecBackend final : public CodecTransport {
         if (!host_.on_error)
             return;
         std::weak_ptr<State> weak = state_;
-        auto activity = activity_signal();
+        auto activity = this->activity_signal();
         host_.on_error([weak, activity](std::string error) {
             if (auto state = weak.lock()) {
                 {
@@ -160,7 +165,7 @@ class WebCodecsCodecBackend final : public CodecTransport {
         });
     }
 
-    WebCodecsHost host_;
+    WebCodecsHost<Input, Output> host_;
     std::shared_ptr<State> state_ = std::make_shared<State>();
     bool finishing_ = false;
     bool failed_ = false;
@@ -237,9 +242,8 @@ EM_JS(int, wc_encoder_submit, (unsigned id, const void* data, int size, double t
 
 struct BrowserDecoder {
     unsigned id = 0;
-    bool image_output = false;
     std::unordered_map<std::int64_t, utils::Fraction> submitted;
-    std::function<void(CodecOutput)> emit;
+    std::function<void(CodecOutput<VideoFrame>)> emit;
     std::function<void()> flush_done;
     std::function<void(std::string)> on_error;
 
@@ -262,7 +266,7 @@ struct BrowserEncoder {
     unsigned id = 0;
     BrowserH264EncoderConfig config;
     std::unordered_map<std::int64_t, utils::Fraction> submitted;
-    std::function<void(CodecOutput)> emit;
+    std::function<void(CodecOutput<EncodedVideoChunk>)> emit;
     std::function<void()> flush_done;
     std::function<void(std::string)> on_error;
     std::optional<std::int64_t> last_input_pts;
@@ -413,26 +417,17 @@ EMSCRIPTEN_KEEPALIVE void mpds_wc_decoded(unsigned id, const std::uint8_t* bytes
         auto pts = it->second; // retain exact rational timestamp, not rounded microseconds
         state->submitted.erase(it);
         if (state->emit) {
-            TransportBuffer output;
-            output.pts = pts;
-            if (state->image_output) {
-                auto owned = std::make_shared<Bytes>(bytes, bytes + size);
-                output.frame.emplace(
-                    [owned, width, height, format, native_matrix, native_range] {
-                        auto pixels = browser_frame_to_i420(
-                            owned->data(), static_cast<int>(owned->size()), width, height, format,
-                            native_matrix, native_range);
-                        return image_from_i420(static_cast<std::uint32_t>(width),
-                                               static_cast<std::uint32_t>(height),
-                                               std::move(pixels));
-                    },
-                    static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height),
-                    output.pts, output.duration);
-            } else {
-                output.data = browser_frame_to_i420(bytes, size, width, height, format,
-                                                    native_matrix, native_range);
-            }
-            state->emit(std::move(output));
+            auto owned = std::make_shared<Bytes>(bytes, bytes + size);
+            state->emit(VideoFrame(
+                [owned, width, height, format, native_matrix, native_range] {
+                    auto pixels = browser_frame_to_i420(
+                        owned->data(), static_cast<int>(owned->size()), width, height, format,
+                        native_matrix, native_range);
+                    return image_from_i420(static_cast<std::uint32_t>(width),
+                                           static_cast<std::uint32_t>(height),
+                                           std::move(pixels));
+                },
+                static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height), pts));
         }
     } catch (const std::exception& e) {
         state->error(e.what());
@@ -494,7 +489,9 @@ EMSCRIPTEN_KEEPALIVE void mpds_wc_encoded(unsigned id, const std::uint8_t* bytes
         state->submitted.erase(it);
         if (state->emit)
             state->emit(
-                TransportBuffer{Bytes(bytes, bytes + size), pts, dts, std::nullopt, key != 0});
+                EncodedVideoChunk{Bytes(bytes, bytes + size), pts, std::nullopt,
+                                  key ? EncodedVideoChunkType::Key : EncodedVideoChunkType::Delta,
+                                  dts});
     } catch (const std::exception& e) {
         state->error(e.what());
     }
@@ -519,16 +516,15 @@ EMSCRIPTEN_KEEPALIVE void mpds_wc_encoder_flushed(unsigned id) {
 }
 }
 
-static std::unique_ptr<CodecTransport> make_browser_decoder_session(bool image_output) {
+static std::unique_ptr<DecoderTransport> make_browser_decoder_session() {
     auto state = std::make_shared<BrowserDecoder>();
-    state->image_output = image_output;
     state->id = next_id.fetch_add(1);
     if (!wc_create(state->id))
         throw std::runtime_error(
             "WebCodecs unavailable: install web/webcodecs.mjs and use a supported browser");
     registry.emplace(state->id, state);
 
-    WebCodecsHost host;
+    WebCodecsHost<EncodedVideoChunk, VideoFrame> host;
     host.configure_input = [state](const CodecParameters& input) {
         const auto codec = decoder_config(input).codec;
         if (input.extradata.size() > INT32_MAX)
@@ -537,17 +533,18 @@ static std::unique_ptr<CodecTransport> make_browser_decoder_session(bool image_o
                           static_cast<int>(input.extradata.size()), input.width, input.height))
             throw std::runtime_error("WebCodecs VideoDecoder.configure failed");
     };
-    host.submit = [state](const TransportBuffer& input, std::function<void(CodecOutput)> emit) {
+    host.submit = [state](const EncodedVideoChunk& input,
+                          std::function<void(CodecOutput<VideoFrame>)> emit) {
         if (input.data.size() > INT32_MAX)
             throw std::overflow_error("WebCodecs encoded frame is too large");
-        const auto timestamp = to_microseconds(input.pts);
-        auto [it, inserted] = state->submitted.emplace(timestamp, input.pts);
+        const auto timestamp = to_microseconds(input.timestamp);
+        auto [it, inserted] = state->submitted.emplace(timestamp, input.timestamp);
         if (!inserted)
             throw std::invalid_argument(
                 "MPDS presentation timestamps collide at WebCodecs microsecond precision");
         state->emit = std::move(emit);
         if (!wc_decode(state->id, input.data.data(), static_cast<int>(input.data.size()),
-                       static_cast<double>(timestamp), input.keyframe)) {
+                       static_cast<double>(timestamp), input.type == EncodedVideoChunkType::Key)) {
             state->submitted.erase(it);
             throw std::runtime_error("WebCodecs VideoDecoder.decode failed");
         }
@@ -559,10 +556,10 @@ static std::unique_ptr<CodecTransport> make_browser_decoder_session(bool image_o
     host.on_error = [state](std::function<void(std::string)> listener) {
         state->on_error = std::move(listener);
     };
-    return std::make_unique<WebCodecsCodecBackend>(std::move(host));
+    return std::make_unique<WebCodecsCodecBackend<EncodedVideoChunk, VideoFrame>>(std::move(host));
 }
 
-static std::unique_ptr<CodecTransport>
+static std::unique_ptr<EncoderTransport>
 make_browser_encoder_session(BrowserH264EncoderConfig config) {
     if (!config.width || !config.height || !config.bitrate || !config.framerate ||
         !config.keyframe_interval || config.width > 16'384 || config.height > 16'384)
@@ -575,44 +572,31 @@ make_browser_encoder_session(BrowserH264EncoderConfig config) {
         throw std::runtime_error("browser VideoEncoder unavailable or configure failed");
     encoder_registry.emplace(state->id, state);
 
-    WebCodecsHost host;
-    host.submit = [state](const TransportBuffer& input, std::function<void(CodecOutput)> emit) {
+    WebCodecsHost<EncoderInput, EncodedVideoChunk> host;
+    host.submit = [state](const EncoderInput& input,
+                          std::function<void(CodecOutput<EncodedVideoChunk>)> emit) {
         const auto width = state->config.width, height = state->config.height;
         const auto length = static_cast<std::uint64_t>(width) * height +
                             2 * static_cast<std::uint64_t>((width + 1) / 2) * ((height + 1) / 2);
         if (length > INT32_MAX)
             throw std::invalid_argument("browser H.264 encoder frame exceeds byte limit");
-        Bytes packed;
-        const Bytes* source = &input.data;
-        if (input.frame && !input.image) {
-            if (input.frame->width() != width || input.frame->height() != height)
-                throw std::invalid_argument("raw frame dimensions do not match encoder");
-            packed = pack_i420(input.frame->image());
-            source = &packed;
-        } else if (input.image) {
-            if (!input.data.empty())
-                throw std::invalid_argument("raw Image and bytes cannot both be supplied");
-            if (input.image->width() != width || input.image->height() != height)
-                throw std::invalid_argument("raw Image dimensions do not match encoder");
-            packed = pack_i420(*input.image);
-            source = &packed;
-        }
-        if (source->size() != length)
+        if (input.frame.width() != width || input.frame.height() != height)
+            throw std::invalid_argument("raw frame dimensions do not match encoder");
+        Bytes packed = pack_i420(input.frame.image());
+        if (packed.size() != length)
             throw std::invalid_argument("browser H.264 encoder expects packed I420 frame bytes");
-        const auto time = to_microseconds(input.pts);
+        const auto time = to_microseconds(input.frame.timestamp);
         if (state->last_input_pts && time <= *state->last_input_pts)
             throw std::invalid_argument("browser H.264 encoder requires increasing PTS");
-        auto [it, inserted] = state->submitted.emplace(time, input.pts);
+        auto [it, inserted] = state->submitted.emplace(time, input.frame.timestamp);
         if (!inserted)
             throw std::invalid_argument("browser H.264 encoder timestamp collision");
-        state->decoding_clock.submit(input.pts);
+        state->decoding_clock.submit(input.frame.timestamp);
         state->emit = std::move(emit);
-        // Dataset submits all serialized samples with the generic
-        // TransportBuffer::keyframe default. GOP policy belongs to the codec,
-        // not Dataset; do not accidentally encode every frame as an IDR.
+        // The explicit key-frame request supplements the backend GOP policy.
         const auto keyframe =
-            input.keyframe || state->frames_submitted % state->config.keyframe_interval == 0;
-        if (!wc_encoder_submit(state->id, source->data(), static_cast<int>(source->size()),
+            input.options.key_frame || state->frames_submitted % state->config.keyframe_interval == 0;
+        if (!wc_encoder_submit(state->id, packed.data(), static_cast<int>(packed.size()),
                                static_cast<double>(time), keyframe)) {
             state->submitted.erase(it);
             throw std::runtime_error("browser VideoEncoder.encode failed");
@@ -627,12 +611,12 @@ make_browser_encoder_session(BrowserH264EncoderConfig config) {
     host.on_error = [state](std::function<void(std::string)> listener) {
         state->on_error = std::move(listener);
     };
-    return std::make_unique<WebCodecsCodecBackend>(std::move(host));
+    return std::make_unique<WebCodecsCodecBackend<EncoderInput, EncodedVideoChunk>>(std::move(host));
 }
 
 std::unique_ptr<VideoDecoder> make_webcodecs_decoder(VideoDecoderInit init) {
     return detail::make_video_decoder(std::move(init),
-                                      [] { return make_browser_decoder_session(true); });
+                                      [] { return make_browser_decoder_session(); });
 }
 
 std::unique_ptr<VideoEncoder> make_webcodecs_encoder(VideoEncoderInit init,
