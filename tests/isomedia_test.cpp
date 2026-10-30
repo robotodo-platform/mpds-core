@@ -373,6 +373,14 @@ int main() {
             auto source = mp4.codec_parameters(1);
             auto annexb = source;
             annexb.bitstream_format = mpds::av::BitstreamFormat::AnnexB;
+            const auto native = mp4.read_packet(1, 0);
+            const auto sample = mp4.read_sample(1, 0);
+            assert(native.data == sample.payload);
+            assert(native.timestamp ==
+                   mpds::utils::Fraction::from_ticks(sample.timestamp, info[1].timescale));
+            assert(native.decode_timestamp ==
+                   mpds::utils::Fraction::from_ticks(sample.dts.value_or(sample.timestamp),
+                                                     info[1].timescale));
             auto output = std::make_shared<mpds::utils::MemoryFile>();
             mpds::av::MP4Container writer(output, mpds::av::MP4Container::Mode::Write);
             const auto index = writer.add_video_track(info[1].timescale, source);

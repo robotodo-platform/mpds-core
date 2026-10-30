@@ -382,8 +382,7 @@ utils::Task<Row> Dataset::read_impl(Timestamp timestamp, std::vector<std::string
                                 "decoder did not produce requested MPDS sample");
                         }
                         if (reader.next < s.storage->count(index)) {
-                            decoder.decode(s.storage->read_packet(
-                                index, reader.next, s.storage->codec_parameters(index)));
+                            decoder.decode(s.storage->read_packet(index, reader.next));
                             ++reader.next;
                             co_await utils::schedule_on(s.executor);
                         } else if (!reader.flush) {

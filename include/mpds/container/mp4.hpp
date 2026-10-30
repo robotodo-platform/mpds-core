@@ -75,6 +75,8 @@ class MP4Container final {
     TrackIndex add_video_track(std::uint32_t timescale, const CodecParameters& codec);
     void write_packet(TrackIndex index, EncodedVideoChunk& packet,
                       const std::optional<CodecParameters>& source);
+    // Preserve MP4-native encoded samples without redundant codec conversion.
+    EncodedVideoChunk read_packet(TrackIndex index, std::size_t sample_index);
     EncodedVideoChunk read_packet(TrackIndex index, std::size_t sample_index,
                                   const CodecParameters& expected);
     CodecParameters codec_parameters(TrackIndex track) const;

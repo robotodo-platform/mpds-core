@@ -710,16 +710,20 @@ void MP4Container::write_packet(TrackIndex index, EncodedVideoChunk& packet,
         index, Sample{pts, std::move(packet.data), packet.type == EncodedVideoChunkType::Key, dts});
 }
 
+EncodedVideoChunk MP4Container::read_packet(TrackIndex index, std::size_t sample_index) {
+    auto sample = read_sample(index, sample_index);
+    const auto scale = infos_.at(index).timescale;
+    return EncodedVideoChunk{
+        std::move(sample.payload), utils::Fraction::from_ticks(sample.timestamp, scale),
+        std::nullopt, sample.keyframe ? EncodedVideoChunkType::Key : EncodedVideoChunkType::Delta,
+        utils::Fraction::from_ticks(sample.dts.value_or(sample.timestamp), scale)};
+}
+
 EncodedVideoChunk MP4Container::read_packet(TrackIndex index, std::size_t sample_index,
                                             const CodecParameters& expected) {
-    const auto sample = read_sample(index, sample_index);
-    const auto scale = infos_.at(index).timescale;
-    auto payload =
-        convert_codec_packet(codec_parameters(index), expected, std::move(sample.payload));
-    return EncodedVideoChunk{
-        std::move(payload), utils::Fraction::from_ticks(sample.timestamp, scale), std::nullopt,
-        sample.keyframe ? EncodedVideoChunkType::Key : EncodedVideoChunkType::Delta,
-        utils::Fraction::from_ticks(sample.dts.value_or(sample.timestamp), scale)};
+    auto packet = read_packet(index, sample_index);
+    packet.data = convert_codec_packet(codec_parameters(index), expected, std::move(packet.data));
+    return packet;
 }
 
 CodecParameters MP4Container::codec_parameters(TrackIndex track) const {

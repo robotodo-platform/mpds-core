@@ -925,3 +925,65 @@ MPDS-controlled seek cost is flushing/reconfiguration. Focus the next
 correctness-gated experiment there and on cold initialization. Local x86-64
 results do not validate WebCodecs/browser or Jetson/NVIDIA device performance;
 those require their own matched, hardware-specific benchmarks.
+
+## Native startup, flush and packet-path follow-up (30 October 2026)
+
+Direct GStreamer instrumentation isolates the two P1 latency sources:
+
+| Native operation | Observed local time | Attribution |
+| --- | ---: | --- |
+| First `gst_init` on this path | 4.6 ms | GStreamer initialization |
+| First `gst_element_factory_make("avdec_h264")` | **21.5 ms** | FFmpeg-backed GStreamer plugin loading / decoder factory creation |
+| Decoder `FLUSH_START` | ~4 µs p50 | Negligible |
+| Decoder `FLUSH_STOP(TRUE)` | **1,281 µs p50** | Downstream decoder state/DPB flush; ~2.3 ms at p95 |
+
+The cold-start measurement is an isolated first decoder construction. A
+`strace -f -e openat` trace confirmed dynamic loading and resolution of the
+FFmpeg codec libraries from the configured Pixi/GStreamer environment. This
+cost occurs on the first use of the plugin, not on each decode. Preloading or
+pre-instantiation **moves** the cost but does not eliminate startup work. A
+static/plugin build or a different decoder initialization model would be a
+broader platform-specific change, with maintenance and portability tradeoffs.
+No speculative global preloader was introduced.
+
+A controlled A/B test used six alternating runs of the same 720p B=2 random
+read workload: `gst_event_new_flush_stop(FALSE)` versus the existing
+`TRUE`. Keeping running time did **not** improve the expensive decoder
+flush (median **1,273 µs** versus **1,258 µs**) or end-to-end HD seeks
+(**7,250 µs** versus **7,229 µs**), despite passing native GStreamer
+correctness tests. The experiment was reverted. Skipping decoder flush
+entirely is **not** an acceptable optimization: it could expose stale
+reference pictures and incorrect B-frame output after random seeks.
+
+One low-risk production improvement *was* retained: the MP4 container now
+provides a direct `read_packet(track, sample)` overload returning the
+stored MP4-native access unit unchanged. Dataset uses it, avoiding repeated
+codec-description construction, redundant format checks, and the conversion
+call for every packet. The explicit `read_packet(..., expected)` overload
+still supports conversion where requested. Tests assert native packet bytes,
+PTS and DTS, and the entire 18-test CTest suite passes.
+
+Seven alternating before/after native-packet benchmark pairs at 64×64,
+four decoder threads (median µs):
+
+| Workload | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| B=2 random | 276.37 | 269.65 | 2.4% faster |
+| B=2 steady sequential | 21.77 | 21.37 | 1.8% faster |
+| B=0 steady sequential | 32.39 | 29.42 | 9.2% faster |
+| B=0 random | 258.41 | 261.81 | 1.3% slower / noise |
+| 720p B=2 random | 7,233.7 | 7,233.9 | No measurable change |
+
+After the change, a separate three-run matched TorchCodec comparison
+measured MPDS/TorchCodec B=2 random at **275.2/319.8 µs** and B=2 steady
+sequential at **21.9/23.3 µs** (small 64×64 fixture, different pixel formats).
+The initial B=0 read still costs about **23.6 ms**. Experiments and
+instrumentation were kept only under the ignored `build/perf-reuse/` area.
+
+**Status:** Packet-path cleanup is a verified small win with less boilerplate;
+the cold plugin load and mandatory HD decoder flush are **not fixed**.
+Their location is established, but removing them safely requires either a
+different native plugin-loading arrangement or an alternative decoder
+state-reset mechanism proven pixel-correct on B-frame, open-GOP, multitrack,
+hardware and browser scenarios. Do not claim they are solved by prewarming,
+omitting flush, or adjusting its running-time flag.

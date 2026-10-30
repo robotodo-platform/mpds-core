@@ -52,6 +52,13 @@ libavcodec. The remaining local priorities are ~1.24 ms/seek native decoder
 flush overhead, ~24 ms one-time cold initialization, workload-dependent
 FFmpeg thread settings, and avoiding explicit I420 packing. Full measurements,
 controls and caveats are in the same [seek profile](reports/video-random-seek-profile.md).
+Follow-up native instrumentation confirms ~21.5 ms in the first FFmpeg-backed
+GStreamer decoder factory load and ~1.28 ms in downstream FLUSH_STOP. Changing
+the flush running-time flag has no measured benefit and was reverted. Dataset
+now consumes MP4-native packets directly, removing no-op codec conversion
+checks on each read (roughly 2% B=2 random and 9% B=0 steady improvement
+on the small x86-64 fixture, with no meaningful 720p change). Startup and
+flush remain unresolved without more invasive, correctness-gated changes.
 
 ## Engineering protocol
 
