@@ -99,19 +99,19 @@ struct EncodedVideoChunkMetadata {
     std::optional<VideoDecoderConfig> decoder_config;
 };
 
-// The caller owns this serial dispatcher and keeps it alive through close.
-// It must queue work asynchronously. Operations on each codec are serialized;
-// outputs and backend errors are delivered on this same dispatcher.
+struct EncodedVideoChunkOutput {
+    EncodedVideoChunk chunk;
+    EncodedVideoChunkMetadata metadata;
+};
+
+// The caller owns a serial dispatcher and keeps it alive through close.
+// Output is retrieved asynchronously rather than delivered via callbacks.
 struct VideoDecoderInit {
     utils::Schedule schedule;
-    std::function<void(VideoFrame)> output;
-    std::function<void(std::exception_ptr)> error;
 };
 
 struct VideoEncoderInit {
     utils::Schedule schedule;
-    std::function<void(EncodedVideoChunk, EncodedVideoChunkMetadata)> output;
-    std::function<void(std::exception_ptr)> error;
 };
 
 class VideoDecoder {
@@ -121,12 +121,14 @@ class VideoDecoder {
     virtual std::size_t decode_queue_size() const noexcept = 0;
     virtual void configure(VideoDecoderConfig config) = 0;
     virtual void decode(EncodedVideoChunk chunk) = 0;
-    // Completes after preceding input and its output callbacks. The decoder
-    // stays configured; a key chunk is required after flush or configure.
+    virtual std::optional<VideoFrame> try_receive() = 0;
+    // Suspend until output, a flush transition, or an error; never busy-poll.
+    virtual utils::Task<void> wait_for_output() = 0;
+    // Completes after preceding inputs and all their outputs are queued.
     virtual utils::Task<void> flush() = 0;
     // Abort queued work and pending flushes; return to Unconfigured.
     virtual void reset() = 0;
-    // Final and idempotent. Suppress queued callbacks and release resources.
+    // Final and idempotent. Cancel pending work and discard queued output.
     virtual void close() noexcept = 0;
 
     // Native seek optimization: decode references normally but discard earlier
@@ -141,7 +143,9 @@ class VideoEncoder {
     virtual std::size_t encode_queue_size() const noexcept = 0;
     virtual void configure(VideoEncoderConfig config) = 0;
     virtual void encode(VideoFrame frame, VideoEncoderEncodeOptions options = {}) = 0;
-    // Completes after all preceding encoded chunks and metadata callbacks.
+    virtual std::optional<EncodedVideoChunkOutput> try_receive() = 0;
+    virtual utils::Task<void> wait_for_output() = 0;
+    // Completes after all preceding encoded chunks and metadata are queued.
     // The encoder remains configured and can accept further frames.
     virtual utils::Task<void> flush() = 0;
     virtual void reset() = 0;

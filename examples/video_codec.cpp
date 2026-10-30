@@ -11,13 +11,6 @@ int main() {
         using namespace mpds::av;
         utils::SerialExecutor executor;
         const auto schedule = executor.schedule();
-        auto on_error = [](std::exception_ptr error) {
-            try {
-                std::rethrow_exception(error);
-            } catch (const std::exception& error) {
-                std::cerr << error.what() << '\n';
-            }
-        };
         std::vector<EncodedVideoChunk> chunks;
         std::optional<VideoDecoderConfig> description;
         auto encoder = make_gstreamer_encoder(
@@ -25,13 +18,7 @@ int main() {
              {{"x264enc", {{"bframes", 2}, {"key-int-max", 8}, {"speed-preset", 1}}},
               {"h264parse", {}}},
              GStreamerCaps{"video/x-h264", {{"stream-format", "avc"}, {"alignment", "au"}}}},
-            {schedule,
-             [&](EncodedVideoChunk chunk, EncodedVideoChunkMetadata metadata) {
-                 if (metadata.decoder_config)
-                     description = std::move(metadata.decoder_config);
-                 chunks.push_back(std::move(chunk));
-             },
-             on_error});
+            {schedule});
         encoder->configure({"avc1.4d001f", 64, 64, {}, 25.0});
         for (int i = 0; i < 8; ++i) {
             Bytes pixels(64 * 64 * 3 / 2, 128);
@@ -40,6 +27,11 @@ int main() {
                             {i == 0});
         }
         encoder->flush().get();
+        while (auto output = encoder->try_receive()) {
+            if (output->metadata.decoder_config)
+                description = std::move(output->metadata.decoder_config);
+            chunks.push_back(std::move(output->chunk));
+        }
         encoder->close();
         if (!description)
             throw std::runtime_error("encoder supplied no decoder configuration");
@@ -48,11 +40,13 @@ int main() {
             {{"video/x-h264", {{"stream-format", "avc"}, {"alignment", "au"}}},
              {{"avdec_h264", {}}},
              GStreamerCaps{"video/x-raw", {{"format", "I420"}}}},
-            {schedule, [&](VideoFrame frame) { frames.push_back(std::move(frame)); }, on_error});
+            {schedule});
         decoder->configure(*description);
         for (auto& chunk : chunks)
             decoder->decode(std::move(chunk));
         decoder->flush().get();
+        while (auto frame = decoder->try_receive())
+            frames.push_back(std::move(*frame));
         decoder->close();
         // Frames retain their Image storage after decoder destruction/close.
         if (frames.size() != 8)

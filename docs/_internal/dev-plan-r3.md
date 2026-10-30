@@ -18,7 +18,7 @@ the compatibility reference; **language bindings are deferred**.
 | Delivery | Packaging | Reproducible supported-platform builds and verified native integration |
 
 Public AV APIs now have separate typed VideoDecoder/VideoEncoder contracts,
-callback output and asynchronous flush. Dataset accepts owning Images for video
+asynchronous pull-based output and flush. Dataset accepts owning Images for video
 and Bytes for opaque data, with typed backend factories supplied at runtime.
 Its public header has no GPAC/container imports or compatibility track hooks.
 See the [typed API migration](reports/typed-video-codecs.md) and
@@ -32,6 +32,14 @@ tests after correcting queued keyframe-event ordering and identifying H.264
 open-GOP recovery pictures that are not safe decoder restart points.
 Earlier performance comparisons remain historical. Examples are
 `examples/hello_world.cpp` and `examples/video_codec.cpp`. No bindings are added.
+
+The 30 October callback-removal update preserves typed input and asynchronous
+operations, exposing `try_receive()` and `wait_for_output()` instead of public
+output/error callbacks. Dataset pulls codec outputs directly without its former
+callback queues. Native 18/18 CTest passes; local H.264 Dataset/TorchCodec
+comparisons show no meaningful regression against the previous callback build.
+Random-seek scheduling overhead predates this update. Browser/WASM validation
+of the revised interface remains outstanding.
 
 ## Engineering protocol
 

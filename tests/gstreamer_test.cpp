@@ -84,31 +84,24 @@ template <class Codec> std::vector<mpds::test::MediaBuffer> collect(Codec& sessi
     throw std::runtime_error("GStreamer EOS timeout");
 }
 
-// Check a real native streaming-thread error through the public callbacks.
+// Check that a native streaming-thread error reaches the async-pull API.
 void test_async_backend_error() {
-    std::promise<void> failed;
-    auto ready = failed.get_future();
     auto codec = mpds::av::make_gstreamer_decoder(
         {encoded_caps("video/x-h264", "byte-stream"),
          {{"identity", {{"error-after", 1}}}, {"avdec_h264", {}}},
          mpds::av::GStreamerCaps{"video/x-raw", {{"format", "I420"}}}},
-        {test_schedule(), [](mpds::av::VideoFrame) { assert(false); },
-         [&](std::exception_ptr error) {
-             try {
-                 std::rethrow_exception(error);
-             } catch (const std::runtime_error& failure) {
-                 if (std::string_view(failure.what()).find("GStreamer pipeline:") ==
-                     std::string_view::npos)
-                     failed.set_exception(error);
-                 else
-                     failed.set_value();
-             }
-         }});
+        {test_schedule()});
     codec->configure({"avc1.4d001f"});
     codec->decode({{0, 0, 1, 9, 16}, N(0)});
-    if (ready.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
-        throw std::runtime_error("GStreamer asynchronous error did not reach the callback");
-    ready.get();
+    bool failed = false;
+    try {
+        codec->wait_for_output().get();
+    } catch (const std::runtime_error& error) {
+        failed =
+            std::string_view(error.what()).find("GStreamer pipeline:") != std::string_view::npos;
+    }
+    if (!failed)
+        throw std::runtime_error("GStreamer asynchronous error was not propagated");
     assert(codec->state() == mpds::av::CodecState::Closed);
     bool rejected = false;
     try {
@@ -161,15 +154,7 @@ void test_typed_native_flush() {
     using namespace mpds::av;
     std::vector<EncodedVideoChunk> chunks;
     std::optional<VideoDecoderConfig> config;
-    auto error = [](std::exception_ptr) {};
-    auto encoder = make_gstreamer_encoder(
-        encoder_pipeline(0, 30), {test_schedule(),
-                                  [&](EncodedVideoChunk chunk, EncodedVideoChunkMetadata metadata) {
-                                      if (metadata.decoder_config)
-                                          config = std::move(metadata.decoder_config);
-                                      chunks.push_back(std::move(chunk));
-                                  },
-                                  error});
+    auto encoder = make_gstreamer_encoder(encoder_pipeline(0, 30), {test_schedule()});
     encoder->configure({"avc1.4d001f", 64, 64, {}, 25.0});
     for (int segment = 0; segment < 2; ++segment) {
         for (int i = 0; i < 3; ++i) {
@@ -178,6 +163,11 @@ void test_typed_native_flush() {
                             {i == 1});
         }
         encoder->flush().get();
+        while (auto output = encoder->try_receive()) {
+            if (output->metadata.decoder_config)
+                config = std::move(output->metadata.decoder_config);
+            chunks.push_back(std::move(output->chunk));
+        }
         if (encoder->state() != CodecState::Configured || chunks.size() != (segment + 1) * 3 ||
             chunks.at(segment * 3 + 1).type != EncodedVideoChunkType::Key)
             throw std::runtime_error(
@@ -190,14 +180,14 @@ void test_typed_native_flush() {
     if (!config)
         throw std::runtime_error("typed native encoder omitted decoder config");
     std::vector<mpds::utils::Fraction> timestamps;
-    auto decoder = make_gstreamer_decoder(
-        decoder_pipeline(),
-        {test_schedule(), [&](VideoFrame frame) { timestamps.push_back(frame.timestamp); }, error});
+    auto decoder = make_gstreamer_decoder(decoder_pipeline(), {test_schedule()});
     decoder->configure(*config);
     for (int segment = 0; segment < 2; ++segment) {
         for (int i = 0; i < 3; ++i)
             decoder->decode(std::move(chunks[segment * 3 + i]));
         decoder->flush().get();
+        while (auto frame = decoder->try_receive())
+            timestamps.push_back(frame->timestamp);
         if (decoder->state() != CodecState::Configured || timestamps.size() != (segment + 1) * 3)
             throw std::runtime_error("typed native decoder flush lost output");
     }
@@ -1134,12 +1124,10 @@ int main(int argc, char** argv) {
         bool rejected_config = false;
         try {
             if (config.input_caps.media_type == "video/x-raw") {
-                auto codec = mpds::av::make_gstreamer_encoder(
-                    std::move(config), {test_schedule(), [](auto, auto) {}, [](auto) {}});
+                auto codec = mpds::av::make_gstreamer_encoder(std::move(config), {test_schedule()});
                 codec->configure({"avc1.4d001f", 64, 64});
             } else {
-                auto codec = mpds::av::make_gstreamer_decoder(
-                    std::move(config), {test_schedule(), [](auto) {}, [](auto) {}});
+                auto codec = mpds::av::make_gstreamer_decoder(std::move(config), {test_schedule()});
                 codec->configure({"avc1.4d001f"});
             }
         } catch (const std::exception&) {

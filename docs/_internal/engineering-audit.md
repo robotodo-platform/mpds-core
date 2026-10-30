@@ -121,7 +121,7 @@ replace the latest audit snapshot rather than accumulating a diary.
 
 ## Latest audit — 30 October 2026
 
-- **Change:** Breaking typed VideoDecoder/VideoEncoder API, output/error callbacks,
+- **Change:** Breaking typed VideoDecoder/VideoEncoder API, now async-pull output/errors,
   reusable asynchronous flush, reset/close state, owning Image video rows and
   typed Dataset factories. No installed legacy session aliases or mixed buffer.
 - **Public-only includes:** Audited all 16 current headers. GPAC state/callbacks

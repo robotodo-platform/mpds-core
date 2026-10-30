@@ -1,7 +1,6 @@
 #pragma once
 
-// Fixture-only collection of the public typed codec callbacks. This preserves
-// existing reference assertions without installing a polling codec API.
+// Fixture-only collection of the public typed codec outputs.
 #include "../src/utils/async_event.hpp"
 #include "mpds/codecs/gstreamer.hpp"
 #include "mpds/codecs/utils.hpp"
@@ -122,6 +121,7 @@ class CodecCollector {
 
     std::optional<MediaBuffer> drain() {
         check();
+        collect_outputs();
         std::lock_guard lock(state_->mutex);
         if (state_->outputs.empty())
             return {};
@@ -152,6 +152,7 @@ class CodecCollector {
 
     bool drained() const {
         check();
+        const_cast<CodecCollector*>(this)->collect_outputs();
         std::lock_guard lock(state_->mutex);
         return state_->flushed && state_->outputs.empty();
     }
@@ -192,7 +193,14 @@ class CodecCollector {
     }
 
     utils::Task<void> wait_for_activity(std::uint64_t observed, const utils::Schedule& executor) {
-        co_await state_->changed->wait(observed, executor);
+        if (state_->changed->version() != observed)
+            co_return;
+        if (decoder_)
+            co_await decoder_->wait_for_output();
+        else if (encoder_)
+            co_await encoder_->wait_for_output();
+        else
+            co_await state_->changed->wait(observed, executor);
     }
 
     std::unique_ptr<av::VideoDecoder> decoder(av::VideoDecoderInit init) {
@@ -216,6 +224,32 @@ class CodecCollector {
     }
 
   private:
+    void collect_outputs() {
+        if (decoder_) {
+            while (auto frame = decoder_->try_receive()) {
+                MediaBuffer output{{}, frame->timestamp, {}, frame->duration};
+                if (images_)
+                    output.image = std::move(*frame).into_image();
+                else
+                    output.data = av::pack_i420(frame->image());
+                std::lock_guard lock(state_->mutex);
+                state_->outputs.push_back(std::move(output));
+            }
+        } else if (encoder_) {
+            while (auto output = encoder_->try_receive()) {
+                std::lock_guard lock(state_->mutex);
+                if (output->metadata.decoder_config) {
+                    state_->configuration = output->metadata.decoder_config;
+                    state_->parameters = av::codec_parameters(*output->metadata.decoder_config);
+                }
+                auto& chunk = output->chunk;
+                state_->outputs.push_back({std::move(chunk.data), chunk.timestamp,
+                                           chunk.decode_timestamp, chunk.duration,
+                                           chunk.type == av::EncodedVideoChunkType::Key});
+            }
+        }
+    }
+
     static utils::Task<void> observe(utils::Task<void> flush, std::shared_ptr<State> state) {
         try {
             co_await flush;
@@ -257,68 +291,14 @@ class CodecCollector {
 
     void initialize() {
         state_ = std::make_shared<State>();
-        std::weak_ptr<State> weak = state_;
-        auto error = [weak](std::exception_ptr error) {
-            if (auto state = weak.lock()) {
-                {
-                    std::lock_guard lock(state->mutex);
-                    state->error = error;
-                }
-                state->changed->signal();
-            }
-        };
-        if (decoder_factory_) {
-            decoder_ = decoder_factory_({codec_schedule(),
-                                         [weak, images = images_](av::VideoFrame frame) {
-                                             if (auto state = weak.lock()) {
-                                                 MediaBuffer output{
-                                                     {}, frame.timestamp, {}, frame.duration};
-                                                 if (images)
-                                                     output.image = std::move(frame).into_image();
-                                                 else
-                                                     output.data = av::pack_i420(frame.image());
-                                                 {
-                                                     std::lock_guard lock(state->mutex);
-                                                     state->outputs.push_back(std::move(output));
-                                                 }
-                                                 state->changed->signal();
-                                             }
-                                         },
-                                         error});
-        }
+        if (decoder_factory_)
+            decoder_ = decoder_factory_({codec_schedule()});
     }
 
     void ensure_encoder() {
         if (encoder_)
             return;
-        std::weak_ptr<State> weak = state_;
-        auto error = [weak](std::exception_ptr error) {
-            if (auto state = weak.lock()) {
-                {
-                    std::lock_guard lock(state->mutex);
-                    state->error = error;
-                }
-                state->changed->signal();
-            }
-        };
-        encoder_ = encoder_factory_(
-            {codec_schedule(),
-             [weak](av::EncodedVideoChunk chunk, av::EncodedVideoChunkMetadata metadata) {
-                 if (auto state = weak.lock()) {
-                     {
-                         std::lock_guard lock(state->mutex);
-                         if (metadata.decoder_config) {
-                             state->configuration = metadata.decoder_config;
-                             state->parameters = av::codec_parameters(*metadata.decoder_config);
-                         }
-                         state->outputs.push_back({std::move(chunk.data), chunk.timestamp,
-                                                   chunk.decode_timestamp, chunk.duration,
-                                                   chunk.type == av::EncodedVideoChunkType::Key});
-                     }
-                     state->changed->signal();
-                 }
-             },
-             error});
+        encoder_ = encoder_factory_({codec_schedule()});
         encoder_->configure(config_);
     }
 

@@ -24,7 +24,7 @@ struct Counts {
     std::atomic<unsigned> alive = 0;
 };
 
-// This controlled transport tests the production callback/lifecycle driver;
+// This controlled transport tests the production async-pull/lifecycle driver;
 // it makes no claim about any native or browser codec implementation.
 class Transport final : public av::detail::CodecTransport {
   public:
@@ -105,24 +105,24 @@ int main() {
     auto counts = std::make_shared<Counts>();
     std::vector<int> pixels;
     std::vector<utils::Fraction> timestamps;
-    std::atomic<unsigned> errors = 0;
     auto decoder = av::detail::make_video_decoder(
-        {executor.schedule(),
-         [&](VideoFrame frame) {
-             pixels.push_back(test::pixel(frame.image()));
-             timestamps.push_back(frame.timestamp);
-         },
-         [&](std::exception_ptr) { ++errors; }},
-        [counts] { return std::make_unique<Transport>(counts, false); });
+        {executor.schedule()}, [counts] { return std::make_unique<Transport>(counts, false); });
     assert(decoder->state() == CodecState::Unconfigured && decoder->decode_queue_size() == 0);
     rejects([&] { decoder->decode({{1}, utils::Fraction(1, 3)}); });
     decoder->configure({"mjpeg", {}, 1, 1});
+    auto first_output = decoder->wait_for_output();
+    first_output.start();
     decoder->decode({{1}, utils::Fraction(1, 3)});
+    first_output.get();
     auto first = decoder->flush(); // queues the barrier before Task::start()
     decoder->decode({{2}, utils::Fraction(2, 3)});
     auto second = decoder->flush();
     first.get();
     second.get();
+    while (auto frame = decoder->try_receive()) {
+        pixels.push_back(test::pixel(frame->image()));
+        timestamps.push_back(frame->timestamp);
+    }
     assert((pixels == std::vector<int>{1, 2}));
     assert(
         (timestamps == std::vector<utils::Fraction>{utils::Fraction(1, 3), utils::Fraction(2, 3)}));
@@ -151,47 +151,44 @@ int main() {
     // immediate rejection or a failing flush task is correct.
     rejects([&] { decoder->flush().get(); });
     executor.sync();
-    assert(decoder->state() == CodecState::Closed && errors == 1 && counts->alive == 0);
+    assert(decoder->state() == CodecState::Closed && counts->alive == 0);
+    rejects([&] { (void)decoder->try_receive(); });
     rejects([&] { decoder->reset(); });
     rejects([&] { decoder->configure({"mjpeg", {}, 1, 1}); });
     decoder->close();
     decoder->close();
 
     unsigned encoded = 0;
-    auto encoder = av::detail::make_video_encoder(
-        {executor.schedule(),
-         [&](EncodedVideoChunk chunk, EncodedVideoChunkMetadata metadata) {
-             assert(chunk.data == Bytes{9});
-             assert(chunk.timestamp == utils::Fraction(-5, 11));
-             assert(chunk.type == EncodedVideoChunkType::Key);
-             assert(metadata.decoder_config && metadata.decoder_config->codec == "mjpeg");
-             ++encoded;
-         },
-         [&](std::exception_ptr) { ++errors; }},
-        [counts](const VideoEncoderConfig&) { return std::make_unique<Transport>(counts, true); });
+    auto encoder =
+        av::detail::make_video_encoder({executor.schedule()}, [counts](const VideoEncoderConfig&) {
+            return std::make_unique<Transport>(counts, true);
+        });
     encoder->configure({"mjpeg", 1, 1});
     encoder->encode({test::gray(9), utils::Fraction(-5, 11)}, {true});
     encoder->flush().get();
+    while (auto output = encoder->try_receive()) {
+        auto& [chunk, metadata] = *output;
+        assert(chunk.data == Bytes{9});
+        assert(chunk.timestamp == utils::Fraction(-5, 11));
+        assert(chunk.type == EncodedVideoChunkType::Key);
+        assert(metadata.decoder_config && metadata.decoder_config->codec == "mjpeg");
+        ++encoded;
+    }
     assert(encoded == 1 && encoder->state() == CodecState::Configured);
     encoder->reset();
     assert(encoder->state() == CodecState::Unconfigured && counts->alive == 0);
     encoder->close();
 
-    // Output callbacks may destroy their owning codec without destroying an
-    // executing pump coroutine or exposing a freed backend on its return path.
-    std::promise<void> destroyed;
+    // Pulling output does not extend the session lifetime after its owner closes.
     std::unique_ptr<VideoDecoder> self;
     self = av::detail::make_video_decoder(
-        {executor.schedule(),
-         [&](VideoFrame) {
-             self.reset();
-             destroyed.set_value();
-         },
-         [&](std::exception_ptr) { assert(false); }},
-        [counts] { return std::make_unique<Transport>(counts, false); });
+        {executor.schedule()}, [counts] { return std::make_unique<Transport>(counts, false); });
     self->configure({"mjpeg", {}, 1, 1});
     self->decode({{7}, utils::Fraction{}});
-    assert(destroyed.get_future().wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    self->flush().get();
+    auto frame = self->try_receive();
+    assert(frame && test::pixel(frame->image()) == 7);
+    self.reset();
     executor.sync();
     assert(!self && counts->alive == 0);
 }

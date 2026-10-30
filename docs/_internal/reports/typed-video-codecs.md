@@ -6,16 +6,17 @@ The approved breaking design replaces the public polling CodecSession and
 mixed MediaBuffer with VideoDecoder and VideoEncoder, following WebCodecs
 configuration/frame/chunk boundaries. Factories return Unconfigured codecs.
 Encoder input is VideoFrame retaining an owning or backend-native image; decoder input is an
-EncodedVideoChunk. Output and errors use init callbacks on the caller's serial
-asynchronous schedule. The public surface contains no backend classes,
+EncodedVideoChunk. The current API exposes nonblocking `try_receive()` and
+awaitable `wait_for_output()`; errors propagate through these operations and
+`flush()`. Native backend callbacks remain private. The public surface contains no backend classes,
 PassthroughSession, RawVideoInput or legacy session aliases.
 
 `flush()` queues a barrier immediately, including before its returned Task is
-started. It resolves after preceding output callbacks and leaves the codec
+started. It resolves after preceding outputs have entered the pull queue and leaves the codec
 Configured. A decoder needs Key input after configure/flush. `reset()` aborts
 pending flushes/work and returns to Unconfigured. `close()` is final,
-idempotent, releases resources and suppresses queued callbacks. Backend errors
-close the codec. Callback code may destroy its codec safely.
+idempotent, releases resources and discards queued output. Backend errors
+close the codec, and pending waits surface errors.
 
 Timestamps remain exact Fraction seconds. WebCodecs microseconds and GStreamer
 nanoseconds are transport details: quantization collisions fail explicitly.
@@ -39,7 +40,7 @@ test code. There is no production DatasetAccess layer.
 
 Removed mp4_backend.hpp, dataset_access.hpp, transport.hpp, video_codec.hpp,
 gstreamer_transport.hpp, video_codec.cpp and codecs/utils.cpp. The private
-av_common/codec.hpp and av_common/codec.cpp consolidate shared callback state, ordering,
+av_common/codec.hpp and av_common/codec.cpp consolidate shared async-pull state, ordering,
 flush and cancellation; it avoids duplicating that behavior in the two
 backends. Backend pipeline/host interactions remain in av_gstreamer/ and
 av_webcodecs/. Packet representation conversion lives with MP4; I420 layout
@@ -55,8 +56,9 @@ Dataset coordination. These do not count as real platform validation.
 ## Migration
 
 - Include `codecs/gstreamer.hpp` or `codecs/webcodecs.hpp` for backend selection.
-- Supply init schedule/output/error callbacks, configure, then decode/encode.
-- Replace submit/drain/finish with decode/encode, callbacks and awaited flush.
+- Supply a serial asynchronous schedule, configure, then decode/encode.
+- Replace submit/drain/finish with decode/encode, `try_receive()`,
+  `wait_for_output()` and awaited flush.
 - Use EncodedVideoChunkType::Key/Delta and timestamp/decode_timestamp.
 - Persist initial decoder_config from encoded metadata; later chunks may omit it.
 - Use Images in Dataset video rows; explicit pack_i420 is available when a
@@ -103,12 +105,16 @@ introduced; existing deferred drafts still require migration when resumed.
   one stale malformed-input assertion failure and one unsupported skip; the
   corrected malformed case subsequently passed separately in each browser.
   No production backend error was suppressed to make these checks pass.
-- **NOT RUN:** NVIDIA/Jetson hardware, sanitizers and benchmarks. These require
-  separate confirmation. Earlier hardware/performance reports are historical.
+- **Current pull-interface update:** 18/18 configured local native tests pass,
+  including GStreamer and Dataset. The matched local H.264 benchmark shows
+  no meaningful regression against the preceding callback build. TorchCodec
+  is faster for individual random seeks but slower for steady sequential
+  decoding with four MPDS decoder workers. The WebCodecs WASM/browser and
+  Jetson targets were not revalidated after callback removal.
 
 ## Performance / limitations
 
-Performance is unmeasured. To implement reusable flush over terminal native EOS,
+To implement reusable flush over terminal native EOS,
 the driver recreates a transport before resolving; browser transports currently
 follow the same rule. Reset/configure also discard the previous transport.
 This may regress seek/resource costs relative to graph-preserving reset and
@@ -129,7 +135,6 @@ pre-existing GPAC submodule change is preserved.
 
 ## Next
 
-Request separate confirmation before hardware or performance runs. Measure
-transport recreation and Dataset seeking with matched reference pictures;
+Measure transport recreation and Dataset seeking with matched reference pictures;
 verify advanced profiles and GPU/resource lifetime on actual supported devices.
 Browser async creation, bounded backpressure and data-codec design remain open.

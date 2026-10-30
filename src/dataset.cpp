@@ -1,6 +1,5 @@
 #include "mpds/dataset.hpp"
 #include "mpds/container/mp4.hpp"
-#include "utils/async_event.hpp"
 #ifndef __EMSCRIPTEN__
 #include "mpds/utils/executor.hpp"
 #endif
@@ -36,27 +35,9 @@ bool video(const FeatureInfo& feature) {
     return feature.type.starts_with("video/");
 }
 
-utils::Task<void> observe_flush(utils::Task<void> task,
-                                std::shared_ptr<utils::AsyncEvent> changed) {
-    try {
-        co_await task;
-    } catch (...) {
-        changed->signal();
-        throw;
-    }
-    changed->signal();
-}
-
 } // namespace
 
 struct Dataset::Impl {
-    struct Outputs {
-        std::deque<std::pair<av::EncodedVideoChunk, av::EncodedVideoChunkMetadata>> chunks;
-        std::deque<av::VideoFrame> frames;
-        std::exception_ptr error;
-        std::shared_ptr<utils::AsyncEvent> changed = std::make_shared<utils::AsyncEvent>();
-    };
-
     struct Reader {
         std::size_t next = 0;
         bool initialized = false;
@@ -80,7 +61,6 @@ struct Dataset::Impl {
     std::unordered_map<std::string, av::TrackIndex> columns;
     std::unordered_map<std::string, std::unique_ptr<av::VideoEncoder>> encoders;
     std::unordered_map<std::string, std::unique_ptr<av::VideoDecoder>> decoders;
-    std::unordered_map<std::string, std::shared_ptr<Outputs>> outputs;
     std::unordered_map<std::string, Reader> readers;
     std::unordered_map<std::string, Timestamp> last_written;
     std::unordered_set<std::string> pending_configuration;
@@ -104,7 +84,7 @@ struct Dataset::Impl {
             throw std::invalid_argument("WASM Dataset requires a serial executor");
 #endif
         }
-        // Callback queues and file operations share this serial dispatcher.
+        // Codec work and file operations share this serial dispatcher.
         const auto creating_thread = std::this_thread::get_id();
         auto inline_dispatch = std::make_shared<std::atomic<bool>>(true);
         executor([inline_dispatch, creating_thread] {
@@ -119,45 +99,6 @@ struct Dataset::Impl {
             encoder->close();
         for (auto& [name, decoder] : decoders)
             decoder->close();
-    }
-
-    void check_error(const std::string& name) {
-        if (auto found = outputs.find(name); found != outputs.end() && found->second->error)
-            std::rethrow_exception(found->second->error);
-    }
-
-    av::VideoEncoderInit encoder_init(const std::shared_ptr<Outputs>& queue) {
-        std::weak_ptr<Outputs> weak = queue;
-        return {executor,
-                [weak](av::EncodedVideoChunk chunk, av::EncodedVideoChunkMetadata metadata) {
-                    if (auto queue = weak.lock()) {
-                        queue->chunks.emplace_back(std::move(chunk), std::move(metadata));
-                        queue->changed->signal();
-                    }
-                },
-                [weak](std::exception_ptr error) {
-                    if (auto queue = weak.lock()) {
-                        queue->error = error;
-                        queue->changed->signal();
-                    }
-                }};
-    }
-
-    av::VideoDecoderInit decoder_init(const std::shared_ptr<Outputs>& queue) {
-        std::weak_ptr<Outputs> weak = queue;
-        return {executor,
-                [weak](av::VideoFrame frame) {
-                    if (auto queue = weak.lock()) {
-                        queue->frames.push_back(std::move(frame));
-                        queue->changed->signal();
-                    }
-                },
-                [weak](std::exception_ptr error) {
-                    if (auto queue = weak.lock()) {
-                        queue->error = error;
-                        queue->changed->signal();
-                    }
-                }};
     }
 
     void install(Metadata metadata, bool creating) {
@@ -175,21 +116,18 @@ struct Dataset::Impl {
                 throw std::invalid_argument("MPDS feature stream key not found: " + feature.name);
             if (!video(feature))
                 continue;
-            auto queue = std::make_shared<Outputs>();
             if (creating) {
-                auto encoder =
-                    encoder_factory ? encoder_factory(feature, encoder_init(queue)) : nullptr;
+                auto encoder = encoder_factory ? encoder_factory(feature, {executor}) : nullptr;
                 if (!encoder || encoder->state() != av::CodecState::Configured)
                     throw std::invalid_argument("feature requires a configured video encoder: " +
                                                 feature.name);
                 encoders.emplace(feature.name, std::move(encoder));
             } else if (decoder_factory) {
-                auto decoder = decoder_factory(feature, decoder_init(queue));
+                auto decoder = decoder_factory(feature, {executor});
                 if (!decoder)
                     throw std::invalid_argument("decoder factory returned null");
                 decoders.emplace(feature.name, std::move(decoder));
             }
-            outputs.emplace(feature.name, std::move(queue));
         }
         for (const auto& feature : parsed) {
             av::TrackIndex index;
@@ -212,10 +150,9 @@ struct Dataset::Impl {
     }
 
     void write_outputs(const std::string& name) {
-        check_error(name);
-        auto& queue = outputs.at(name)->chunks;
-        while (!queue.empty()) {
-            auto& [chunk, metadata] = queue.front();
+        auto& encoder = *encoders.at(name);
+        while (auto output = encoder.try_receive()) {
+            auto& [chunk, metadata] = *output;
             std::optional<av::CodecParameters> parameters;
             if (metadata.decoder_config) {
                 auto previous = encoder_descriptions.find(name);
@@ -236,7 +173,6 @@ struct Dataset::Impl {
                 pending_configuration.erase(name);
             }
             storage->write_packet(columns.at(name), chunk, parameters);
-            queue.pop_front();
         }
     }
 };
@@ -306,7 +242,8 @@ utils::Task<void> Dataset::write(Timestamp timestamp, Row values) {
         if (s.encoders.contains(name)) {
             if (!std::holds_alternative<Image>(value))
                 throw std::invalid_argument("video features require an Image");
-            s.check_error(name);
+            if (s.encoders.at(name)->state() == av::CodecState::Closed)
+                throw std::runtime_error("video encoder failed");
         } else if (!std::holds_alternative<Bytes>(value)) {
             throw std::invalid_argument("opaque features require Bytes");
         }
@@ -372,20 +309,16 @@ utils::Task<Row> Dataset::read_impl(Timestamp timestamp, std::vector<std::string
         if (!s.decoders.contains(name))
             throw std::logic_error("missing decoder: " + name);
         if (s.decoders.at(name)->state() == av::CodecState::Closed) {
-            auto& queue = *s.outputs.at(name);
             s.readers[name].flush.reset();
             s.readers[name] = {};
             s.decoders.at(name)->close();
-            queue.frames.clear();
-            queue.error = {};
-            auto replacement = s.decoder_factory(feature, s.decoder_init(s.outputs.at(name)));
+            auto replacement = s.decoder_factory(feature, {s.executor});
             if (!replacement)
                 throw std::runtime_error("decoder factory returned null during recovery");
             s.decoders.at(name) = std::move(replacement);
         }
         auto& decoder = *s.decoders.at(name);
         auto& reader = s.readers[name];
-        auto& queue = *s.outputs.at(name);
         const auto target_pts = s.storage->presentation_time(index, *target);
 
         struct ReadProgress {
@@ -416,8 +349,6 @@ utils::Task<Row> Dataset::read_impl(Timestamp timestamp, std::vector<std::string
                 decoder.reset();
                 reader = {};
                 progress.interrupted = reader.interrupted;
-                queue.frames.clear();
-                queue.error = {};
                 decoder.configure(av::decoder_config(s.storage->codec_parameters(index)));
                 reader.next = *sync;
                 reader.initialized = true;
@@ -434,18 +365,14 @@ utils::Task<Row> Dataset::read_impl(Timestamp timestamp, std::vector<std::string
                     accept(std::move(cached->second));
                 } else {
                     while (reader.last_pts != target_pts) {
-                        const auto observed = queue.changed->version();
-                        s.check_error(name);
-                        while (!queue.frames.empty()) {
-                            auto frame = std::move(queue.frames.front());
-                            queue.frames.pop_front();
-                            if (frame.timestamp == target_pts) {
-                                accept(std::move(frame).into_image());
+                        while (auto frame = decoder.try_receive()) {
+                            if (frame->timestamp == target_pts) {
+                                accept(std::move(*frame).into_image());
                                 break;
                             }
-                            if (frame.timestamp > target_pts)
-                                reader.future.try_emplace(frame.timestamp,
-                                                          std::move(frame).into_image());
+                            if (frame->timestamp > target_pts)
+                                reader.future.try_emplace(frame->timestamp,
+                                                          std::move(*frame).into_image());
                         }
                         if (reader.last_pts == target_pts)
                             break;
@@ -460,11 +387,10 @@ utils::Task<Row> Dataset::read_impl(Timestamp timestamp, std::vector<std::string
                             ++reader.next;
                             co_await utils::schedule_on(s.executor);
                         } else if (!reader.flush) {
-                            reader.flush = std::make_unique<utils::Task<void>>(
-                                observe_flush(decoder.flush(), queue.changed));
+                            reader.flush = std::make_unique<utils::Task<void>>(decoder.flush());
                             reader.flush->start();
                         } else {
-                            co_await queue.changed->wait(observed, s.executor);
+                            co_await decoder.wait_for_output();
                         }
                     }
                 }
@@ -475,7 +401,6 @@ utils::Task<Row> Dataset::read_impl(Timestamp timestamp, std::vector<std::string
         } catch (...) {
             reader.flush.reset();
             reader = {};
-            queue.frames.clear();
             if (decoder.state() != av::CodecState::Closed) {
                 try {
                     decoder.reset();
@@ -637,7 +562,6 @@ utils::Task<void> Dataset::initialize(Metadata metadata) {
         if (!s.storage->tracks().empty())
             s.writer_failed = true;
         s.encoders.clear();
-        s.outputs.clear();
         throw;
     }
 }

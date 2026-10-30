@@ -10,7 +10,7 @@ alias or forwarding header preserves it.
 
 | Header | Disposition |
 | --- | --- |
-| `codecs/av_codec.hpp` | Separate VideoDecoder/VideoEncoder, configuration, callbacks, state, frames/chunks and async flush. No backend declarations, mixed buffer, raw-input descriptor or polling API. |
+| `codecs/av_codec.hpp` | Separate VideoDecoder/VideoEncoder, configuration, typed async-pull output, state, frames/chunks and async flush. No backend declarations or mixed buffer. |
 | `codecs/bitstream.hpp` | Supported public MP4/codec representation conversions, CodecParameters and framing. Implementation lives with MP4. |
 | `codecs/gstreamer.hpp` | Explicit native pipeline/caps/elements/CUDA configuration and typed factories. No backend implementation class or image-output toggle. |
 | `codecs/webcodecs.hpp` | Emscripten typed factories and supported encoder policy options. No host callback implementation or native mock. |
@@ -55,7 +55,7 @@ redesign. No performance improvement is claimed.
 ## Remaining / Next
 
 This is a breaking source/API change. Rebuild and migrate consumers to typed
-callbacks, VideoFrame/EncodedVideoChunk and Dataset Image values. Deferred
+`try_receive()`/`wait_for_output()`, VideoFrame/EncodedVideoChunk and Dataset Image values. Deferred
 binding drafts are not maintained as compatibility layers. Validate actual
 native/browser/hardware resource transitions and timestamp/picture identity
 before claiming platform parity. No commit was created; the pre-existing GPAC
