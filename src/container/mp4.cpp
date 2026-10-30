@@ -4,6 +4,11 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#ifdef __EMSCRIPTEN__
+// GPAC's C headers include the Emscripten SDK inside an extern "C" block.
+// Load the SDK's C++ templates first, outside that linkage scope.
+#include <emscripten/emscripten.h>
+#endif
 #include <gpac/constants.h>
 #include <gpac/isomedia.h>
 #include <gpac/mpeg4_odf.h>
