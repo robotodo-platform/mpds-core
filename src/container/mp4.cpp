@@ -351,8 +351,6 @@ CodecParameters mp4_codec_description(const TrackInfo& info) {
                 info.object_type == GF_CODECID_JPEG)) {
         desc.codec = CodecId::MJPEG;
         desc.bitstream_format = BitstreamFormat::JPEG;
-    } else if (info.media_type == GF_4CC('m', 'e', 't', 'a')) {
-        desc.codec = CodecId::Data;
     }
     return desc;
 }
@@ -372,16 +370,14 @@ TrackInfo mp4_track_info(TrackInfo requested, const CodecParameters& negotiated)
         case CodecId::MJPEG:
             requested.sample_entry = GF_4CC('m', 'j', 'p', 'g');
             break;
-        case CodecId::Data:
-            requested.sample_entry = GF_4CC('m', 'e', 't', 't');
-            break;
         default:
             throw std::invalid_argument("unsupported negotiated MP4 codec");
         }
     }
     if (requested.media_type == 0)
-        requested.media_type = negotiated.codec == CodecId::Data ? GF_4CC('m', 'e', 't', 'a')
-                                                                 : GF_4CC('v', 'i', 'd', 'e');
+        requested.media_type = GF_4CC('v', 'i', 'd', 'e');
+    if (requested.media_type != GF_4CC('v', 'i', 'd', 'e'))
+        throw std::invalid_argument("codec parameters apply only to video tracks");
     if (mp4_codec_description(requested).codec != negotiated.codec)
         throw std::invalid_argument("negotiated codec does not match MP4 sample entry");
     if (requested.width && negotiated.width && requested.width != negotiated.width)
@@ -621,7 +617,14 @@ TrackIndex MP4Container::reserve_track(MediaKind kind, std::uint32_t timescale,
     info.timescale = timescale;
     info.media_type =
         kind == MediaKind::Video ? GF_4CC('v', 'i', 'd', 'e') : GF_4CC('m', 'e', 't', 'a');
-    return reserve_track_info(info);
+    if (kind == MediaKind::Data)
+        info.sample_entry = GF_4CC('m', 'e', 't', 't');
+    const auto index = reserve_track_info(info);
+    if (kind == MediaKind::Data)
+        description_ids_[index] =
+            detail::create_mp4_sample_description(backend_->file, static_cast<u32>(index + 1),
+                                                  info);
+    return index;
 }
 
 bool MP4Container::track_configured(TrackIndex index) const {
@@ -635,6 +638,8 @@ void MP4Container::configure_track(TrackIndex index, const CodecParameters& nego
         throw std::logic_error("not writable");
     if (index >= infos_.size())
         throw std::out_of_range("unknown track index");
+    if (infos_[index].media_type != GF_4CC('v', 'i', 'd', 'e'))
+        throw std::invalid_argument("codec parameters apply only to video tracks");
     if (track_configured(index))
         throw std::logic_error("track already configured");
     const auto info = mp4_track_info(infos_[index], negotiated);
@@ -681,11 +686,7 @@ void MP4Container::validate_timestamp(TrackIndex index, utils::Fraction timestam
 }
 
 TrackIndex MP4Container::add_data_track(std::uint32_t timescale) {
-    TrackInfo info{};
-    info.timescale = timescale;
-    info.media_type = GF_4CC('m', 'e', 't', 'a');
-    info.sample_entry = GF_4CC('m', 'e', 't', 't');
-    return add_track(info);
+    return reserve_track(MediaKind::Data, timescale);
 }
 
 TrackIndex MP4Container::add_video_track(std::uint32_t timescale, const CodecParameters& codec) {
@@ -693,6 +694,15 @@ TrackIndex MP4Container::add_video_track(std::uint32_t timescale, const CodecPar
     info.timescale = timescale;
     info.media_type = GF_4CC('v', 'i', 'd', 'e');
     return add_track(info, codec);
+}
+
+void MP4Container::write_data_sample(TrackIndex index, utils::Fraction timestamp, Bytes payload) {
+    if (index >= infos_.size())
+        throw std::out_of_range("unknown track index");
+    if (infos_[index].media_type != GF_4CC('m', 'e', 't', 'a'))
+        throw std::invalid_argument("data samples require a metadata track");
+    const auto pts = timestamp.ticks_exact(infos_[index].timescale);
+    write_sample(index, Sample{pts, std::move(payload), true, pts});
 }
 
 void MP4Container::write_packet(TrackIndex index, EncodedVideoChunk& packet,
@@ -720,6 +730,10 @@ void MP4Container::write_packet(TrackIndex index, EncodedVideoChunk& packet,
 }
 
 EncodedVideoChunk MP4Container::read_packet(TrackIndex index, std::size_t sample_index) {
+    if (index >= infos_.size())
+        throw std::out_of_range("unknown track index");
+    if (infos_[index].media_type != GF_4CC('v', 'i', 'd', 'e'))
+        throw std::invalid_argument("encoded video packets require a video track");
     auto sample = read_sample(index, sample_index);
     const auto scale = infos_.at(index).timescale;
     return EncodedVideoChunk{
@@ -731,6 +745,8 @@ EncodedVideoChunk MP4Container::read_packet(TrackIndex index, std::size_t sample
 CodecParameters MP4Container::codec_parameters(TrackIndex track) const {
     if (track >= infos_.size())
         throw std::out_of_range("unknown track index");
+    if (infos_[track].media_type != GF_4CC('v', 'i', 'd', 'e'))
+        throw std::invalid_argument("codec parameters apply only to video tracks");
     return mp4_codec_description(infos_[track]);
 }
 

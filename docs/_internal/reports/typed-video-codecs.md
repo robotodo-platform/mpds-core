@@ -214,7 +214,9 @@ and GStreamer/WebCodecs. MP4 sample descriptions still use `CodecParameters`
 at the container boundary; their conversion helpers live in
 `av_common/bitstream.cpp` rather than `mp4.cpp`. MP4 data-track configuration
 is a separate container concern, not a reason to expose `CodecParameters` to
-codecs. The existing Dataset-to-container call is unchanged.
+codecs. Data tracks now receive their `mett` sample description at reservation;
+`CodecId::Data` and Dataset's synthetic codec-configuration call were removed.
+Dataset's external API and row behavior are unchanged.
 
 The major local x86-64 seek bottlenecks from the separate performance report
 remain FFmpeg decoding, native flush and plugin cold initialization. Packet

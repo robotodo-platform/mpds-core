@@ -138,9 +138,6 @@ struct Dataset::Impl {
                                                static_cast<std::uint32_t>(feature.index + 1));
                 if (video(feature))
                     pending_configuration.emplace(feature.name);
-                else
-                    storage->configure_track(
-                        index, {av::CodecId::Data, {}, av::BitstreamFormat::Opaque, 0, 0});
             } else
                 index = *storage->track_for_stream_key(feature.index);
             columns.emplace(feature.name, index);
@@ -255,10 +252,8 @@ utils::Task<void> Dataset::write(Timestamp timestamp, Row values) {
                     {std::move(std::get<Image>(value)), timestamp, std::nullopt});
                 s.write_outputs(name);
             } else {
-                av::EncodedVideoChunk chunk{std::move(std::get<Bytes>(value)), timestamp,
-                                            std::nullopt, av::EncodedVideoChunkType::Key,
-                                            timestamp};
-                s.storage->write_packet(s.columns.at(name), chunk, std::nullopt);
+                s.storage->write_data_sample(s.columns.at(name), timestamp,
+                                             std::move(std::get<Bytes>(value)));
             }
             s.last_written[name] = timestamp;
         }

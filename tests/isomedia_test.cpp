@@ -68,6 +68,37 @@ class FailOnReadFile final : public mpds::utils::FileIO {
 };
 
 int main() {
+    // Data tracks are configured on reservation, without synthetic codec parameters.
+    {
+        auto file = std::make_shared<mpds::utils::MemoryFile>();
+        {
+            mpds::av::MP4Container writer(file, mpds::av::MP4Container::Mode::Write);
+            const auto track = writer.reserve_track(mpds::av::MP4Container::MediaKind::Data,
+                                                    1000, 17);
+            assert(writer.track_configured(track));
+            bool rejected = false;
+            try {
+                writer.configure_track(track, {mpds::av::CodecId::H264});
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            assert(rejected);
+            writer.write_data_sample(track, mpds::utils::Fraction(1, 100), {1, 2, 3});
+            writer.finalize();
+        }
+        mpds::av::MP4Container reader(file);
+        assert(reader.tracks().at(0).id == 17);
+        assert(reader.tracks().at(0).sample_entry == GF_4CC('m', 'e', 't', 't'));
+        assert((reader.read_sample(0, 0).payload == mpds::Bytes{1, 2, 3}));
+        bool rejected_video_packet = false;
+        try {
+            (void)reader.read_packet(0, 0);
+        } catch (const std::invalid_argument&) {
+            rejected_video_packet = true;
+        }
+        assert(rejected_video_packet);
+    }
+
     // FileIO callback failures are checked through the supported container API.
     {
         bool failed = false;
@@ -358,7 +389,13 @@ int main() {
                                                   ? mpds::av::BitstreamFormat::AV1OBU
                                                   : mpds::av::BitstreamFormat::LengthPrefixedNAL));
         }
-        assert(mp4.codec_parameters(4).codec == mpds::av::CodecId::Data);
+        bool rejected_data_codec = false;
+        try {
+            (void)mp4.codec_parameters(4);
+        } catch (const std::invalid_argument&) {
+            rejected_data_codec = true;
+        }
+        assert(rejected_data_codec);
         // Native encoded packets are unchanged and incompatible formats are rejected.
         {
             auto source = mp4.codec_parameters(1);
@@ -570,8 +607,11 @@ int main() {
         bytes->write_at(0, data);
         mpds::av::MP4Container base(bytes);
         auto clone = base.fork_reader();
+        const auto tracks = base.tracks();
         for (std::size_t track = 0; track < 5; ++track) {
-            assert(base.codec_parameters(track).codec == clone->codec_parameters(track).codec);
+            assert(tracks[track].sample_entry == clone->tracks()[track].sample_entry);
+            if (tracks[track].media_type == GF_4CC('v', 'i', 'd', 'e'))
+                assert(base.codec_parameters(track).codec == clone->codec_parameters(track).codec);
             assert(base.timestamps(track) == clone->timestamps(track));
             for (std::size_t i = 0; i < base.count(track); ++i) {
                 const auto a = base.read_sample(track, i);

@@ -7,7 +7,7 @@ namespace mpds::av {
 // MP4 sample-description representation and native caps adapter data.
 // The codec driver uses VideoDecoderConfig directly; this structure is not
 // part of codec transport. "extradata" holds avcC/hvcC/av1C, etc.
-enum class CodecId { Unknown, MJPEG, H264, H265, AV1, Data };
+enum class CodecId { Unknown, MJPEG, H264, H265, AV1 };
 enum class BitstreamFormat { Opaque, JPEG, LengthPrefixedNAL, AnnexB, AV1OBU };
 
 struct CodecParameters {

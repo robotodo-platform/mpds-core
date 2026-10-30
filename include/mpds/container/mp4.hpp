@@ -61,18 +61,21 @@ class MP4Container final {
     // Returns the zero-based index; ISO track_ID remains in TrackInfo::id.
     TrackIndex add_track(const TrackInfo&);
     TrackIndex add_track(const TrackInfo&, const CodecParameters&);
-    // Reserve a stable physical MP4 track index without a sample description.
-    // Configure exactly once before writing any samples.
+    // Reserve a stable physical MP4 track index. Data tracks receive a
+    // complete mett sample description immediately; video tracks await
+    // negotiated codec parameters before samples can be written.
     TrackIndex reserve_track(MediaKind kind, std::uint32_t timescale, std::uint32_t track_id = 0);
     void configure_track(TrackIndex index, const CodecParameters& negotiated);
     bool track_configured(TrackIndex index) const;
-    // MPDS-facing media registration; callers supply clock and negotiated
-    // codec parameters, without constructing MP4 sample-entry fourccs.
+    // Media registration accepts clock information for all tracks, and
+    // negotiated codec parameters only for video tracks.
     static void validate_timebases(std::span<const utils::Fraction> timebases);
     TrackIndex reserve_track(MediaKind kind, utils::Fraction timebase, std::uint32_t track_id = 0);
     void validate_timestamp(TrackIndex index, utils::Fraction timestamp) const;
     TrackIndex add_data_track(std::uint32_t timescale);
     TrackIndex add_video_track(std::uint32_t timescale, const CodecParameters& codec);
+    // Write an opaque data sample using the track's native MP4 timebase.
+    void write_data_sample(TrackIndex index, utils::Fraction timestamp, Bytes payload);
     void write_packet(TrackIndex index, EncodedVideoChunk& packet,
                       const std::optional<CodecParameters>& source);
     // Preserve MP4-native encoded samples without redundant codec conversion.
