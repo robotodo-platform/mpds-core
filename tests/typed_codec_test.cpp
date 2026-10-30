@@ -77,9 +77,7 @@ class Transport final : public av::detail::CodecTransport {
         return false;
     }
 
-    CodecParameters configure_input(const CodecParameters& config) override {
-        return config;
-    }
+    void configure_input(const CodecParameters&) override {}
 
     std::optional<CodecParameters> output_parameters() const override {
         return encoding_

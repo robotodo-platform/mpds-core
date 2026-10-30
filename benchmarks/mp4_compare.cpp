@@ -87,12 +87,10 @@ std::unique_ptr<mpds::test::CodecCollector> decoder(bool cuda) {
     return mpds::test::make_gstreamer_codec(std::move(config));
 }
 
-void send(MP4Container& container, mpds::test::CodecCollector& codec,
-          const mpds::av::CodecParameters& source, const mpds::av::CodecParameters& expected,
-          std::size_t sample_index, std::uint32_t timescale) {
+void send(MP4Container& container, mpds::test::CodecCollector& codec, std::size_t sample_index,
+          std::uint32_t timescale) {
     auto sample = container.read_sample(0, sample_index);
-    codec.submit({mpds::av::convert_codec_packet(source, expected, std::move(sample.payload)),
-                  Fraction::from_ticks(sample.timestamp, timescale),
+    codec.submit({std::move(sample.payload), Fraction::from_ticks(sample.timestamp, timescale),
                   Fraction::from_ticks(sample.dts.value_or(sample.timestamp), timescale),
                   std::nullopt, sample.keyframe});
 }
@@ -149,7 +147,7 @@ int main(int argc, char** argv) {
         const auto demux_us = per_op_us(start, count);
 
         auto codec = decoder(cuda);
-        const auto expected = codec->configure_input(source);
+        (void)codec->configure_input(source);
         std::vector<std::uint32_t> references(count, 0);
         std::vector<bool> received(count, false);
         std::size_t decoded = 0;
@@ -174,7 +172,7 @@ int main(int argc, char** argv) {
 
         start = Clock::now();
         for (std::size_t i = 0; i < count; ++i) {
-            send(container, *codec, source, expected, i, timescale);
+            send(container, *codec, i, timescale);
             while (auto frame = codec->drain())
                 accept(*frame);
         }
@@ -189,7 +187,6 @@ int main(int argc, char** argv) {
             double configure_us = 0;
             double submit_drain_us = 0;
             double read_us = 0;
-            double conversion_us = 0;
             double submit_us = 0;
             double first_submit_us = 0;
             double subsequent_submit_us = 0;
@@ -234,7 +231,7 @@ int main(int argc, char** argv) {
                 std::chrono::duration<double, std::micro>(Clock::now() - phase).count();
             ++profile.resets;
             phase = Clock::now();
-            const auto representation = codec->configure_input(source);
+            (void)codec->configure_input(source);
             profile.configure_us +=
                 std::chrono::duration<double, std::micro>(Clock::now() - phase).count();
             bool found = false;
@@ -253,13 +250,9 @@ int main(int argc, char** argv) {
                 auto encoded = container.read_sample(0, i);
                 auto next = Clock::now();
                 profile.read_us += std::chrono::duration<double, std::micro>(next - phase).count();
-                auto converted = mpds::av::convert_codec_packet(source, representation,
-                                                                std::move(encoded.payload));
                 phase = Clock::now();
-                profile.conversion_us +=
-                    std::chrono::duration<double, std::micro>(phase - next).count();
                 codec->submit(
-                    {std::move(converted), Fraction::from_ticks(encoded.timestamp, timescale),
+                    {std::move(encoded.payload), Fraction::from_ticks(encoded.timestamp, timescale),
                      Fraction::from_ticks(encoded.dts.value_or(encoded.timestamp), timescale),
                      std::nullopt, encoded.keyframe});
                 next = Clock::now();
@@ -288,8 +281,7 @@ int main(int argc, char** argv) {
             if (!found)
                 throw std::runtime_error("random seek target was not decoded");
         }
-        profile.submit_drain_us =
-            profile.read_us + profile.conversion_us + profile.submit_us + profile.drain_us;
+        profile.submit_drain_us = profile.read_us + profile.submit_us + profile.drain_us;
         const auto random_us = per_op_us(start, requests.size());
 
         std::cout << std::fixed << std::setprecision(3) << "{\"backend\":\"MPDS/GPAC/GStreamer"
@@ -317,7 +309,6 @@ int main(int argc, char** argv) {
                   << ",\"frames_per_request\":"
                   << static_cast<double>(profile.decoded_frames) / requests.size()
                   << ",\"read_us_per_request\":" << profile.read_us / requests.size()
-                  << ",\"conversion_us_per_request\":" << profile.conversion_us / requests.size()
                   << ",\"submit_us_per_request\":" << profile.submit_us / requests.size()
                   << ",\"first_submit_us_per_request\":"
                   << profile.first_submit_us / requests.size()

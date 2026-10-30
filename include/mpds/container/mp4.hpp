@@ -77,8 +77,6 @@ class MP4Container final {
                       const std::optional<CodecParameters>& source);
     // Preserve MP4-native encoded samples without redundant codec conversion.
     EncodedVideoChunk read_packet(TrackIndex index, std::size_t sample_index);
-    EncodedVideoChunk read_packet(TrackIndex index, std::size_t sample_index,
-                                  const CodecParameters& expected);
     CodecParameters codec_parameters(TrackIndex track) const;
     std::vector<TrackInfo> tracks() const;
     // MPDS stream key is (positive MP4 track_ID - 1), falling back to the

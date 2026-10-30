@@ -164,9 +164,8 @@ class CodecCollector {
             decoder_->configure(*input_);
     }
 
-    av::CodecParameters configure_input(const av::CodecParameters& config) {
+    void configure_input(const av::CodecParameters& config) {
         configure(av::decoder_config(config));
-        return config;
     }
 
     void configure(av::VideoDecoderConfig config) {

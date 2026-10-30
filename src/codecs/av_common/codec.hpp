@@ -77,9 +77,9 @@ class CodecTransport {
         notify_activity();
     }
 
-    // Configure a decoder from the container's codec description. Return the
-    // representation expected by submit(); the bridge adapts encoded samples.
-    virtual CodecParameters configure_input(const CodecParameters& source) = 0;
+    // Configure the native decoder for the supplied packet representation.
+    // Backends reject incompatible formats instead of converting packets.
+    virtual void configure_input(const CodecParameters& source) = 0;
 
     // Available once an encoder has negotiated its output format/configuration.
     // For decoders, this may remain empty.

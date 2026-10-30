@@ -351,15 +351,6 @@ int main() {
             assert(!info[i].codec_config.empty());
             const auto codec = mp4.codec_parameters(i);
             assert(codec.extradata == info[i].codec_config);
-            if (i < 3) {
-                auto annexb = codec;
-                annexb.bitstream_format = mpds::av::BitstreamFormat::AnnexB;
-                const auto sample = mp4.read_sample(i, 0);
-                const auto converted =
-                    mpds::av::convert_codec_packet(codec, annexb, sample.payload);
-                assert(converted != sample.payload);
-                assert(mpds::av::convert_codec_packet(annexb, codec, converted) == sample.payload);
-            }
             assert(codec.codec == (i == 1   ? mpds::av::CodecId::H264
                                    : i == 2 ? mpds::av::CodecId::H265
                                             : mpds::av::CodecId::AV1));
@@ -368,12 +359,12 @@ int main() {
                                                   : mpds::av::BitstreamFormat::LengthPrefixedNAL));
         }
         assert(mp4.codec_parameters(4).codec == mpds::av::CodecId::Data);
-        // Explicit container packet conversion must preserve the encoded AU.
+        // Native encoded packets are unchanged and incompatible formats are rejected.
         {
             auto source = mp4.codec_parameters(1);
             auto annexb = source;
             annexb.bitstream_format = mpds::av::BitstreamFormat::AnnexB;
-            const auto native = mp4.read_packet(1, 0);
+            auto native = mp4.read_packet(1, 0);
             const auto sample = mp4.read_sample(1, 0);
             assert(native.data == sample.payload);
             assert(native.timestamp ==
@@ -384,8 +375,15 @@ int main() {
             auto output = std::make_shared<mpds::utils::MemoryFile>();
             mpds::av::MP4Container writer(output, mpds::av::MP4Container::Mode::Write);
             const auto index = writer.add_video_track(info[1].timescale, source);
-            auto chunk = mp4.read_packet(1, 0, annexb);
-            writer.write_packet(index, chunk, annexb);
+            auto rejected = native;
+            bool incompatible = false;
+            try {
+                writer.write_packet(index, rejected, annexb);
+            } catch (const std::invalid_argument&) {
+                incompatible = true;
+            }
+            assert(incompatible && rejected.data == native.data);
+            writer.write_packet(index, native, source);
             writer.finalize();
             mpds::av::MP4Container reopened(output);
             assert(reopened.read_sample(0, 0).payload == mp4.read_sample(1, 0).payload);

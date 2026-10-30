@@ -275,12 +275,11 @@ void test_native_image_output() {
         config.output_caps->strings = {{"format", format}};
         config.image_output = images;
         auto codec = mpds::test::make_gstreamer_codec(std::move(config));
-        const auto input = codec->configure_input(source);
+        codec->configure_input(source);
 
         for (std::size_t i = 0; i < container.count(1); ++i) {
             const auto sample = container.read_sample(1, i);
-            codec->submit({mpds::av::convert_codec_packet(source, input, sample.payload),
-                           mpds::utils::Fraction(sample.timestamp, timescale),
+            codec->submit({sample.payload, mpds::utils::Fraction(sample.timestamp, timescale),
                            mpds::utils::Fraction(sample.dts.value_or(sample.timestamp), timescale),
                            std::nullopt, sample.keyframe});
         }
@@ -364,10 +363,8 @@ void test_native_padded_image_input() {
     auto decoder_config = avc_decoder_pipeline();
     decoder_config.image_output = true;
     auto decoder = mpds::test::make_gstreamer_codec(std::move(decoder_config));
-    const auto representation = decoder->configure_input(*format);
+    decoder->configure_input(*format);
     for (auto& packet : packets) {
-        packet.data =
-            mpds::av::convert_codec_packet(*format, representation, std::move(packet.data));
         decoder->submit(std::move(packet));
     }
     decoder->finish();
@@ -414,10 +411,9 @@ void test_native_nv12_input() {
         throw std::runtime_error("native NV12 input did not produce eight encoded pictures");
 
     auto decoder = mpds::test::make_gstreamer_codec(avc_decoder_pipeline());
-    const auto representation = decoder->configure_input(*description);
+    decoder->configure_input(*description);
     for (const auto& packet : packets)
-        decoder->submit({mpds::av::convert_codec_packet(*description, representation, packet.data),
-                         packet.pts, packet.dts, packet.duration, packet.keyframe});
+        decoder->submit({packet.data, packet.pts, packet.dts, packet.duration, packet.keyframe});
     decoder->finish();
     if (collect(*decoder).size() != 8)
         throw std::runtime_error("native NV12 video input did not round-trip through H.264");
@@ -433,15 +429,25 @@ void test_mp4_decoder_bridge(bool minimal = false, int workers = 0) {
     mpds::av::MP4Container container(io);
     const auto track = container.tracks().at(1);
     const auto stored = container.codec_parameters(1);
+    {
+        auto incompatible = avc_decoder_pipeline();
+        incompatible.input_caps.strings = {{"stream-format", "byte-stream"}, {"alignment", "au"}};
+        auto decoder = mpds::test::make_gstreamer_codec(std::move(incompatible));
+        bool rejected = false;
+        try {
+            decoder->configure_input(stored);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        if (!rejected)
+            throw std::runtime_error("GStreamer accepted incompatible MP4 packet format");
+    }
     auto decoder = mpds::test::make_gstreamer_codec(minimal ? avc_decoder_pipeline(workers)
                                                             : decoder_pipeline());
-    const auto expected = decoder->configure_input(stored);
-    if (expected.codec != mpds::av::CodecId::H264 ||
-        expected.bitstream_format != mpds::av::BitstreamFormat::LengthPrefixedNAL)
-        throw std::runtime_error("incorrect H.264 decoder packet format");
+    decoder->configure_input(stored);
     for (std::size_t i = 0; i < container.count(1); ++i) {
         auto sample = container.read_sample(1, i);
-        auto payload = mpds::av::convert_codec_packet(stored, expected, sample.payload);
+        auto payload = std::move(sample.payload);
         const auto pts = mpds::utils::Fraction(sample.timestamp, track.timescale);
         const auto dts = mpds::utils::Fraction(sample.dts.value(), track.timescale);
         decoder->submit({std::move(payload), pts, dts, std::nullopt, sample.keyframe});
@@ -667,12 +673,11 @@ void test_dataset_h264_write(int bframes, int first_frame = 0, bool minimal = fa
     auto decoder = mpds::test::make_gstreamer_codec(minimal ? avc_decoder_pipeline(workers)
                                                             : decoder_pipeline());
     const auto stored = check.codec_parameters(0);
-    const auto expected = decoder->configure_input(stored);
+    decoder->configure_input(stored);
     for (std::size_t i = 0; i < check.count(0); ++i) {
         auto sample = check.read_sample(0, i);
         reordered |= sample.dts.has_value() && sample.timestamp != sample.dts.value();
-        decoder->submit({mpds::av::convert_codec_packet(stored, expected, sample.payload),
-                         mpds::utils::Fraction(sample.timestamp, 30000),
+        decoder->submit({sample.payload, mpds::utils::Fraction(sample.timestamp, 30000),
                          mpds::utils::Fraction(sample.dts.value_or(sample.timestamp), 30000),
                          std::nullopt, sample.keyframe});
     }
@@ -723,10 +728,9 @@ void test_typed_image_encoder() {
     if (!params || params->codec != mpds::av::CodecId::H264)
         throw std::runtime_error("typed Image H.264 output negotiation failed");
     auto decoder = mpds::test::make_gstreamer_codec(decoder_pipeline());
-    const auto target = decoder->configure_input(*params);
+    decoder->configure_input(*params);
     for (const auto& packet : packets)
-        decoder->submit({mpds::av::convert_codec_packet(*params, target, packet.data), packet.pts,
-                         packet.dts, packet.duration, packet.keyframe});
+        decoder->submit({packet.data, packet.pts, packet.dts, packet.duration, packet.keyframe});
     decoder->finish();
     if (collect(*decoder).size() != 12)
         throw std::runtime_error("typed Image encoder output was not decodable");
@@ -767,11 +771,10 @@ void test_direct_codec_reconfigure() {
     for (auto* input : {&a, &b, &a, &b}) {
         codec->reset();
         const auto stored = input->codec_parameters(0);
-        const auto format = codec->configure_input(stored);
+        codec->configure_input(stored);
         for (std::size_t i = 0; i < input->count(0); ++i) {
             const auto sample = input->read_sample(0, i);
-            codec->submit({mpds::av::convert_codec_packet(stored, format, sample.payload),
-                           mpds::utils::Fraction(sample.timestamp, 30000),
+            codec->submit({sample.payload, mpds::utils::Fraction(sample.timestamp, 30000),
                            mpds::utils::Fraction(sample.dts.value_or(sample.timestamp), 30000),
                            std::nullopt, sample.keyframe});
         }
@@ -793,7 +796,7 @@ void test_direct_codec_reconfigure() {
     // B-frames and repeated reset/renegotiation must preserve exact PTS and
     // frame bytes. Never silently skip an output at the requested timestamp.
     codec->reset();
-    const auto representation = codec->configure_input(b_codec);
+    codec->configure_input(b_codec);
     constexpr int first = 8;
     std::vector<bool> seen(frames, false);
     auto accept_filtered = [&](const mpds::test::MediaBuffer& frame) {
@@ -807,8 +810,7 @@ void test_direct_codec_reconfigure() {
 
     for (std::size_t i = 0; i < b.count(0); ++i) {
         const auto sample = b.read_sample(0, i);
-        codec->submit({mpds::av::convert_codec_packet(b_codec, representation, sample.payload),
-                       mpds::utils::Fraction(sample.timestamp, 30000),
+        codec->submit({sample.payload, mpds::utils::Fraction(sample.timestamp, 30000),
                        mpds::utils::Fraction(sample.dts.value_or(sample.timestamp), 30000),
                        std::nullopt, sample.keyframe});
         while (auto frame = codec->drain_at_or_after(mpds::utils::Fraction(first, 25)))
@@ -956,9 +958,7 @@ void test_direct_decoder_caps_change() {
     for (int generation = 0; generation < 6; ++generation) {
         const auto& stream = streams[generation % 2];
         decoder->reset();
-        const auto expected = decoder->configure_input(stream.parameters);
-        if (expected.extradata != stream.parameters.extradata)
-            throw std::runtime_error("direct H264 reconfiguration lost codec data");
+        decoder->configure_input(stream.parameters);
         for (const auto& packet : stream.packets)
             decoder->submit(packet);
         decoder->finish();

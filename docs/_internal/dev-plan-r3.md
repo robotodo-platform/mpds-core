@@ -59,6 +59,12 @@ now consumes MP4-native packets directly, removing no-op codec conversion
 checks on each read (roughly 2% B=2 random and 9% B=0 steady improvement
 on the small x86-64 fixture, with no meaningful 720p change). Startup and
 flush remain unresolved without more invasive, correctness-gated changes.
+The 31 October packet-path cleanup removes the shared NAL/Annex B converter
+and browser AVC rewrite; backend configuration now directly validates the
+persisted packet format. Native CTest and real Chromium/Firefox C++ WASM
+integration pass. The [codec API audit](reports/typed-video-codecs.md)
+tracks the remaining shared transport, backpressure and encoder metadata
+overhead without proposing an additional adapter layer.
 
 ## Engineering protocol
 

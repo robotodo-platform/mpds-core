@@ -289,8 +289,7 @@ EMSCRIPTEN_KEEPALIVE int mpds_wasm_reconfigure(const std::uint8_t* avcc, int siz
         if (decoder_parameters && updated.extradata == decoder_parameters->extradata)
             throw std::runtime_error("test reconfiguration did not change codec parameters");
         codec->reset();
-        if (codec->configure_input(updated).codec != mpds::av::CodecId::H264)
-            throw std::runtime_error("decoder changed codec during reconfiguration");
+        codec->configure_input(updated);
         decoder_parameters = updated;
         expected_width = static_cast<std::uint32_t>(width);
         expected_height = static_cast<std::uint32_t>(height);
@@ -325,9 +324,11 @@ EMSCRIPTEN_KEEPALIVE int mpds_wasm_check_failed() {
         (void)codec->drain();
         return 0;
     } catch (const std::exception& e) {
-        // A failed collector stays failed until it constructs a fresh typed codec.
-        return std::string(e.what()).find("failed") != std::string::npos ? 1
-                                                                         : fail("failure state", e);
+        // Verify the failure came from the actual WebCodecs transport, not
+        // from an unrelated fixture error or a particular exception wording.
+        return std::string(e.what()).find("WebCodecs") != std::string::npos
+                   ? 1
+                   : fail("unexpected decoder failure", e);
     }
 }
 

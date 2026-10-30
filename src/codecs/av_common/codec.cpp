@@ -186,15 +186,13 @@ class Driver {
         return core_->queued_inputs;
     }
 
-    std::optional<CodecParameters> configure(TransportFactory factory,
-                                             std::optional<CodecParameters> source = {}) {
+    void configure(TransportFactory factory, std::optional<CodecParameters> source = {}) {
         if (state() == CodecState::Closed)
             throw std::logic_error("codec is closed");
         reset();
         auto session = spare_ ? std::move(spare_) : factory();
-        std::optional<CodecParameters> expected;
         if (source)
-            expected = session->configure_input(*source);
+            session->configure_input(*source);
         auto create = [factory = std::move(factory), source]() {
             auto session = factory();
             if (source)
@@ -208,7 +206,6 @@ class Driver {
         core_ = core;
         task_ = std::make_unique<utils::Task<void>>(pump(std::move(core)));
         task_->start();
-        return expected;
     }
 
     void send(TransportBuffer input, bool decoding) {
@@ -342,17 +339,14 @@ class Decoder final : public VideoDecoder {
     }
 
     void configure(VideoDecoderConfig config) override {
-        const auto source = codec_parameters(config);
-        const auto expected = driver_.configure(factory_, source);
-        source_ = source;
-        expected_ = *expected;
+        driver_.configure(factory_, codec_parameters(config));
     }
 
     void decode(EncodedVideoChunk chunk) override {
         (void)chunk.timestamp.numerator();
         if (chunk.duration && *chunk.duration < utils::Fraction{})
             throw std::invalid_argument("chunk duration must not be negative");
-        TransportBuffer input{convert_codec_packet(source_, expected_, std::move(chunk.data)),
+        TransportBuffer input{std::move(chunk.data),
                               chunk.timestamp,
                               chunk.decode_timestamp,
                               chunk.duration,
@@ -397,7 +391,6 @@ class Decoder final : public VideoDecoder {
   private:
     TransportFactory factory_;
     Driver driver_;
-    CodecParameters source_, expected_;
 };
 
 class Encoder final : public VideoEncoder {
@@ -452,15 +445,13 @@ class Encoder final : public VideoEncoder {
             parameters->extradata.empty() && parameters->bitstream_format == BitstreamFormat::AnnexB
                 ? VideoDecoderConfig{config_.codec, {}, parameters->width, parameters->height}
                 : decoder_config(*parameters);
-        auto data = convert_codec_packet(*parameters, codec_parameters(description),
-                                         std::move(packet.data));
         EncodedVideoChunkMetadata metadata;
         if (!metadata_ || *metadata_ != description) {
             metadata.decoder_config = description;
             metadata_ = std::move(description);
         }
         return EncodedVideoChunkOutput{
-            {std::move(data), packet.pts, packet.duration,
+            {std::move(packet.data), packet.pts, packet.duration,
              packet.keyframe ? EncodedVideoChunkType::Key : EncodedVideoChunkType::Delta,
              packet.dts},
             std::move(metadata)};

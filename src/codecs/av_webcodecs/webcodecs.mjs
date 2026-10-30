@@ -18,61 +18,6 @@ export function installMPDSWebCodecs(module, {
   const sessions = new Map();
   const encoder = new TextEncoder();
 
-  // MP4 stores H.264 length-prefixed access units and avcC codec config.
-  // WebCodecs also accepts Annex-B, which lets us supply SPS/PPS in-band
-  // and avoid browser-specific avcC configuration behavior. This conversion
-  // belongs exclusively to the codec transport, not Dataset or metadata.
-  function parseAvcC(description) {
-    const bytes = new Uint8Array(description);
-    if (bytes.length < 7 || bytes[0] !== 1)
-      throw new Error("invalid H.264 avcC decoder configuration");
-    const lengthBytes = (bytes[4] & 3) + 1;
-    let offset = 6;
-    const units = [];
-    function extract(count) {
-      for (let i = 0; i < count; ++i) {
-        if (offset + 2 > bytes.length) throw new Error("truncated avcC NAL length");
-        const size = (bytes[offset] << 8) | bytes[offset + 1];
-        offset += 2;
-        if (!size || offset + size > bytes.length)
-          throw new Error("truncated avcC parameter-set data");
-        units.push(bytes.slice(offset, offset + size));
-        offset += size;
-      }
-    }
-    extract(bytes[5] & 31);
-    if (offset >= bytes.length) throw new Error("missing avcC PPS count");
-    extract(bytes[offset++]);
-    if (!units.length) throw new Error("missing avcC SPS/PPS");
-    return { lengthBytes, units };
-  }
-
-  function mp4ToAnnexB(avc, data, keyframe) {
-    const bytes = new Uint8Array(data);
-    const units = keyframe ? [...avc.units] : [];
-    let offset = 0;
-    while (offset < bytes.length) {
-      if (offset + avc.lengthBytes > bytes.length)
-        throw new Error("truncated MP4 H.264 NAL length");
-      let size = 0;
-      for (let i = 0; i < avc.lengthBytes; ++i)
-        size = size * 256 + bytes[offset++];
-      if (!size || offset + size > bytes.length)
-        throw new Error("invalid MP4 H.264 NAL size");
-      units.push(bytes.subarray(offset, offset + size));
-      offset += size;
-    }
-    const total = units.reduce((n, unit) => n + 4 + unit.length, 0);
-    const out = new Uint8Array(total);
-    offset = 0;
-    for (const unit of units) {
-      out.set([0, 0, 0, 1], offset);
-      offset += 4;
-      out.set(unit, offset);
-      offset += unit.length;
-    }
-    return out;
-  }
 
   function bytesIntoWasm(bytes, callback) {
     const ptr = module._malloc(bytes.length || 1);
@@ -269,11 +214,13 @@ export function installMPDSWebCodecs(module, {
   function configure(id, codec, description, width, height) {
     const session = sessionFor(id);
     const config = { codec };
-    session.avc = null;
     session.av1 = null;
-    if (codec.startsWith("avc1."))
-      session.avc = parseAvcC(description);
-    else if (codec.startsWith("hvc1.")) {
+    if (codec.startsWith("avc1.")) {
+      if (description.length < 7 || description[0] !== 1)
+        throw new Error("invalid H.264 avcC decoder configuration");
+      // AVC configuration selects MP4-native length-prefixed NAL units.
+      config.description = new Uint8Array(description).buffer;
+    } else if (codec.startsWith("hvc1.")) {
       if (description.length < 23 || description[0] !== 1)
         throw new Error("invalid HEVC hvcC decoder configuration");
       // Canonical HEVC sample format: hvcC and length-prefixed access
@@ -302,8 +249,7 @@ export function installMPDSWebCodecs(module, {
     const chunk = new EncodedVideoChunkClass({
       type: keyframe ? "key" : "delta",
       timestamp,
-      data: session.avc ? mp4ToAnnexB(session.avc, data, keyframe) :
-        new Uint8Array(data),
+      data: new Uint8Array(data),
     });
     session.decoder.decode(chunk);
   }

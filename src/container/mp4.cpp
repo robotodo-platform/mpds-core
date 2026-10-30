@@ -701,10 +701,14 @@ void MP4Container::write_packet(TrackIndex index, EncodedVideoChunk& packet,
                          ? std::optional<Timestamp>(packet.decode_timestamp->ticks_exact(scale))
                          : std::nullopt;
     const auto target = codec_parameters(index);
-    if (source)
-        packet.data = convert_codec_packet(*source, target, std::move(packet.data));
-    else if (target.codec == CodecId::H264 || target.codec == CodecId::H265 ||
-             target.codec == CodecId::AV1 || target.codec == CodecId::MJPEG)
+    if (source) {
+        if (source->codec != target.codec || source->bitstream_format != target.bitstream_format ||
+            ((target.codec == CodecId::H264 || target.codec == CodecId::H265) &&
+             target.bitstream_format == BitstreamFormat::LengthPrefixedNAL &&
+             source->extradata != target.extradata))
+            throw std::invalid_argument("encoded packet format does not match MP4 track");
+    } else if (target.codec == CodecId::H264 || target.codec == CodecId::H265 ||
+               target.codec == CodecId::AV1 || target.codec == CodecId::MJPEG)
         throw std::runtime_error("encoded video codec must declare its packet format");
     write_sample(
         index, Sample{pts, std::move(packet.data), packet.type == EncodedVideoChunkType::Key, dts});
@@ -717,13 +721,6 @@ EncodedVideoChunk MP4Container::read_packet(TrackIndex index, std::size_t sample
         std::move(sample.payload), utils::Fraction::from_ticks(sample.timestamp, scale),
         std::nullopt, sample.keyframe ? EncodedVideoChunkType::Key : EncodedVideoChunkType::Delta,
         utils::Fraction::from_ticks(sample.dts.value_or(sample.timestamp), scale)};
-}
-
-EncodedVideoChunk MP4Container::read_packet(TrackIndex index, std::size_t sample_index,
-                                            const CodecParameters& expected) {
-    auto packet = read_packet(index, sample_index);
-    packet.data = convert_codec_packet(codec_parameters(index), expected, std::move(packet.data));
-    return packet;
 }
 
 CodecParameters MP4Container::codec_parameters(TrackIndex track) const {
@@ -1189,147 +1186,7 @@ std::string codec_string(const CodecParameters& input) {
     return result;
 }
 
-unsigned nal_length_size(const CodecParameters& description) {
-    if (description.codec == CodecId::H264 && description.extradata.size() >= 5)
-        return (description.extradata[4] & 3) + 1;
-    if (description.codec == CodecId::H265 && description.extradata.size() >= 22)
-        return (description.extradata[21] & 3) + 1;
-
-    throw std::invalid_argument("NAL length field unavailable without codec extradata");
-}
-
-std::size_t annexb_start(std::span<const std::uint8_t> data, std::size_t from,
-                         std::size_t& prefix) {
-    for (std::size_t i = from; i + 2 < data.size(); ++i) {
-        if (data[i] == 0 && data[i + 1] == 0) {
-            if (data[i + 2] == 1) {
-                prefix = 3;
-                return i;
-            }
-            if (i + 3 < data.size() && data[i + 2] == 0 && data[i + 3] == 1) {
-                prefix = 4;
-                return i;
-            }
-        }
-    }
-    return data.size();
-}
-
 } // namespace
-
-Bytes convert_codec_packet(const CodecParameters& source, const CodecParameters& target,
-                           std::span<const std::uint8_t> packet) {
-    if (source.codec != target.codec)
-        throw std::invalid_argument("codec mismatch");
-
-    if (source.bitstream_format == target.bitstream_format) {
-        if (source.bitstream_format != BitstreamFormat::LengthPrefixedNAL ||
-            (source.codec != CodecId::H264 && source.codec != CodecId::H265))
-            return {packet.begin(), packet.end()};
-
-        const auto input_size = nal_length_size(source);
-        const auto output_size = nal_length_size(target);
-        if (input_size == output_size)
-            return {packet.begin(), packet.end()};
-
-        Bytes result;
-        for (std::size_t pos = 0; pos < packet.size();) {
-            if (packet.size() - pos < input_size)
-                throw std::invalid_argument("truncated NAL length");
-
-            std::uint32_t len = 0;
-            for (unsigned i = 0; i < input_size; ++i)
-                len = (len << 8) | packet[pos++];
-            if (len == 0 || len > packet.size() - pos ||
-                len > ((std::uint64_t{1} << (8 * output_size)) - 1))
-                throw std::invalid_argument("invalid NAL length");
-
-            for (unsigned i = output_size; i > 0; --i)
-                result.push_back(static_cast<std::uint8_t>(len >> (8 * (i - 1))));
-
-            result.insert(result.end(), packet.begin() + pos, packet.begin() + pos + len);
-            pos += len;
-        }
-
-        return result;
-    }
-
-    if (source.codec != CodecId::H264 && source.codec != CodecId::H265)
-        throw std::invalid_argument("unsupported codec packet conversion");
-
-    if (source.bitstream_format == BitstreamFormat::LengthPrefixedNAL &&
-        target.bitstream_format == BitstreamFormat::AnnexB) {
-        const auto field_size = nal_length_size(source);
-        Bytes result;
-        std::size_t pos = 0;
-
-        while (pos < packet.size()) {
-            if (packet.size() - pos < field_size)
-                throw std::invalid_argument("truncated NAL length");
-
-            std::uint32_t len = 0;
-            for (unsigned i = 0; i < field_size; ++i)
-                len = (len << 8) | packet[pos++];
-            if (len == 0 || len > packet.size() - pos)
-                throw std::invalid_argument("invalid NAL length");
-
-            result.insert(result.end(), {0, 0, 0, 1});
-            result.insert(result.end(), packet.begin() + pos, packet.begin() + pos + len);
-            pos += len;
-        }
-
-        return result;
-    }
-    if (source.bitstream_format == BitstreamFormat::AnnexB &&
-        target.bitstream_format == BitstreamFormat::LengthPrefixedNAL) {
-        const auto field_size = nal_length_size(target);
-        std::size_t prefix = 0;
-        std::size_t start = annexb_start(packet, 0, prefix);
-        if (start == packet.size())
-            throw std::invalid_argument("Annex B start code missing");
-
-        for (std::size_t i = 0; i < start; ++i)
-            if (packet[i] != 0)
-                throw std::invalid_argument("invalid Annex B prefix");
-
-        Bytes result;
-        while (start < packet.size()) {
-            const auto begin = start + prefix;
-            std::size_t next_prefix = 0;
-            const auto next = annexb_start(packet, begin, next_prefix);
-            const auto len = next - begin;
-            const auto max_len = (std::uint64_t{1} << (8 * field_size)) - 1;
-            if (len == 0 || len > max_len)
-                throw std::invalid_argument("NAL exceeds length field");
-
-            for (unsigned i = field_size; i > 0; --i)
-                result.push_back(static_cast<std::uint8_t>(len >> (8 * (i - 1))));
-
-            result.insert(result.end(), packet.begin() + begin, packet.begin() + next);
-            start = next;
-            prefix = next_prefix;
-        }
-
-        return result;
-    }
-
-    throw std::invalid_argument("unsupported codec packet conversion");
-}
-
-Bytes convert_codec_packet(const CodecParameters& source, const CodecParameters& target,
-                           Bytes&& packet) {
-    if (source.codec != target.codec)
-        throw std::invalid_argument("codec mismatch");
-
-    if (source.bitstream_format == target.bitstream_format &&
-        (source.bitstream_format != BitstreamFormat::LengthPrefixedNAL ||
-         (source.codec != CodecId::H264 && source.codec != CodecId::H265) ||
-         nal_length_size(source) == nal_length_size(target)))
-        return std::move(packet);
-
-    return convert_codec_packet(source, target,
-                                std::span<const std::uint8_t>(packet.data(), packet.size()));
-}
 
 VideoDecoderConfig decoder_config(const CodecParameters& parameters) {
     auto normalized = parameters;

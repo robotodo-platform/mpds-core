@@ -1,7 +1,6 @@
 #pragma once
 
 #include "mpds/codecs/av_codec.hpp"
-#include <span>
 
 namespace mpds::av {
 
@@ -22,10 +21,5 @@ struct CodecParameters {
 // WebCodecs-style decoder configuration. Container clocks stay in the container.
 VideoDecoderConfig decoder_config(const CodecParameters& parameters);
 CodecParameters codec_parameters(const VideoDecoderConfig& config);
-
-Bytes convert_codec_packet(const CodecParameters& source, const CodecParameters& target,
-                           std::span<const std::uint8_t> packet);
-Bytes convert_codec_packet(const CodecParameters& source, const CodecParameters& target,
-                           Bytes&& packet);
 
 } // namespace mpds::av

@@ -30,7 +30,7 @@ using CodecOutput = std::variant<TransportBuffer, CodecParameters>;
 struct WebCodecsHost {
     std::function<void(const TransportBuffer&, std::function<void(CodecOutput)>)> submit;
     std::function<void(std::function<void()>)> flush;
-    std::function<CodecParameters(const CodecParameters&)> configure_input;
+    std::function<void(const CodecParameters&)> configure_input;
     std::function<void(std::function<void(std::string)>)> on_error;
 };
 
@@ -114,22 +114,16 @@ class WebCodecsCodecBackend final : public CodecTransport {
         return state_->description;
     }
 
-    CodecParameters configure_input(const CodecParameters& source) override {
+    void configure_input(const CodecParameters& source) override {
         check_failed();
         if (!host_.configure_input)
             throw std::logic_error("encoder transport cannot configure a decoder");
-        CodecParameters expected;
         try {
-            expected = host_.configure_input(source);
+            host_.configure_input(source);
         } catch (...) {
             failed_ = true;
             throw;
         }
-        if (expected.codec != source.codec) {
-            failed_ = true; // The host may have configured itself before reporting the mismatch.
-            throw std::invalid_argument("WebCodecs decoder codec mismatch");
-        }
-        return expected;
     }
 
   private:
@@ -542,7 +536,6 @@ static std::unique_ptr<CodecTransport> make_browser_decoder_session(bool image_o
         if (!wc_configure(state->id, codec.c_str(), input.extradata.data(),
                           static_cast<int>(input.extradata.size()), input.width, input.height))
             throw std::runtime_error("WebCodecs VideoDecoder.configure failed");
-        return input;
     };
     host.submit = [state](const TransportBuffer& input, std::function<void(CodecOutput)> emit) {
         if (input.data.size() > INT32_MAX)

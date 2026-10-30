@@ -111,8 +111,9 @@ GStreamer caps/elements/CUDA contexts and typed factories are in
 GStreamer generic bitrate is rejected: pipeline property units differ by
 encoder, so use explicit typed backend properties. Browser encoding currently
 supports H.264, configured bitrate and floating-point framerate; other encoder
-families remain unsupported. MP4 sample-description/packet conversions are
-public container interoperability operations in `codecs/bitstream.hpp`.
+families remain unsupported. MP4 persists native encoded access units without
+packet conversion. Decoder configuration supplies avcC/hvcC/av1C; native
+backends must accept that packet format or reject it at configuration time.
 
 Dataset::create(path/FileIO, schema, schedule, encoder_factory) accepts a factory
 returning a configured VideoEncoder per video feature. Dataset::open accepts a

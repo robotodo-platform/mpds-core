@@ -54,7 +54,7 @@ class GStreamerCodecBackend final : public CodecTransport {
     bool drained() const override;
     bool rewind() override;
     std::optional<CodecParameters> output_parameters() const override;
-    CodecParameters configure_input(const CodecParameters& source) override;
+    void configure_input(const CodecParameters& source) override;
 
   private:
     std::optional<TransportBuffer> drain_filtered(std::optional<utils::Fraction> min_pts);
@@ -901,10 +901,11 @@ std::optional<CodecParameters> GStreamerCodecBackend::output_parameters() const 
     return impl_->output_parameters;
 }
 
-CodecParameters GStreamerCodecBackend::configure_input(const CodecParameters& source) {
+void GStreamerCodecBackend::configure_input(const CodecParameters& source) {
     auto* caps = build_caps(impl_->config.input_caps);
     auto expected = from_caps(caps);
-    if (!expected.has_value() || expected->codec != source.codec) {
+    if (!expected || expected->codec != source.codec ||
+        expected->bitstream_format != source.bitstream_format) {
         gst_caps_unref(caps);
         throw std::invalid_argument("GStreamer input codec mismatch");
     }
@@ -930,8 +931,6 @@ CodecParameters GStreamerCodecBackend::configure_input(const CodecParameters& so
         gst_app_src_set_caps(GST_APP_SRC(impl_->source), caps);
     }
     gst_caps_unref(caps);
-    expected->extradata = source.extradata;
-    return expected.value();
 }
 
 std::unique_ptr<VideoDecoder> make_gstreamer_decoder(GStreamerPipeline pipeline,

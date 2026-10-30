@@ -91,25 +91,4 @@ int main() {
         unexpected_packet = true;
     }
     assert(unexpected_packet);
-    // Identical NAL packet categories can still use different length-field sizes.
-    mpds::av::CodecParameters source{mpds::av::CodecId::H264,
-                                     {1, 100, 0, 42, 0xff},
-                                     mpds::av::BitstreamFormat::LengthPrefixedNAL};
-    auto target = source;
-    target.extradata[4] = 0xfd; // 2-byte NAL lengths instead of 4-byte
-    const mpds::av::Bytes four_bytes{0, 0, 0, 2, 0x65, 0x88, 0, 0, 0, 1, 0x09};
-    const mpds::av::Bytes two_bytes{0, 2, 0x65, 0x88, 0, 1, 0x09};
-    assert(mpds::av::convert_codec_packet(source, target, four_bytes) == two_bytes);
-    assert(mpds::av::convert_codec_packet(target, source, two_bytes) == four_bytes);
-    bool bad_length = false;
-    try {
-        mpds::av::convert_codec_packet(source, target, mpds::av::Bytes{0, 0, 0, 3, 0x65});
-    } catch (const std::invalid_argument&) {
-        bad_length = true;
-    }
-    assert(bad_length);
-    auto owned = four_bytes;
-    const auto* original_ptr = owned.data();
-    auto reused = mpds::av::convert_codec_packet(source, source, std::move(owned));
-    assert(reused == four_bytes && reused.data() == original_ptr);
 }
