@@ -11,14 +11,12 @@ int main() {
         using namespace mpds::av;
         utils::SerialExecutor executor;
         const auto schedule = executor.schedule();
-        std::vector<EncodedVideoChunk> chunks;
+        std::vector<Packet> chunks;
         std::optional<VideoDecoderConfig> description;
         auto encoder = make_gstreamer_encoder(
-            {{"video/x-raw", {{"format", "I420"}}},
-             {{"x264enc", {{"bframes", 2}, {"key-int-max", 8}, {"speed-preset", 1}}},
-              {"h264parse", {}}},
-             GStreamerCaps{"video/x-h264", {{"stream-format", "avc"}, {"alignment", "au"}}}},
-            {schedule});
+            schedule,
+            {.plugin = "x264enc",
+             .properties = {{"bframes", 2}, {"key-int-max", 8}, {"speed-preset", 1}}});
         encoder->configure({"avc1.4d001f", 64, 64, {}, 25.0});
         for (int i = 0; i < 8; ++i) {
             Bytes pixels(64 * 64 * 3 / 2, 128);
@@ -28,22 +26,19 @@ int main() {
         }
         encoder->flush().get();
         while (auto output = encoder->try_receive()) {
-            if (output->metadata.decoder_config)
-                description = std::move(output->metadata.decoder_config);
-            chunks.push_back(std::move(output->chunk));
+            if (output->config)
+                description = std::move(output->config);
+            if (output->packet)
+                chunks.push_back(std::move(*output->packet));
         }
         encoder->close();
         if (!description)
             throw std::runtime_error("encoder supplied no decoder configuration");
         std::vector<VideoFrame> frames;
-        auto decoder = make_gstreamer_decoder(
-            {{"video/x-h264", {{"stream-format", "avc"}, {"alignment", "au"}}},
-             {{"avdec_h264", {}}},
-             GStreamerCaps{"video/x-raw", {{"format", "I420"}}}},
-            {schedule});
-        decoder->configure(*description);
-        for (auto& chunk : chunks)
-            decoder->decode(std::move(chunk));
+        auto decoder = make_gstreamer_decoder(schedule);
+        for (auto& chunk : chunks) {
+            decoder->decode({std::exchange(description, std::nullopt), std::move(chunk)});
+        }
         decoder->flush().get();
         while (auto frame = decoder->try_receive())
             frames.push_back(std::move(*frame));

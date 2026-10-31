@@ -18,8 +18,8 @@ int main() {
         const auto a_track = writer.add_video_track(1000);
         const auto b_track = writer.add_video_track(30000);
         const auto config = av::decoder_config(parameters);
-        writer.configure_video_track(a_track, config);
-        writer.configure_video_track(b_track, config);
+        writer.write_video_sample(a_track, {config, {}});
+        writer.write_video_sample(b_track, {config, {}});
         writer.set_metadata("mpds_metadata", R"({"features":{
             "a":{"type":"video/mjpeg","index":0,"time_base":"1/1000"},
             "b":{"type":"video/mjpeg","index":1,"time_base":"1/30000"}}})");
@@ -42,7 +42,7 @@ int main() {
     }
     auto counts = std::make_shared<test::CodecCounts>();
     auto reader = Dataset::open(
-        file, test_schedule(), [counts](const FeatureInfo&, av::VideoDecoderInit init) {
+        file, test_schedule(), [counts](const FeatureInfo&, utils::Schedule init) {
             return std::make_unique<test::TestVideoDecoder>(std::move(init), counts);
         });
     std::vector<Fraction> queries;
@@ -76,7 +76,7 @@ int main() {
     // rather than leave Dataset waiting forever for an output notification.
     counts->suppress_output = true;
     auto missing = Dataset::open(
-        file, test_schedule(), [counts](const FeatureInfo&, av::VideoDecoderInit init) {
+        file, test_schedule(), [counts](const FeatureInfo&, utils::Schedule init) {
             return std::make_unique<test::TestVideoDecoder>(std::move(init), counts);
         });
     bool rejected = false;

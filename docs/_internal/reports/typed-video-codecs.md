@@ -4,12 +4,12 @@
 
 The approved breaking design replaces the public polling CodecSession and
 mixed MediaBuffer with VideoDecoder and VideoEncoder, following WebCodecs
-configuration/frame/chunk boundaries. Factories return Unconfigured codecs.
-Encoder input is VideoFrame retaining an owning or backend-native image; decoder input is an
-EncodedVideoChunk. The current API exposes nonblocking `try_receive()` and
-awaitable `wait_for_output()`; errors propagate through these operations and
-`flush()`. Native backend callbacks remain private. The public surface contains no backend classes,
-PassthroughSession, RawVideoInput or legacy session aliases.
+configuration/frame/chunk boundaries. Factories return unconfigured codecs.
+Encoder input is VideoFrame retaining owning or backend-native pixel storage;
+decoder input is VideoSample with optional config and packet. The API exposes
+nonblocking `try_receive()` and awaitable `wait_for_output()`; errors propagate
+through these operations and `flush()`. Native backend callbacks remain private.
+The contract exposes no backend classes or legacy session aliases.
 
 `flush()` queues a barrier immediately, including before its returned Task is
 started. It resolves after preceding outputs have entered the pull queue and leaves the codec
@@ -20,12 +20,14 @@ close the codec, and pending waits surface errors.
 
 Timestamps remain exact Fraction seconds. WebCodecs microseconds and GStreamer
 nanoseconds are transport details: quantization collisions fail explicitly.
-EncodedVideoChunk.decode_timestamp preserves native/container DTS as an explicit
-extension. Encoder metadata carries decoder_config initially and on changes.
+Packet.decode_timestamp preserves native/container DTS as an explicit
+extension. The encoder emits VideoSample with optional config followed by
+optional packet; configuration takes effect before the associated packet.
 
 Dataset factories take direction-specific codec factories; encoder factories
-return configured encoders. Dataset configures decoders from persisted stream
-descriptions. Video feature values are Images, opaque data values are Bytes.
+return configured encoders. Dataset forwards VideoSample values to decoders,
+including the effective configuration from persisted stream descriptions.
+Video feature values are Images; opaque data values are Bytes.
 Whole-row key/type/clock validation precedes submission; failures after side
 effects fail the writer closed. Missing encoder metadata or mid-track decoder
 configuration changes fail closed. Metadata-free MP4s are rejected by open.
@@ -40,10 +42,12 @@ test code. There is no production DatasetAccess layer.
 
 Removed mp4_backend.hpp, dataset_access.hpp, transport.hpp, video_codec.hpp,
 gstreamer_transport.hpp, video_codec.cpp and codecs/utils.cpp. The private
-av_common/codec.hpp and av_common/codec.cpp consolidate shared async-pull state, ordering,
-flush and cancellation; it avoids duplicating that behavior in the two
-backends. Backend pipeline/host interactions remain in av_gstreamer/ and
-av_webcodecs/. Encoded packets remain in MP4-native representation, with no
+av_gstreamer/backend.hpp and session.cpp own native async-pull state, ordering,
+flush and cancellation; it is GStreamer-specific. WebCodecs instead uses
+browser callbacks and a small encoder reconfiguration boundary queue. No
+codec driver remains in av_common/. Backend pipeline/host interactions remain
+in their respective implementation directories. Encoded packets remain in
+MP4-native representation, with no
 shared Annex B or NAL-length conversion helper. I420 layout operations live
 with Image. AsyncEvent is private under src/utils.
 
@@ -51,18 +55,20 @@ Native asynchronous-error/configuration/lifecycle regression tests now exercise
 public typed factories rather than exported test-only native transport hooks.
 Native direct-input GStreamer decoders can now rewind their private transport;
 browser sessions rebuild as needed. Reset cancels/discards queued outputs.
-Unit-only fake transports
-exercise the actual shared driver, and declared fake video codecs isolate
-Dataset coordination. These do not count as real platform validation.
+Native GStreamer tests exercise cancellation, async errors and decoder reuse on
+real codec pipelines; declared fake video codecs isolate Dataset coordination.
+The real-platform cases are not substitutes for hardware validation.
 
 ## Migration
 
 - Include `codecs/gstreamer.hpp` or `codecs/webcodecs.hpp` for backend selection.
-- Supply a serial asynchronous schedule, configure, then decode/encode.
+- Supply a serial asynchronous schedule to the backend factory; configure
+  the encoder before encoding. Decoder configuration arrives in VideoSample.
 - Replace submit/drain/finish with decode/encode, `try_receive()`,
   `wait_for_output()` and awaited flush.
-- Use EncodedVideoChunkType::Key/Delta and timestamp/decode_timestamp.
-- Persist initial decoder_config from encoded metadata; later chunks may omit it.
+- Use PacketType::Key/Delta and timestamp/decode_timestamp.
+- Forward encoder VideoSample values to the MP4 container; it installs the
+  initial decoder configuration, and detects unsupported midstream changes.
 - Use Images in Dataset video rows; explicit pack_i420 is available when a
   consumer needs flat CPU bytes. No hidden packing or device transfer occurs.
 - Construct Dataset with create/open and metadata, without MP4/track injection.
@@ -107,12 +113,13 @@ introduced; existing deferred drafts still require migration when resumed.
   one stale malformed-input assertion failure and one unsupported skip; the
   corrected malformed case subsequently passed separately in each browser.
   No production backend error was suppressed to make these checks pass.
-- **Current pull-interface update:** 18/18 configured local native tests pass,
-  including GStreamer and Dataset. The matched local H.264 benchmark shows
-  no meaningful regression against the preceding callback build. TorchCodec
-  is faster for individual random seeks but slower for steady sequential
-  decoding with four MPDS decoder workers. The WebCodecs WASM/browser and
-  Jetson targets were not revalidated after callback removal.
+- **31 October 2026 backend ownership update:** `av_common` is an API and
+  bitstream contract only; GStreamer owns its private session state machine,
+  while WebCodecs uses browser execution and async callbacks. Both browser
+  builds and the full native suite were rerun; the native suite passed 18/18,
+  and Chromium/Firefox each passed 19 supported tests with unsupported HEVC
+  skipped. A new browser encoder reconfiguration case passed separately in
+  both browsers. Jetson was not revalidated on this change.
 
 ## Performance / limitations
 
@@ -121,8 +128,9 @@ reusable flush. Other backends reconstruct the transport when required.
 See the random-seek performance report for measured native flush costs.
 Reference-test remuxing and reader preparation are outside timed operations.
 
-GStreamer generic bitrate is rejected because encoder property units differ;
-select explicit native encoder properties. Browser encoding currently supports
+GStreamer maps the common bitrate to known native encoder properties,
+including x264, x265 and NVIDIA encoders; unknown plugin bitrate mappings
+are rejected rather than guessed. Browser encoding currently supports
 H.264 with configured bitrate/framerate; broader encoder families are deferred.
 Advanced decoder profile compatibility and hardware key requests need more
 platform coverage. GPU-resident interop remains unverified.
@@ -148,7 +156,7 @@ MPDS now passes MP4-native access units unchanged through Dataset,
 implementation and explicit-format container read overload. GStreamer
 `configure_input` installs the requested codec_data and rejects incompatible
 stream formats instead of returning a second format for adaptation. The
-private `CodecTransport::configure_input` now returns void; WebCodecs uses
+GStreamer's private decoder configuration function returns void; WebCodecs uses
 the supplied `avcC` `description` and length-prefixed AVC packets directly,
 without JavaScript `mp4ToAnnexB` or SPS/PPS injection. Encoder chunks and
 metadata remain typed. MP4 writes reject incompatible packet descriptions
@@ -186,12 +194,12 @@ does not resolve it. See the seek performance report for HD profiling.
 ### Review of the typed async API
 
 `VideoDecoder` and `VideoEncoder` are separate, configure explicitly, accept
-`EncodedVideoChunk`/`VideoFrame`, provide `try_receive()` plus awaitable
+`Packet`/`VideoFrame`, provide `try_receive()` plus awaitable
 `wait_for_output()`, and use an async `flush()` barrier. `reset()` cancels,
 `close()` is terminal. Preserve the split and native frame ownership: a
 single-frame-returning `decode()` cannot handle delayed/B-frame output,
 and forcing packed I420 would regress CPU and hardware performance.
-`EncodedVideoChunk.decode_timestamp` is a necessary MP4 extension to
+`Packet.decode_timestamp` is a necessary MP4 extension to
 WebCodecs-style timestamps. A `VideoEncoder` outputs a chunk plus optional
 new decoder configuration; Dataset owns the policy rejecting MP4 track
 description changes. Backend selection and codec tuning remain runtime,
@@ -201,23 +209,36 @@ not MPDS metadata.
 
 | Priority | Code location / pattern | Review |
 | --- | --- | --- |
-| High | `av_common/codec.cpp`: each encoded output re-parses encoder codec strings and constructs/copies `VideoDecoderConfig` and extradata to detect metadata changes | Potential per-frame allocation/copy overhead. Profile per-frame config metadata before caching. Maintain correct renegotiation and initial codec metadata. |
-| High | `av_common/codec.cpp`: async `decode()`/`encode()` queue has a reported size but no bounded submission/backpressure | Embedded streams can grow unbounded under sustained producer/consumer imbalance. Design an awaited submission or a bounded failure mode without altering the pull output contract. |
-| Resolved | `av_common/codec.hpp`: mixed `TransportBuffer` payloads | The codec driver and backends now carry `EncodedVideoChunk` and `VideoFrame` directly, with an internal `EncoderInput` holding a frame and its encode options. No Dataset or external codec API changes. |
-| Medium | `av_common/codec.cpp`: shared `CodecTransport` submit/drain pump duplicates typed codec concepts | The private layer currently centralizes flush, cancellation and queue ordering across GStreamer/WebCodecs. Removing it wholesale could *increase* LOC and duplicate lifecycle logic. Benchmark and compare an actual smaller replacement before changing. |
+| High | `av_gstreamer/session.cpp`: each encoded output re-parses encoder codec strings and constructs/copies `VideoDecoderConfig` and extradata to detect metadata changes | Potential per-frame allocation/copy overhead. Profile per-frame config metadata before caching. Maintain correct renegotiation and initial codec metadata. |
+| High | `av_gstreamer/session.cpp`: async `decode()`/`encode()` queue has a reported size but no bounded submission/backpressure | Embedded streams can grow unbounded under sustained producer/consumer imbalance. Design an awaited submission or a bounded failure mode without altering the pull output contract. |
+| Resolved | Former mixed `TransportBuffer` payloads | The backend carries `Packet` and `VideoFrame` directly, with an internal `EncoderInput` holding a frame and its encode options. No Dataset or external codec API changes. |
+| Resolved | Shared codec driver across GStreamer/WebCodecs | `av_common` no longer owns execution. GStreamer keeps a backend-local ordered session; WebCodecs uses browser callbacks and its own reconfiguration boundary. Check code size and performance separately. |
 | Medium | `av_gstreamer/codec.cpp`: GstBuffer allocation and encoded-data copy on submission; `av_webcodecs/codec.cpp`: JS/WASM copies and I420 `copyTo` | Native lifetimes and browser/WASM memory require care. Investigate zero-copy only against benchmarks with retained ownership, hardware decode and reset coverage. |
-| Medium | `dataset.cpp`: per-packet coroutine scheduling; `CodecTransport` event and public `wait_for_output()` mechanisms | Previous reduced-yield tests made seek latency worse; retain event-driven waits. Avoid another generic async-iterator layer without a concrete LOC/performance benefit. |
-| Low | `VideoDecoderInit` and `VideoEncoderInit` contain only identical `Schedule` fields | Small redundant types, but keeping type-specific factory contracts costs little. Consolidate only alongside another API change, not as isolated churn. |
+| Medium | `dataset.cpp`: per-packet coroutine scheduling; GStreamer activity events and public `wait_for_output()` | Previous reduced-yield tests made seek latency worse; retain event-driven waits. Avoid another generic async-iterator layer without a concrete LOC/performance benefit. |
+| Resolved | Redundant `VideoDecoderInit` and `VideoEncoderInit` wrappers | Backend factories and Dataset runtime factories now accept `utils::Schedule` directly. |
 
-Codec transport now passes `VideoDecoderConfig` directly between the driver
-and GStreamer/WebCodecs. MP4 sample descriptions still use `CodecParameters`
+### Incremental GStreamer cleanup (31 October 2026)
+
+Removed the extra virtual codec interface (`CodecTransport`). The existing
+native command pump now operates on concrete GStreamer sessions, declared
+alongside their private factories in `av_gstreamer/backend.hpp`. Replaced the
+fake-transport driver test with a real GStreamer cancellation/recovery case.
+Backend source size: 1,981 → 1,935 LOC. Native CTest: 17/17; three additional
+GStreamer passes under `G_DEBUG=fatal-criticals`. No hardware or matched
+performance benchmark was run. Simplifying the remaining command pump is a
+separate increment.
+
+GStreamer and WebCodecs receive `VideoDecoderConfig` directly. MP4 sample
+descriptions still use `CodecParameters`
 at the container boundary; their conversion helpers live in
 `av_common/bitstream.cpp` rather than `mp4.cpp`. MP4 data-track configuration
 is a separate container concern, not a reason to expose `CodecParameters` to
 codecs. `add_data_track(timescale, track_id)` immediately installs the `mett`
 sample description; `add_video_track(timescale, track_id)` reserves its stable
-track index and `configure_video_track(track, VideoDecoderConfig)` installs the
-negotiated description. The generic `MediaKind`/`reserve_track`/`configure_track`
+track index and `write_video_sample(track, VideoSample)` installs a configuration
+when provided, then writes the optional packet. Indexed `read_video_sample` provides
+the configuration on the first read or after a jump. The generic
+`MediaKind`/`reserve_track`/`configure_track`
 entry points and convenience video-track overload are gone;
 `CodecId::Data` and Dataset's synthetic codec-configuration call were removed.
 Dataset's external API and row behavior are unchanged.

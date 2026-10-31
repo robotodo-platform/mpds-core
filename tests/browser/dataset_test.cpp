@@ -75,7 +75,7 @@ EMSCRIPTEN_KEEPALIVE int mpds_dataset_begin(const std::uint8_t* config, int conf
                                              static_cast<std::uint32_t>(width),
                                              static_cast<std::uint32_t>(height)};
         video_track = static_cast<std::uint32_t>(writer->add_video_track(1'000'000));
-        writer->configure_video_track(video_track, mpds::av::decoder_config(parameters));
+        writer->write_video_sample(video_track, {mpds::av::decoder_config(parameters), {}});
         annotation_track = static_cast<std::uint32_t>(writer->add_data_track(1'000'000));
         writer->set_metadata(
             "mpds_metadata",
@@ -111,7 +111,7 @@ EMSCRIPTEN_KEEPALIVE int mpds_dataset_open() {
         writer->finalize();
         writer.reset();
         reader = mpds::Dataset::open(file, browser_schedule(),
-                                     [](const mpds::FeatureInfo&, mpds::av::VideoDecoderInit init) {
+                                     [](const mpds::FeatureInfo&, mpds::utils::Schedule init) {
                                          return mpds::av::make_webcodecs_decoder(std::move(init));
                                      });
         if (reader->features().size() != 2)

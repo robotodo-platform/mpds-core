@@ -18,13 +18,13 @@ using Bytes = std::vector<std::uint8_t>;
 // Rational seconds, including signed presentation timestamps. Microsecond
 // quantization belongs only to the browser transport, never the public API.
 enum class CodecState { Unconfigured, Configured, Closed };
-enum class EncodedVideoChunkType { Key, Delta };
+enum class PacketType { Key, Delta };
 
-struct EncodedVideoChunk {
+struct Packet {
     Bytes data;
     utils::Fraction timestamp;
     std::optional<utils::Fraction> duration;
-    EncodedVideoChunkType type = EncodedVideoChunkType::Key;
+    PacketType type = PacketType::Key;
     // Native/container extension: WebCodecs itself does not expose DTS.
     std::optional<utils::Fraction> decode_timestamp;
 };
@@ -95,32 +95,23 @@ struct VideoEncoderEncodeOptions {
     bool key_frame = false;
 };
 
-struct EncodedVideoChunkMetadata {
-    std::optional<VideoDecoderConfig> decoder_config;
+// An encoder may provide configuration before its first packet, or with the
+// first packet that needs a changed configuration. Apply config before packet.
+struct VideoSample {
+    std::optional<VideoDecoderConfig> config;
+    std::optional<Packet> packet;
 };
 
-struct EncodedVideoChunkOutput {
-    EncodedVideoChunk chunk;
-    EncodedVideoChunkMetadata metadata;
-};
-
-// The caller owns a serial dispatcher and keeps it alive through close.
+// The caller owns the serial dispatcher used by the backend factories.
 // Output is retrieved asynchronously rather than delivered via callbacks.
-struct VideoDecoderInit {
-    utils::Schedule schedule;
-};
-
-struct VideoEncoderInit {
-    utils::Schedule schedule;
-};
-
 class VideoDecoder {
   public:
     virtual ~VideoDecoder() = default;
     virtual CodecState state() const noexcept = 0;
     virtual std::size_t decode_queue_size() const noexcept = 0;
-    virtual void configure(VideoDecoderConfig config) = 0;
-    virtual void decode(EncodedVideoChunk chunk) = 0;
+    // A sample's configuration is applied before its packet. A config-only
+    // sample starts/reconfigures the decoder without submitting a packet.
+    virtual void decode(VideoSample sample) = 0;
     virtual std::optional<VideoFrame> try_receive() = 0;
     // Suspend until output, a flush transition, or an error; never busy-poll.
     virtual utils::Task<void> wait_for_output() = 0;
@@ -141,11 +132,13 @@ class VideoEncoder {
     virtual ~VideoEncoder() = default;
     virtual CodecState state() const noexcept = 0;
     virtual std::size_t encode_queue_size() const noexcept = 0;
+    // Ordered with encode/flush: previously submitted frames finish before
+    // the new configuration takes effect. Does not discard queued output.
     virtual void configure(VideoEncoderConfig config) = 0;
     virtual void encode(VideoFrame frame, VideoEncoderEncodeOptions options = {}) = 0;
-    virtual std::optional<EncodedVideoChunkOutput> try_receive() = 0;
+    virtual std::optional<VideoSample> try_receive() = 0;
     virtual utils::Task<void> wait_for_output() = 0;
-    // Completes after all preceding encoded chunks and metadata are queued.
+    // Completes after all preceding encoded video samples are queued.
     // The encoder remains configured and can accept further frames.
     virtual utils::Task<void> flush() = 0;
     virtual void reset() = 0;

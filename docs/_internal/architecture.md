@@ -1,13 +1,12 @@
 # Architecture and API boundaries
 
-**Status:** The public AV API now has separate typed VideoDecoder and
-VideoEncoder interfaces, callback output and asynchronous flush. Dataset uses
+**Status:** The AV API defines separate typed VideoDecoder and VideoEncoder
+interfaces, async-pull output and ordered configuration/flush. Dataset uses
 owning Images for video and opaque Bytes for data. Codec registration and typed
 data serialization remain deferred. No Python/JavaScript bindings are being
-introduced. The current native builds pass 15/15 GCC 12 tests and 21/21
-GStreamer/NVIDIA tests. Prior browser checks predate the backend-owned frame
-change; updated Chromium and Firefox tests each passed 19 supported cases,
-skipping explicitly unsupported HEVC.
+introduced. The configured x86-64 native suite passes 18/18 tests. Real Chromium and
+Firefox browser runs pass the supported cases and skip explicitly unsupported
+HEVC. GPU hardware platforms require separate verification.
 
 ## Source organization
 
@@ -20,11 +19,13 @@ mpds-core/
 │   └── utils/
 ├── src/
 │   ├── codecs/
-│   │   ├── av_common/        # Private shared codec lifecycle
-│   │   │   ├── codec.hpp
-│   │   │   └── codec.cpp
-│   │   ├── av_gstreamer/     # Native GStreamer backend
-│   │   │   └── codec.cpp
+│   │   ├── av_common/        # Codec/bitstream utilities only
+│   │   │   └── bitstream.cpp
+│   │   ├── av_gstreamer/     # Native GStreamer session and pipeline internals
+│   │   │   ├── codec.cpp
+│   │   │   ├── backend.hpp
+│   │   │   ├── session.cpp
+│   │   │   └── pipeline.hpp
 │   │   └── av_webcodecs/      # WebAssembly-only WebCodecs backend
 │   │       ├── codec.cpp
 │   │       └── webcodecs.mjs  # Browser transport, not a binding
@@ -48,10 +49,10 @@ mpds-core/
     └── _internal/           # Engineering protocol and audit
 ```
 
-The backend files own native/browser interactions. A single private
-`src/codecs/av_common/codec.{hpp,cpp}` pair owns the shared callback state machine,
-command ordering, flush barriers and cancellation. Private pipeline/host
-transport types are not installed. Packet representation conversions live in
+`av_common` contains no codec session, dispatcher or command pump. GStreamer
+owns its serial session and internally assembled pipeline; WebCodecs uses
+browser-owned execution and callback delivery, with a local queue only for
+ordered encoder reconfiguration. Neither backend's internal types are installed. Packet representation conversions live in
 `container/mp4.cpp`; explicit CPU I420 packing lives in `datatypes/image.cpp`.
 There are no separate transport, factory or MP4 backend headers.
 
@@ -85,9 +86,9 @@ to MP4Container. Dataset::open rejects files without MPDS metadata.
 ## Codec and Dataset API
 
 `codecs/av_codec.hpp` contains VideoDecoder, VideoEncoder, their configuration,
-init callbacks, VideoFrame, EncodedVideoChunk and output metadata. It contains
+init callbacks, VideoFrame, Packet and output metadata. It contains
 no mixed raw/encoded buffer, polling session, backend configuration, raw-input
-descriptor or capability query. EncodedVideoChunk uses Key/Delta and exact
+descriptor or capability query. Packet uses Key/Delta and exact
 Fraction timestamps; optional decode_timestamp is an explicit native/container
 extension because WebCodecs does not expose DTS. MJPEG uses the native codec
 string `mjpeg`; H.264/HEVC/AV1 use RFC 6381 strings.

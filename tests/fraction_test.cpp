@@ -12,7 +12,7 @@ static_assert(!std::is_convertible_v<std::int64_t, Fraction>);
 static_assert(!std::is_convertible_v<double, Fraction>);
 static_assert(!std::is_convertible_v<std::chrono::system_clock::time_point, Fraction>);
 static_assert(std::is_same_v<mpds::Timestamp, Fraction>);
-static_assert(std::is_same_v<decltype(mpds::av::EncodedVideoChunk::timestamp), Fraction>);
+static_assert(std::is_same_v<decltype(mpds::av::Packet::timestamp), Fraction>);
 
 namespace {
 mpds::Bytes opaque(std::string_view text) {

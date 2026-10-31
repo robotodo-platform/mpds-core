@@ -132,7 +132,7 @@ class DatasetFixture {
         if (!writing_ || !schema_)
             throw std::logic_error("fixture requires a schema");
         dataset_ = Dataset::create(file_, *schema_, schedule_,
-                                   [this](const FeatureInfo& feature, av::VideoEncoderInit init) {
+                                   [this](const FeatureInfo& feature, utils::Schedule init) {
                                        auto& codec = encoders_[feature.name];
                                        if (!codec && factory_)
                                            codec = factory_(feature);
@@ -164,7 +164,7 @@ class DatasetFixture {
             file_ = std::move(copy);
         }
         dataset_ = Dataset::open(file_, schedule_,
-                                 [this](const FeatureInfo& feature, av::VideoDecoderInit init) {
+                                 [this](const FeatureInfo& feature, utils::Schedule init) {
                                      auto codec = decoders_[feature.name];
                                      if (!codec && factory_)
                                          codec = factory_(feature);

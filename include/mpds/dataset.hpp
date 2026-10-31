@@ -25,9 +25,9 @@ enum class ReadMode { Exact, Previous };
 // Encoder factories return a configured encoder. Dataset configures decoders
 // from the persisted bitstream description after construction and each seek.
 using VideoEncoderFactory =
-    std::function<std::unique_ptr<av::VideoEncoder>(const FeatureInfo&, av::VideoEncoderInit)>;
+    std::function<std::unique_ptr<av::VideoEncoder>(const FeatureInfo&, utils::Schedule)>;
 using VideoDecoderFactory =
-    std::function<std::unique_ptr<av::VideoDecoder>(const FeatureInfo&, av::VideoDecoderInit)>;
+    std::function<std::unique_ptr<av::VideoDecoder>(const FeatureInfo&, utils::Schedule)>;
 
 class Dataset {
   public:

@@ -12,7 +12,7 @@ alias or forwarding header preserves it.
 | --- | --- |
 | `codecs/av_codec.hpp` | Separate VideoDecoder/VideoEncoder, configuration, typed async-pull output, state, frames/chunks and async flush. No backend declarations or mixed buffer. |
 | `codecs/bitstream.hpp` | Supported public MP4/codec representation conversions, CodecParameters and framing. Implementation lives with MP4. |
-| `codecs/gstreamer.hpp` | Explicit native pipeline/caps/elements/CUDA configuration and typed factories. No backend implementation class or image-output toggle. |
+| `codecs/gstreamer.hpp` | Backend-selected plugins, advanced properties/device/CUDA context and typed factories; pipeline/caps/elements are private. No backend implementation class or image-output toggle. |
 | `codecs/webcodecs.hpp` | Emscripten typed factories and supported encoder policy options. No host callback implementation or native mock. |
 | `codecs/utils.hpp` | Explicit CPU I420 layout conversion for owning Images. Implementation lives with Image. No hidden transfers or colorspace conversion. |
 | `container/mp4.hpp` | Supported samples/tracks, clocks, indexing, seeks, forked readers and metadata. GPAC handles, callback ABI, IOContext and backend state moved directly into mp4.cpp. |
@@ -55,7 +55,7 @@ redesign. No performance improvement is claimed.
 ## Remaining / Next
 
 This is a breaking source/API change. Rebuild and migrate consumers to typed
-`try_receive()`/`wait_for_output()`, VideoFrame/EncodedVideoChunk and Dataset Image values. Deferred
+`try_receive()`/`wait_for_output()`, VideoFrame/Packet and Dataset Image values. Deferred
 binding drafts are not maintained as compatibility layers. Validate actual
 native/browser/hardware resource transitions and timestamp/picture identity
 before claiming platform parity. No commit was created; the pre-existing GPAC

@@ -86,7 +86,7 @@ int main(int argc, char** argv) {
                {"quantizer", 23},
                {"threads", 1}}},
              {"h264parse", {}}},
-            mpds::av::GStreamerCaps{"video/x-h264",
+            mpds::av::detail::GStreamerCaps{"video/x-h264",
                                     {{"stream-format", "avc"}, {"alignment", "au"}}}};
         auto codec = mpds::test::make_gstreamer_codec(std::move(config));
         auto file =
@@ -100,14 +100,16 @@ int main(int argc, char** argv) {
                 auto params = codec->output_parameters();
                 if (!params)
                     throw std::runtime_error("encoder output lacks codec description");
-                if (!container.track_configured(track))
-                    container.configure_video_track(track, mpds::av::decoder_config(*params));
-                mpds::av::EncodedVideoChunk chunk{
+                mpds::av::Packet chunk{
                     std::move(packet->data), packet->pts, packet->duration,
-                    packet->keyframe ? mpds::av::EncodedVideoChunkType::Key
-                                     : mpds::av::EncodedVideoChunkType::Delta,
+                    packet->keyframe ? mpds::av::PacketType::Key
+                                     : mpds::av::PacketType::Delta,
                     packet->dts};
-                container.write_packet(track, chunk, params);
+                container.write_video_sample(
+                    track, {container.track_configured(track)
+                                ? std::nullopt
+                                : std::optional{mpds::av::decoder_config(*params)},
+                            std::move(chunk)});
                 ++packets;
             }
         };

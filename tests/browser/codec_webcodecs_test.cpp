@@ -409,6 +409,7 @@ EMSCRIPTEN_KEEPALIVE int mpds_wasm_encoder_finish() {
 }
 
 EMSCRIPTEN_KEEPALIVE int mpds_wasm_encoder_drain() {
+    // Output may span more than one encoder configuration.
     try {
         if (!encoder)
             throw std::logic_error("encoder not initialized");
@@ -428,6 +429,22 @@ EMSCRIPTEN_KEEPALIVE int mpds_wasm_encoder_drain() {
     } catch (const std::exception& e) {
         return fail("encoder drain", e);
     }
+}
+
+EMSCRIPTEN_KEEPALIVE int mpds_wasm_encoder_reconfigure(int bitrate) {
+    try {
+        if (!encoder || bitrate <= 0)
+            throw std::logic_error("encoder reconfiguration requires an active encoder");
+        encoder->reconfigure_encoder({"avc1.4d001f", 64, 64,
+                                      static_cast<std::uint64_t>(bitrate), 25.0});
+        return 0;
+    } catch (const std::exception& e) {
+        return fail("encoder reconfigure", e);
+    }
+}
+
+EMSCRIPTEN_KEEPALIVE int mpds_wasm_encoder_config_updates() {
+    return encoder ? static_cast<int>(encoder->decoder_config_updates()) : -1;
 }
 
 EMSCRIPTEN_KEEPALIVE int mpds_wasm_encoder_drained() {

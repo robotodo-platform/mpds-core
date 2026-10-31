@@ -77,7 +77,7 @@ int main() {
             assert(writer.track_configured(track));
             bool rejected = false;
             try {
-                writer.configure_video_track(track, {"mjpeg", {}, 1, 1});
+                writer.write_video_sample(track, {mpds::av::VideoDecoderConfig{"mjpeg", {}, 1, 1}, {}});
             } catch (const std::invalid_argument&) {
                 rejected = true;
             }
@@ -91,7 +91,7 @@ int main() {
         assert((reader.read_sample(0, 0).payload == mpds::Bytes{1, 2, 3}));
         bool rejected_video_packet = false;
         try {
-            (void)reader.read_packet(0, 0);
+            (void)reader.read_video_sample(0, 0);
         } catch (const std::invalid_argument&) {
             rejected_video_packet = true;
         }
@@ -209,6 +209,21 @@ int main() {
             assert(duplicate_id && writer.tracks().size() == 2);
             bool rejected = false;
             try {
+                writer.write_video_sample(video, {});
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            assert(rejected);
+            rejected = false;
+            try {
+                writer.write_video_sample(
+                    video, {{}, mpds::av::Packet{{1}, mpds::utils::Fraction{}}});
+            } catch (const std::logic_error&) {
+                rejected = true;
+            }
+            assert(rejected);
+            rejected = false;
+            try {
                 writer.write_sample(video, {0, {1}});
             } catch (const std::logic_error&) {
                 rejected = true;
@@ -224,21 +239,27 @@ int main() {
             writer.write_sample(label, {2000, {55}});
             rejected = false;
             try {
-                writer.configure_video_track(video, {"avc1.640028", {}, 64, 64});
+                writer.write_video_sample(
+                    video, {mpds::av::VideoDecoderConfig{"avc1.640028", {}, 64, 64}, {}});
             } catch (const std::invalid_argument&) {
                 rejected = true;
             }
             assert(rejected && !writer.track_configured(video));
-            writer.configure_video_track(video, mpds::av::decoder_config(h264));
+            writer.write_video_sample(video, {mpds::av::decoder_config(h264), {}});
             assert(writer.track_configured(video));
+            // Repeating the current description is harmless.
+            writer.write_video_sample(video, {mpds::av::decoder_config(h264), {}});
             rejected = false;
             try {
-                writer.configure_video_track(video, mpds::av::decoder_config(h264));
+                auto changed = mpds::av::decoder_config(h264);
+                ++changed.coded_width;
+                writer.write_video_sample(video, {std::move(changed), {}});
             } catch (const std::logic_error&) {
                 rejected = true;
             }
             assert(rejected);
-            writer.write_sample(video, first_video);
+            assert(writer.count(video) == 0);
+            writer.write_video_sample(video, {{}, source.read_video_sample(1, 0).packet});
             writer.finalize();
         }
         mpds::av::MP4Container check(output);
@@ -333,8 +354,8 @@ int main() {
         {
             mpds::av::MP4Container writer(remux_file, mpds::av::MP4Container::Mode::Write);
             const auto video = writer.add_video_track(fixture.tracks()[1].timescale);
-            writer.configure_video_track(video,
-                                         mpds::av::decoder_config(fixture.codec_parameters(1)));
+            writer.write_video_sample(
+                video, {mpds::av::decoder_config(fixture.codec_parameters(1)), {}});
             for (std::size_t n = 0; n < fixture.count(1); ++n)
                 writer.write_sample(video, fixture.read_sample(1, n));
             writer.finalize();
@@ -411,12 +432,17 @@ int main() {
             rejected_data_codec = true;
         }
         assert(rejected_data_codec);
-        // Native encoded packets are unchanged and incompatible formats are rejected.
+        // Encoded packets are preserved and unsupported configuration changes are rejected.
         {
             auto source = mp4.codec_parameters(1);
-            auto annexb = source;
-            annexb.bitstream_format = mpds::av::BitstreamFormat::AnnexB;
-            auto native = mp4.read_packet(1, 0);
+            auto typed = mp4.read_video_sample(1, 0);
+            assert(typed.config == mpds::av::decoder_config(source));
+            assert(typed.packet);
+            auto next = mp4.read_video_sample(1, 1);
+            assert(!next.config && next.packet);
+            auto jumped = mp4.read_video_sample(1, 0);
+            assert(jumped.config == typed.config && jumped.packet);
+            auto native = std::move(*typed.packet);
             const auto sample = mp4.read_sample(1, 0);
             assert(native.data == sample.payload);
             assert(native.timestamp ==
@@ -427,16 +453,18 @@ int main() {
             auto output = std::make_shared<mpds::utils::MemoryFile>();
             mpds::av::MP4Container writer(output, mpds::av::MP4Container::Mode::Write);
             const auto index = writer.add_video_track(info[1].timescale);
-            writer.configure_video_track(index, mpds::av::decoder_config(source));
+            writer.write_video_sample(index, {mpds::av::decoder_config(source), {}});
             auto rejected = native;
             bool incompatible = false;
             try {
-                writer.write_packet(index, rejected, annexb);
-            } catch (const std::invalid_argument&) {
+                auto changed = mpds::av::decoder_config(source);
+                ++changed.coded_width;
+                writer.write_video_sample(index, {std::move(changed), rejected});
+            } catch (const std::logic_error&) {
                 incompatible = true;
             }
             assert(incompatible && rejected.data == native.data);
-            writer.write_packet(index, native, source);
+            writer.write_video_sample(index, {{}, std::move(native)});
             writer.finalize();
             mpds::av::MP4Container reopened(output);
             assert(reopened.read_sample(0, 0).payload == mp4.read_sample(1, 0).payload);

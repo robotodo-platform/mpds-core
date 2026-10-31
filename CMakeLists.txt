@@ -27,7 +27,6 @@ add_library(mpds_core
   src/datatypes/buffer.cpp
   src/datatypes/image.cpp
   src/datatypes/tensor.cpp
-  src/codecs/av_common/codec.cpp
   src/codecs/av_common/bitstream.cpp
   src/utils/fraction.cpp
   src/utils/io.cpp)
@@ -112,7 +111,7 @@ endif()
 if(MPDS_WITH_GSTREAMER)
   pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET
     gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0)
-  target_sources(mpds_core PRIVATE src/codecs/av_gstreamer/codec.cpp)
+  target_sources(mpds_core PRIVATE src/codecs/av_gstreamer/codec.cpp src/codecs/av_gstreamer/session.cpp)
   target_link_libraries(mpds_core PRIVATE PkgConfig::GSTREAMER)
   option(MPDS_WITH_GSTREAMER_CUDA "Build shared CUDA context support (requires CUDA headers)" OFF)
   if(MPDS_WITH_GSTREAMER_CUDA)
@@ -245,10 +244,6 @@ if(BUILD_TESTING)
       endif()
     endif()
   endif()
-  add_executable(mpds_typed_codec_tests tests/typed_codec_test.cpp)
-  target_link_libraries(mpds_typed_codec_tests PRIVATE mpds::core)
-  add_test(NAME mpds_typed_codec_tests COMMAND mpds_typed_codec_tests)
-  set_tests_properties(mpds_typed_codec_tests PROPERTIES TIMEOUT 10)
   add_executable(mpds_codec_tests tests/codec_test.cpp)
   target_link_libraries(mpds_codec_tests PRIVATE mpds::core)
   add_test(NAME mpds_codec_tests COMMAND mpds_codec_tests)

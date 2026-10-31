@@ -70,19 +70,19 @@ std::unique_ptr<mpds::test::CodecCollector> decoder(bool cuda) {
     const bool extra_stages = std::getenv("MPDS_COMPARE_EXTRA_STAGES") != nullptr;
     mpds::test::Pipeline config{
         {"video/x-h264", {{"stream-format", "avc"}, {"alignment", "au"}}},
-        cuda ? std::vector<mpds::av::GStreamerElement>{{"h264parse", {}},
+        cuda ? std::vector<mpds::av::detail::GStreamerElement>{{"h264parse", {}},
                                                        {"nvh264dec", {}},
                                                        {"cudadownload", {}},
                                                        {"videoconvert", {}}}
         : extra_stages
-            ? std::vector<mpds::av::GStreamerElement>{{"h264parse", {}},
+            ? std::vector<mpds::av::detail::GStreamerElement>{{"h264parse", {}},
                                                       {"avdec_h264",
                                                        {{"max-threads", 1}, {"thread-type", 2}}},
                                                       {"videoconvert", {}}}
-            : std::vector<mpds::av::GStreamerElement>{{"avdec_h264",
+            : std::vector<mpds::av::detail::GStreamerElement>{{"avdec_h264",
                                                        {{"max-threads", 1}, {"thread-type", 2}}}},
-        mpds::av::GStreamerCaps{"video/x-raw", {{"format", "I420"}}},
-        mpds::av::GStreamerInputMode::Direct};
+        mpds::av::detail::GStreamerCaps{"video/x-raw", {{"format", "I420"}}},
+        mpds::av::detail::GStreamerInputMode::Direct};
     config.image_output = std::getenv("MPDS_COMPARE_NATIVE_IMAGE") != nullptr;
     return mpds::test::make_gstreamer_codec(std::move(config));
 }

@@ -46,7 +46,7 @@ replace the latest audit snapshot rather than accumulating a diary.
   declarative schema; `Dataset` coordinates metadata-based async
   feature operations. No GPAC/GStreamer details in Dataset.
 - **Organization:** Keep backend code in `src/codecs/av_gstreamer/` and
-  `av_webcodecs/`. Shared codec lifecycle has one private `av_common/codec` implementation
+  `av_webcodecs/`. Codec lifecycle now belongs to each backend; `av_common` retains no execution runtime
   pair; do not split it into transport/factory/session helper files. Bitstream
   conversions live with MP4; CPU image-layout helpers live with Image. GPAC
   internals stay directly in `mp4.cpp`. No Dataset test-access production layer.

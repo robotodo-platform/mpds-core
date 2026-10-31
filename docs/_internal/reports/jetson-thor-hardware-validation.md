@@ -28,7 +28,7 @@ The optional CUDA `GStreamerCudaContext` sharing API was also exercised on Thor 
 
 ## Jetson-specific changes to the AV implementation
 
-- Typed GStreamer caps now allow `GStreamerCaps::memory_feature = "memory:NVMM"`, and elements may specify typed `GStreamerElement::output_caps`. This makes intermediate NVMM selection possible without string-parsed pipelines or exposing GStreamer internals to Dataset.
+- The now-private typed GStreamer caps allow `GStreamerCaps::memory_feature = "memory:NVMM"`, and elements may specify typed `GStreamerElement::output_caps`. This makes intermediate NVMM selection possible without string-parsed pipelines or exposing GStreamer internals to Dataset.
 - The AV codec transport now restores hardware encoder PTS/DTS to the *exact* input frame grid if the GStreamer nanosecond clock deviates by **no more than 2 ns**. A Thor CUDA encoder gave a DTS of `319999999/1000000000` for an exact `8/25` clock point. Without this limited correction, MP4 rejected the DTS as unrepresentable. Arbitrary off-grid times still preserve Dataset's strict exactness policy.
 - Optional GPAC static link dependencies (`avdevice`, `avfilter`, `vorbis`, `nghttp2`, `lzma`, `GL`, and `GLU`) are discovered conditionally. Thor lacked several optional development links, while its compiled GPAC needed `lzma`/`GL`/`GLU`.
 - Jetson B=0 V4L2 Dataset integration has separate opt-in queued/direct CTests. B=2 uses Main profile to prevent the Baseline+B hang, but the timestamp correctness test remains gated by `MPDS_TEST_JETSON_BFRAMES=ON`: the encoder's wrong presentation timestamp mapping makes MP4 seek/decode incorrect. A passing standalone encoder EOS is insufficient.

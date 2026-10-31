@@ -21,7 +21,7 @@ int main() {
         "video":{"type":"video/mjpeg","index":0,"time_base":"1/1000"},
         "label":{"type":"application/json","index":1,"time_base":"1/1000"}}})");
     auto counts = std::make_shared<test::CodecCounts>();
-    auto factory = [counts](const FeatureInfo&, av::VideoEncoderInit init) {
+    auto factory = [counts](const FeatureInfo&, utils::Schedule init) {
         auto encoder = std::make_unique<test::TestVideoEncoder>(std::move(init), counts);
         encoder->configure({"mjpeg", 1, 1});
         return encoder;
@@ -42,7 +42,7 @@ int main() {
     counts = std::make_shared<test::CodecCounts>();
     counts->omit_metadata = true;
     auto bad = Dataset::create(std::make_shared<utils::MemoryFile>(), schema, test_schedule(),
-                               [counts](const FeatureInfo&, av::VideoEncoderInit init) {
+                               [counts](const FeatureInfo&, utils::Schedule init) {
                                    auto encoder = std::make_unique<test::TestVideoEncoder>(
                                        std::move(init), counts);
                                    encoder->configure({"mjpeg", 1, 1});
@@ -55,7 +55,7 @@ int main() {
     counts = std::make_shared<test::CodecCounts>();
     counts->fail_at = 1;
     auto failed = Dataset::create(std::make_shared<utils::MemoryFile>(), schema, test_schedule(),
-                                  [counts](const FeatureInfo&, av::VideoEncoderInit init) {
+                                  [counts](const FeatureInfo&, utils::Schedule init) {
                                       auto encoder = std::make_unique<test::TestVideoEncoder>(
                                           std::move(init), counts);
                                       encoder->configure({"mjpeg", 1, 1});

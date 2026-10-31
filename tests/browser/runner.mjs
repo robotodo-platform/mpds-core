@@ -253,13 +253,17 @@ async function nativeTest({ mode, input }) {
     }, "decoder EOS");
     ok(wasm._mpds_wasm_verify_decoder(count, resets), "decoder assertions");
   }
-  if (mode === "encode" || mode === "encode_image" || mode === "encode_negative") {
+  if (mode === "encode" || mode === "encode_image" || mode === "encode_negative" ||
+      mode === "encode_reconfigure") {
     ok(wasm._mpds_wasm_encoder_open(64, 64, 500000, 25), "encoder open");
     try {
-      for (let i = 0; i < input.reference.length; ++i)
+      for (let i = 0; i < input.reference.length; ++i) {
+        if (mode === "encode_reconfigure" && i === 24)
+          ok(wasm._mpds_wasm_encoder_reconfigure(850000), "ordered bitrate reconfigure");
         ok(transfer(input.reference[i], mode === "encode_image" ?
           "_mpds_wasm_encoder_submit_image" : "_mpds_wasm_encoder_submit",
           i * 40000 + referenceOffset, Number(i === 0)), "encoder submit");
+      }
       ok(wasm._mpds_wasm_encoder_finish(), "encoder finish");
       await wait(() => {
         ok(wasm._mpds_wasm_encoder_drain(), "encoder drain");
@@ -277,6 +281,23 @@ async function nativeTest({ mode, input }) {
           pts: wasm._mpds_wasm_encoder_packet_pts(i),
           key: wasm._mpds_wasm_encoder_packet_key(i) };
       });
+      if (mode === "encode_reconfigure") {
+        if (wasm._mpds_wasm_encoder_config_updates() !== 2)
+          throw new Error("decoder config missing at the browser reconfiguration boundary");
+        const seen = new Set();
+        for (let i = 0; i < packets.length; ++i) {
+          const pts = packets[i].pts;
+          if (pts < 0 || pts >= packets.length * 40000 || pts % 40000 ||
+              seen.has(pts) || (i < 24) !== (pts < 24 * 40000))
+            throw new Error("browser reconfiguration lost or crossed the segment boundary");
+          seen.add(pts);
+        }
+        if (seen.size !== packets.length)
+          throw new Error("browser reconfiguration omitted encoded frames");
+        if (!packets[24].key)
+          throw new Error("reconfigured browser encoder did not start a key frame");
+        return { passed: true };
+      }
       openDecoderFromEncoded(avcc);
       wasm._mpds_wasm_set_mae_tolerance(25);
       references();
@@ -390,6 +411,7 @@ for (const [label, mode, bframes] of [
   ["destroy pending decoder", "destroy", 2],
   ["encode C++ and decode C++", "encode", 0],
   ["typed Image encode and decode", "encode_image", 0],
+  ["encoder ordered bitrate reconfiguration", "encode_reconfigure", 0],
   ["encoder and decoder with signed negative timestamps", "encode_negative", 0],
   ["Dataset mixed tracks open-GOP seeks", "dataset", 2],
 ]) {

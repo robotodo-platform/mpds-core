@@ -84,7 +84,7 @@ std::shared_ptr<mpds::test::CodecCollector> encoder(int bframes) {
         {"video/x-raw", {{"format", "I420"}}, {{"width", 64}, {"height", 64}}, std::pair{25, 1}},
         {{"x264enc", {{"bframes", bframes}, {"key-int-max", 12}, {"speed-preset", 1}}},
          {"h264parse", {}}},
-        mpds::av::GStreamerCaps{"video/x-h264", {{"stream-format", "avc"}, {"alignment", "au"}}}};
+        mpds::av::detail::GStreamerCaps{"video/x-h264", {{"stream-format", "avc"}, {"alignment", "au"}}}};
     return std::shared_ptr<mpds::test::CodecCollector>(
         mpds::test::make_gstreamer_codec(std::move(config)));
 }
@@ -94,11 +94,11 @@ std::shared_ptr<mpds::test::CodecCollector> decoder() {
     // emits I420 for this fixture. Enforce output caps without conversion.
     mpds::test::Pipeline config{{"video/x-h264", {{"stream-format", "avc"}, {"alignment", "au"}}},
                                 {{"avdec_h264", {}}},
-                                mpds::av::GStreamerCaps{"video/x-raw", {{"format", "I420"}}},
-                                mpds::av::GStreamerInputMode::Direct};
+                                mpds::av::detail::GStreamerCaps{"video/x-raw", {{"format", "I420"}}},
+                                mpds::av::detail::GStreamerInputMode::Direct};
     if (const auto* mode = std::getenv("MPDS_BENCH_DECODER_FEED")) {
         if (std::string(mode) == "queued")
-            config.input_mode = mpds::av::GStreamerInputMode::Queued;
+            config.input_mode = mpds::av::detail::GStreamerInputMode::Queued;
         else if (std::string(mode) != "direct")
             throw std::invalid_argument("MPDS_BENCH_DECODER_FEED must be direct or queued");
     }

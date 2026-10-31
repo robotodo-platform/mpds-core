@@ -11,7 +11,6 @@
 #include <numeric>
 #include <stdexcept>
 #include <thread>
-#include <unordered_set>
 #include <utility>
 
 namespace mpds {
@@ -63,8 +62,6 @@ struct Dataset::Impl {
     std::unordered_map<std::string, std::unique_ptr<av::VideoDecoder>> decoders;
     std::unordered_map<std::string, Reader> readers;
     std::unordered_map<std::string, Timestamp> last_written;
-    std::unordered_set<std::string> pending_configuration;
-    std::unordered_map<std::string, av::VideoDecoderConfig> encoder_descriptions;
     bool closed = false, writer_failed = false;
 
     Impl(std::shared_ptr<utils::FileIO> file, av::MP4Container::Mode mode, utils::Schedule schedule,
@@ -117,13 +114,13 @@ struct Dataset::Impl {
             if (!video(feature))
                 continue;
             if (creating) {
-                auto encoder = encoder_factory ? encoder_factory(feature, {executor}) : nullptr;
+                auto encoder = encoder_factory ? encoder_factory(feature, executor) : nullptr;
                 if (!encoder || encoder->state() != av::CodecState::Configured)
                     throw std::invalid_argument("feature requires a configured video encoder: " +
                                                 feature.name);
                 encoders.emplace(feature.name, std::move(encoder));
             } else if (decoder_factory) {
-                auto decoder = decoder_factory(feature, {executor});
+                auto decoder = decoder_factory(feature, executor);
                 if (!decoder)
                     throw std::invalid_argument("decoder factory returned null");
                 decoders.emplace(feature.name, std::move(decoder));
@@ -136,7 +133,6 @@ struct Dataset::Impl {
                 const auto track_id = static_cast<std::uint32_t>(feature.index + 1);
                 if (video(feature)) {
                     index = storage->add_video_track(timescale, track_id);
-                    pending_configuration.emplace(feature.name);
                 } else {
                     index = storage->add_data_track(timescale, track_id);
                 }
@@ -150,29 +146,8 @@ struct Dataset::Impl {
 
     void write_outputs(const std::string& name) {
         auto& encoder = *encoders.at(name);
-        while (auto output = encoder.try_receive()) {
-            auto& [chunk, metadata] = *output;
-            std::optional<av::CodecParameters> parameters;
-            if (metadata.decoder_config) {
-                auto previous = encoder_descriptions.find(name);
-                if (previous != encoder_descriptions.end() &&
-                    previous->second != *metadata.decoder_config)
-                    throw std::runtime_error("encoder changed decoder configuration; MP4 track "
-                                             "renegotiation is unsupported");
-                encoder_descriptions.insert_or_assign(name, *metadata.decoder_config);
-            }
-            const auto description = encoder_descriptions.find(name);
-            if (description != encoder_descriptions.end())
-                parameters = av::codec_parameters(description->second);
-            if (pending_configuration.contains(name)) {
-                if (!parameters)
-                    throw std::runtime_error(
-                        "encoder omitted decoder configuration on first output");
-                storage->configure_video_track(columns.at(name), description->second);
-                pending_configuration.erase(name);
-            }
-            storage->write_packet(columns.at(name), chunk, parameters);
-        }
+        while (auto sample = encoder.try_receive())
+            storage->write_video_sample(columns.at(name), std::move(*sample));
     }
 };
 
@@ -346,7 +321,6 @@ utils::Task<Row> Dataset::read_impl(Timestamp timestamp, std::vector<std::string
                 decoder.reset();
                 reader = {};
                 progress.interrupted = reader.interrupted;
-                decoder.configure(av::decoder_config(s.storage->codec_parameters(index)));
                 reader.next = *sync;
                 reader.initialized = true;
             }
@@ -379,7 +353,12 @@ utils::Task<Row> Dataset::read_impl(Timestamp timestamp, std::vector<std::string
                                 "decoder did not produce requested MPDS sample");
                         }
                         if (reader.next < s.storage->count(index)) {
-                            decoder.decode(s.storage->read_packet(index, reader.next));
+                            auto sample = s.storage->read_video_sample(index, reader.next);
+                            if (decoder.state() == av::CodecState::Unconfigured &&
+                                !sample.config)
+                                sample.config = av::decoder_config(
+                                    s.storage->codec_parameters(index));
+                            decoder.decode(std::move(sample));
                             ++reader.next;
                             co_await utils::schedule_on(s.executor);
                         } else if (!reader.flush) {
@@ -576,8 +555,9 @@ utils::Task<void> Dataset::close() {
                 co_await encoder->flush();
                 s.write_outputs(name);
             }
-            if (!s.pending_configuration.empty())
-                throw std::runtime_error("encoder did not produce a decoder configuration");
+            for (const auto& feature : s.features)
+                if (video(feature) && !s.storage->track_configured(s.columns.at(feature.name)))
+                    throw std::runtime_error("encoder did not produce a decoder configuration");
             s.storage->finalize();
         }
         for (auto& [name, encoder] : s.encoders)

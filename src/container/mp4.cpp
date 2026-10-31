@@ -493,6 +493,7 @@ MP4Container::MP4Container(std::shared_ptr<utils::FileIO> file, Mode mode,
                 infos_.push_back(t);
             }
         description_ids_.resize(infos_.size(), 1);
+        next_video_sample_.resize(infos_.size());
         indices_.resize(infos_.size());
         last_dts_.resize(infos_.size());
         sorted_indices_.resize(infos_.size(), false);
@@ -597,6 +598,7 @@ TrackIndex MP4Container::reserve_track_info(const TrackInfo& info) {
     actual.id = gf_isom_get_track_id(backend_->file, track);
     infos_.push_back(actual);
     description_ids_.push_back(0);
+    next_video_sample_.emplace_back();
     indices_.emplace_back();
     last_dts_.emplace_back();
     origins_.push_back(0);
@@ -690,41 +692,60 @@ void MP4Container::write_data_sample(TrackIndex index, utils::Fraction timestamp
     write_sample(index, Sample{pts, std::move(payload), true, pts});
 }
 
-void MP4Container::write_packet(TrackIndex index, EncodedVideoChunk& packet,
-                                const std::optional<CodecParameters>& source) {
-    // A packet must not copy every track's codec description. This is a
-    // per-sample hot path in both software and hardware encoding.
-    const auto scale = infos_.at(index).timescale;
-    // Validate both coordinates before converting/moving the encoded bytes.
-    const auto pts = packet.timestamp.ticks_exact(scale);
-    const auto dts = packet.decode_timestamp
-                         ? std::optional<Timestamp>(packet.decode_timestamp->ticks_exact(scale))
-                         : std::nullopt;
-    const auto target = codec_parameters(index);
-    if (source) {
-        if (source->codec != target.codec || source->bitstream_format != target.bitstream_format ||
-            ((target.codec == CodecId::H264 || target.codec == CodecId::H265) &&
-             target.bitstream_format == BitstreamFormat::LengthPrefixedNAL &&
-             source->extradata != target.extradata))
-            throw std::invalid_argument("encoded packet format does not match MP4 track");
-    } else if (target.codec == CodecId::H264 || target.codec == CodecId::H265 ||
-               target.codec == CodecId::AV1 || target.codec == CodecId::MJPEG)
-        throw std::runtime_error("encoded video codec must declare its packet format");
-    write_sample(
-        index, Sample{pts, std::move(packet.data), packet.type == EncodedVideoChunkType::Key, dts});
-}
-
-EncodedVideoChunk MP4Container::read_packet(TrackIndex index, std::size_t sample_index) {
+void MP4Container::write_video_sample(TrackIndex index, VideoSample sample) {
+    if (mode_ != Mode::Write || finalized_)
+        throw std::logic_error("not writable");
     if (index >= infos_.size())
         throw std::out_of_range("unknown track index");
     if (infos_[index].media_type != GF_4CC('v', 'i', 'd', 'e'))
-        throw std::invalid_argument("encoded video packets require a video track");
+        throw std::invalid_argument("video samples require a video track");
+    if (!sample.config && !sample.packet)
+        throw std::invalid_argument("empty video sample");
+    // Reject invalid packet clocks before installing a sample description.
+    const auto scale = infos_[index].timescale;
+    Timestamp pts = 0;
+    std::optional<Timestamp> dts;
+    if (sample.packet) {
+        pts = sample.packet->timestamp.ticks_exact(scale);
+        if (sample.packet->decode_timestamp)
+            dts = sample.packet->decode_timestamp->ticks_exact(scale);
+    }
+    if (sample.config) {
+        if (!track_configured(index)) {
+            configure_video_track(index, *sample.config);
+        } else {
+            const auto incoming = mpds::av::codec_parameters(*sample.config);
+            const auto current = mp4_codec_description(infos_[index]);
+            if (incoming.codec != current.codec ||
+                incoming.bitstream_format != current.bitstream_format ||
+                incoming.extradata != current.extradata || incoming.width != current.width ||
+                incoming.height != current.height)
+                throw std::logic_error("midstream video configuration change is unsupported");
+        }
+    }
+    if (!sample.packet)
+        return;
+    auto& packet = *sample.packet;
+    write_sample(
+        index, Sample{pts, std::move(packet.data), packet.type == PacketType::Key, dts});
+}
+
+VideoSample MP4Container::read_video_sample(TrackIndex index, std::size_t sample_index) {
+    if (index >= infos_.size())
+        throw std::out_of_range("unknown track index");
+    if (infos_[index].media_type != GF_4CC('v', 'i', 'd', 'e'))
+        throw std::invalid_argument("video samples require a video track");
     auto sample = read_sample(index, sample_index);
     const auto scale = infos_.at(index).timescale;
-    return EncodedVideoChunk{
+    VideoSample result;
+    if (!next_video_sample_[index] || *next_video_sample_[index] != sample_index)
+        result.config = mpds::av::decoder_config(codec_parameters(index));
+    result.packet = Packet{
         std::move(sample.payload), utils::Fraction::from_ticks(sample.timestamp, scale),
-        std::nullopt, sample.keyframe ? EncodedVideoChunkType::Key : EncodedVideoChunkType::Delta,
+        std::nullopt, sample.keyframe ? PacketType::Key : PacketType::Delta,
         utils::Fraction::from_ticks(sample.dts.value_or(sample.timestamp), scale)};
+    next_video_sample_[index] = sample_index + 1;
+    return result;
 }
 
 CodecParameters MP4Container::codec_parameters(TrackIndex track) const {

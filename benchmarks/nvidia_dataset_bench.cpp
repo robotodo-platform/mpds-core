@@ -20,8 +20,8 @@
 
 using Clock = std::chrono::steady_clock;
 using mpds::Timestamp;
-using mpds::av::GStreamerCaps;
-using mpds::av::GStreamerInputMode;
+using mpds::av::detail::GStreamerCaps;
+using mpds::av::detail::GStreamerInputMode;
 using mpds::test::Pipeline;
 
 namespace {
@@ -44,10 +44,10 @@ encoder(bool gpu, int w, int h, int bf,
                            std::pair{fps, 1}};
     Pipeline pipeline{
         in,
-        gpu ? std::vector<mpds::av::GStreamerElement>{{"nvh264enc",
+        gpu ? std::vector<mpds::av::detail::GStreamerElement>{{"nvh264enc",
                                                        {{"bframes", bf}, {"gop-size", 16}}},
                                                       {"h264parse", {}}}
-            : std::vector<mpds::av::GStreamerElement>{{"x264enc",
+            : std::vector<mpds::av::detail::GStreamerElement>{{"x264enc",
                                                        {{"bframes", bf},
                                                         {"key-int-max", 16},
                                                         {"speed-preset", 1}}},
@@ -72,11 +72,11 @@ decoder(bool gpu, bool queued,
         const std::shared_ptr<mpds::av::GStreamerCudaContext>& shared_context, bool v4l2) {
     Pipeline pipeline{
         avc_caps(),
-        gpu ? std::vector<mpds::av::GStreamerElement>{{"h264parse", {}},
+        gpu ? std::vector<mpds::av::detail::GStreamerElement>{{"h264parse", {}},
                                                       {"nvh264dec", {}},
                                                       {"cudadownload", {}},
                                                       {"videoconvert", {}}}
-            : std::vector<mpds::av::GStreamerElement>{{"h264parse", {}},
+            : std::vector<mpds::av::detail::GStreamerElement>{{"h264parse", {}},
                                                       {"avdec_h264", {{"max-threads", 4}}},
                                                       {"videoconvert", {}}},
         GStreamerCaps{"video/x-raw", {{"format", "I420"}}},

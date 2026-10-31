@@ -14,7 +14,7 @@ namespace mpds::av::detail {
 // its associated input frame's PTS is preserved independently.
 //
 // This is an encoder-specific clock inference, NOT recovery of an actual
-// hardware decode timestamp, and NOT a CodecTransport-wide restriction.
+// hardware decode timestamp, and NOT a general codec API restriction.
 // Other codec implementations may provide DTS directly, or leave it absent.
 // Requires monotonically increasing input PTS and complete one-to-one
 // encoded output. Never silently drop frames or fabricate their identity.

@@ -28,10 +28,10 @@ struct CodecCounts {
 
 class TestVideoDecoder final : public av::VideoDecoder {
     struct State {
-        av::VideoDecoderInit init;
+        utils::Schedule init;
         av::CodecState state = av::CodecState::Unconfigured;
         std::uint64_t generation = 0;
-        std::vector<av::EncodedVideoChunk> pending;
+        std::vector<av::Packet> pending;
         std::deque<av::VideoFrame> outputs;
         std::shared_ptr<utils::AsyncEvent> changed = std::make_shared<utils::AsyncEvent>();
         std::optional<utils::Fraction> threshold;
@@ -49,7 +49,7 @@ class TestVideoDecoder final : public av::VideoDecoder {
     };
 
   public:
-    TestVideoDecoder(av::VideoDecoderInit init, std::shared_ptr<CodecCounts> counts)
+    TestVideoDecoder(utils::Schedule init, std::shared_ptr<CodecCounts> counts)
         : state_(std::make_shared<State>()) {
         state_->init = std::move(init);
         state_->counts = std::move(counts);
@@ -67,21 +67,22 @@ class TestVideoDecoder final : public av::VideoDecoder {
         return 0;
     }
 
-    void configure(av::VideoDecoderConfig) override {
+    void decode(av::VideoSample sample) override {
         check_open();
-        state_->state = av::CodecState::Configured;
-    }
-
-    void decode(av::EncodedVideoChunk chunk) override {
+        if (sample.config)
+            state_->state = av::CodecState::Configured;
+        if (!sample.packet)
+            return;
         if (state_->state != av::CodecState::Configured)
             throw std::logic_error("unconfigured");
+        auto chunk = std::move(*sample.packet);
         auto state = state_;
         auto generation = state->generation;
-        state->init.schedule([state, generation, chunk = std::move(chunk)]() mutable {
+        state->init([state, generation, chunk = std::move(chunk)]() mutable {
             if (state->generation != generation)
                 return;
             ++state->counts->inputs;
-            if (chunk.type == av::EncodedVideoChunkType::Key)
+            if (chunk.type == av::PacketType::Key)
                 state->emit();
             state->pending.push_back(std::move(chunk));
         });
@@ -101,7 +102,7 @@ class TestVideoDecoder final : public av::VideoDecoder {
         auto state = state_;
         auto observed = state->changed->version();
         if (state->outputs.empty())
-            co_await state->changed->wait(observed, state->init.schedule);
+            co_await state->changed->wait(observed, state->init);
         if (state->state == av::CodecState::Closed)
             throw std::logic_error("decoder closed");
     }
@@ -134,7 +135,7 @@ class TestVideoDecoder final : public av::VideoDecoder {
 
   private:
     static utils::Task<void> complete(std::shared_ptr<State> state, std::uint64_t generation) {
-        co_await utils::schedule_on(state->init.schedule);
+        co_await utils::schedule_on(state->init);
         if (state->generation != generation || state->state != av::CodecState::Configured)
             throw std::runtime_error("flush aborted");
         state->emit();
@@ -150,17 +151,17 @@ class TestVideoDecoder final : public av::VideoDecoder {
 
 class TestVideoEncoder final : public av::VideoEncoder {
     struct State {
-        av::VideoEncoderInit init;
-        av::CodecState state = av::CodecState::Unconfigured;
+        utils::Schedule init;
+        av::CodecState state = av::CodecState::Configured;
         std::uint64_t generation = 0;
         std::shared_ptr<CodecCounts> counts;
-        std::deque<av::EncodedVideoChunkOutput> outputs;
+        std::deque<av::VideoSample> outputs;
         std::exception_ptr error;
         std::shared_ptr<utils::AsyncEvent> changed = std::make_shared<utils::AsyncEvent>();
     };
 
   public:
-    TestVideoEncoder(av::VideoEncoderInit init, std::shared_ptr<CodecCounts> counts)
+    TestVideoEncoder(utils::Schedule init, std::shared_ptr<CodecCounts> counts)
         : state_(std::make_shared<State>()) {
         state_->init = std::move(init);
         state_->counts = std::move(counts);
@@ -184,13 +185,14 @@ class TestVideoEncoder final : public av::VideoEncoder {
         state_->state = av::CodecState::Configured;
     }
 
+
     void encode(av::VideoFrame frame, av::VideoEncoderEncodeOptions = {}) override {
         if (state_->state != av::CodecState::Configured)
             throw std::logic_error("unconfigured");
         auto state = state_;
         auto generation = state->generation;
         const auto index = ++state->counts->inputs;
-        state->init.schedule([state, generation, index, frame = std::move(frame)]() mutable {
+        state->init([state, generation, index, frame = std::move(frame)]() mutable {
             if (state->generation != generation)
                 return;
             if (state->counts->fail_at == index) {
@@ -200,20 +202,20 @@ class TestVideoEncoder final : public av::VideoEncoder {
                 state->changed->signal();
                 return;
             }
-            av::EncodedVideoChunkMetadata metadata;
+            av::VideoSample sample;
             if (!state->counts->omit_metadata)
-                metadata.decoder_config = av::VideoDecoderConfig{"mjpeg", {}, 1, 1};
-            state->outputs.push_back({{{pixel(frame.image())},
+                sample.config = av::VideoDecoderConfig{"mjpeg", {}, 1, 1};
+            sample.packet = av::Packet{{pixel(frame.image())},
                                        frame.timestamp,
                                        {},
-                                       av::EncodedVideoChunkType::Key,
-                                       frame.timestamp},
-                                      std::move(metadata)});
+                                       av::PacketType::Key,
+                                       frame.timestamp};
+            state->outputs.push_back(std::move(sample));
             state->changed->signal();
         });
     }
 
-    std::optional<av::EncodedVideoChunkOutput> try_receive() override {
+    std::optional<av::VideoSample> try_receive() override {
         if (state_->error)
             std::rethrow_exception(state_->error);
         if (state_->outputs.empty())
@@ -227,7 +229,7 @@ class TestVideoEncoder final : public av::VideoEncoder {
         auto state = state_;
         auto observed = state->changed->version();
         if (state->outputs.empty() && !state->error)
-            co_await state->changed->wait(observed, state->init.schedule);
+            co_await state->changed->wait(observed, state->init);
         if (state->error)
             std::rethrow_exception(state->error);
     }
@@ -255,7 +257,7 @@ class TestVideoEncoder final : public av::VideoEncoder {
 
   private:
     static utils::Task<void> complete(std::shared_ptr<State> state, std::uint64_t generation) {
-        co_await utils::schedule_on(state->init.schedule);
+        co_await utils::schedule_on(state->init);
         if (state->error)
             std::rethrow_exception(state->error);
         if (state->generation != generation || state->state != av::CodecState::Configured)

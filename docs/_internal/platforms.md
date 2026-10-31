@@ -27,7 +27,7 @@ Deferred binding drafts remain in `bindings/js/`.
 ### Codec architecture
 
 The public C++ API uses typed VideoDecoder/VideoEncoder, VideoFrame and
-EncodedVideoChunk. Callback output, errors and async flush share a serial
+Packet. Callback output, errors and async flush share a serial
 dispatcher. The Emscripten-only backend and minimal JS host transport live in
 `src/codecs/av_webcodecs/`; no simulated native WebCodecs backend exists.
 Browser frame layout and color conversion stay in the codec backend, producing

@@ -1,4 +1,5 @@
-#include "../av_common/codec.hpp"
+#include "backend.hpp"
+#include "pipeline.hpp"
 #include "mpds/codecs/av_codec.hpp"
 #include "mpds/codecs/gstreamer.hpp"
 #include "mpds/codecs/utils.hpp"
@@ -21,7 +22,10 @@
 #include <unordered_set>
 
 namespace mpds::av {
-using detail::CodecTransport;
+using detail::GStreamerCaps;
+using detail::GStreamerElement;
+using detail::GStreamerInputMode;
+using detail::GStreamerPipeline;
 #ifdef MPDS_HAS_GSTREAMER_CUDA
 struct GStreamerCudaContext {
     explicit GStreamerCudaContext(unsigned int device_id)
@@ -40,31 +44,6 @@ struct GStreamerCudaContext {
 };
 #endif
 
-template <bool Encoding>
-class GStreamerCodecBackend final
-    : public CodecTransport<std::conditional_t<Encoding, detail::EncoderInput, EncodedVideoChunk>,
-                            std::conditional_t<Encoding, EncodedVideoChunk, VideoFrame>> {
-    using Input = std::conditional_t<Encoding, detail::EncoderInput, EncodedVideoChunk>;
-    using Output = std::conditional_t<Encoding, EncodedVideoChunk, VideoFrame>;
-  public:
-    explicit GStreamerCodecBackend(GStreamerPipeline config, std::string encoder_codec = {});
-    ~GStreamerCodecBackend() override;
-    GStreamerCodecBackend(const GStreamerCodecBackend&) = delete;
-    GStreamerCodecBackend& operator=(const GStreamerCodecBackend&) = delete;
-    void submit(Input input) override;
-    std::optional<Output> drain() override;
-    std::optional<Output> drain_at_or_after(utils::Fraction min_pts) override;
-    void finish() override;
-    bool drained() const override;
-    bool rewind() override;
-    std::optional<VideoDecoderConfig> output_parameters() const override;
-    void configure_input(const VideoDecoderConfig& source) override;
-
-  private:
-    std::optional<Output> drain_filtered(std::optional<utils::Fraction> min_pts);
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
-};
 
 namespace {
 void initialize() {
@@ -374,8 +353,8 @@ std::optional<CodecParameters> from_caps(const GstCaps* caps) {
 } // namespace
 
 template <bool Encoding>
-struct GStreamerCodecBackend<Encoding>::Impl {
-    GStreamerCodecBackend* owner;
+struct gstreamer_detail::Backend<Encoding>::Impl {
+    Backend* owner;
     GStreamerPipeline config;
     std::string encoder_codec;
     static constexpr bool image_output = !Encoding;
@@ -405,7 +384,7 @@ struct GStreamerCodecBackend<Encoding>::Impl {
     std::mutex description_mutex;
     std::optional<VideoDecoderConfig> output_parameters;
 
-    Impl(GStreamerCodecBackend* o, GStreamerPipeline c, std::string codec)
+    Impl(Backend* o, GStreamerPipeline c, std::string codec)
         : owner(o), config(std::move(c)), encoder_codec(std::move(codec)) {
         if (sync_feed && config.input_caps.media_type == "video/x-raw")
             throw std::invalid_argument("direct GStreamer input currently supports decoders only");
@@ -435,7 +414,7 @@ struct GStreamerCodecBackend<Encoding>::Impl {
         if (pipeline) {
             // The synchronous bus callback borrows Impl. Detach it before
             // tearing down the graph so no streaming thread can signal a
-            // destroyed CodecTransport.
+            // destroyed GStreamer session.
             auto* bus = gst_element_get_bus(pipeline);
             gst_bus_set_sync_handler(bus, nullptr, nullptr, nullptr);
             gst_object_unref(bus);
@@ -650,7 +629,7 @@ struct GStreamerCodecBackend<Encoding>::Impl {
 };
 
 template <bool Encoding>
-GStreamerCodecBackend<Encoding>::GStreamerCodecBackend(GStreamerPipeline config,
+gstreamer_detail::Backend<Encoding>::Backend(GStreamerPipeline config,
                                                        std::string encoder_codec)
     : impl_(std::make_unique<Impl>(this, std::move(config), std::move(encoder_codec))) {
     initialize();
@@ -658,12 +637,12 @@ GStreamerCodecBackend<Encoding>::GStreamerCodecBackend(GStreamerPipeline config,
 }
 
 template <bool Encoding>
-GStreamerCodecBackend<Encoding>::~GStreamerCodecBackend() {
+gstreamer_detail::Backend<Encoding>::~Backend() {
     impl_->close();
 }
 
 template <bool Encoding>
-void GStreamerCodecBackend<Encoding>::submit(Input input) {
+void gstreamer_detail::Backend<Encoding>::submit(Input input) {
     impl_->check_bus();
     if (impl_->finishing)
         throw std::logic_error("submit after finish");
@@ -710,7 +689,7 @@ void GStreamerCodecBackend<Encoding>::submit(Input input) {
         timestamp = input.timestamp;
         decode_timestamp = input.decode_timestamp;
         duration = input.duration;
-        keyframe = input.type == EncodedVideoChunkType::Key;
+        keyframe = input.type == PacketType::Key;
     }
 
     auto shift = impl_->input_shift;
@@ -777,20 +756,20 @@ void GStreamerCodecBackend<Encoding>::submit(Input input) {
 }
 
 template <bool Encoding>
-std::optional<typename GStreamerCodecBackend<Encoding>::Output>
-GStreamerCodecBackend<Encoding>::drain() {
+std::optional<typename gstreamer_detail::Backend<Encoding>::Output>
+gstreamer_detail::Backend<Encoding>::drain() {
     return drain_filtered(std::nullopt);
 }
 
 template <bool Encoding>
-std::optional<typename GStreamerCodecBackend<Encoding>::Output>
-GStreamerCodecBackend<Encoding>::drain_at_or_after(utils::Fraction min_pts) {
+std::optional<typename gstreamer_detail::Backend<Encoding>::Output>
+gstreamer_detail::Backend<Encoding>::drain_at_or_after(utils::Fraction min_pts) {
     return drain_filtered(min_pts);
 }
 
 template <bool Encoding>
-std::optional<typename GStreamerCodecBackend<Encoding>::Output>
-GStreamerCodecBackend<Encoding>::drain_filtered(std::optional<utils::Fraction> min_pts) {
+std::optional<typename gstreamer_detail::Backend<Encoding>::Output>
+gstreamer_detail::Backend<Encoding>::drain_filtered(std::optional<utils::Fraction> min_pts) {
     impl_->check_bus();
     while (true) {
         // Avoid blocking the serial codec dispatcher on GStreamer output.
@@ -863,17 +842,17 @@ GStreamerCodecBackend<Encoding>::drain_filtered(std::optional<utils::Fraction> m
                 throw std::runtime_error("GStreamer map failed");
             auto unmap = [&map](GstBuffer* b) { gst_buffer_unmap(b, &map); };
             std::unique_ptr<GstBuffer, decltype(unmap)> mapped(buffer, unmap);
-            return EncodedVideoChunk{Bytes(map.data, map.data + map.size), *pts, duration,
+            return Packet{Bytes(map.data, map.data + map.size), *pts, duration,
                                      GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_DELTA_UNIT)
-                                         ? EncodedVideoChunkType::Delta
-                                         : EncodedVideoChunkType::Key,
+                                         ? PacketType::Delta
+                                         : PacketType::Key,
                                      dts};
         }
     }
 }
 template <bool Encoding>
 
-void GStreamerCodecBackend<Encoding>::finish() {
+void gstreamer_detail::Backend<Encoding>::finish() {
     impl_->check_bus();
     if (!impl_->finishing) {
         if (impl_->sync_feed) {
@@ -897,13 +876,13 @@ void GStreamerCodecBackend<Encoding>::finish() {
 }
 template <bool Encoding>
 
-bool GStreamerCodecBackend<Encoding>::drained() const {
+bool gstreamer_detail::Backend<Encoding>::drained() const {
     impl_->check_bus();
     return impl_->finishing && gst_app_sink_is_eos(GST_APP_SINK(impl_->sink));
 }
 template <bool Encoding>
 
-bool GStreamerCodecBackend<Encoding>::rewind() {
+bool gstreamer_detail::Backend<Encoding>::rewind() {
     if (!impl_->sync_feed || !impl_->image_output || impl_->bus_error)
         return false;
     impl_->check_bus();
@@ -933,13 +912,13 @@ bool GStreamerCodecBackend<Encoding>::rewind() {
 }
 template <bool Encoding>
 
-std::optional<VideoDecoderConfig> GStreamerCodecBackend<Encoding>::output_parameters() const {
+std::optional<VideoDecoderConfig> gstreamer_detail::Backend<Encoding>::output_parameters() const {
     std::lock_guard lock(impl_->description_mutex);
     return impl_->output_parameters;
 }
 template <bool Encoding>
 
-void GStreamerCodecBackend<Encoding>::configure_input(const VideoDecoderConfig& source) {
+void gstreamer_detail::Backend<Encoding>::configure_input(const VideoDecoderConfig& source) {
     const auto actual = codec_parameters(source);
     auto* caps = build_caps(impl_->config.input_caps);
     auto expected = from_caps(caps);
@@ -972,24 +951,29 @@ void GStreamerCodecBackend<Encoding>::configure_input(const VideoDecoderConfig& 
     gst_caps_unref(caps);
 }
 
+// Session methods live in this translation unit, while the command scheduler
+// consumes the concrete types from session.cpp.
+template class gstreamer_detail::Backend<false>;
+template class gstreamer_detail::Backend<true>;
+
+namespace detail {
 std::unique_ptr<VideoDecoder> make_gstreamer_decoder(GStreamerPipeline pipeline,
-                                                     VideoDecoderInit init) {
+                                                     utils::Schedule init) {
     if (pipeline.input_caps.media_type == "video/x-raw")
         throw std::invalid_argument("decoder pipeline requires encoded video input");
-    return detail::make_video_decoder(std::move(init), [pipeline = std::move(pipeline)] {
-        return std::make_unique<GStreamerCodecBackend<false>>(pipeline);
+    return gstreamer_detail::make_decoder(std::move(init), [pipeline = std::move(pipeline)](
+                                                                 const VideoDecoderConfig&) {
+        return std::make_unique<gstreamer_detail::Backend<false>>(pipeline);
     });
 }
 
 std::unique_ptr<VideoEncoder> make_gstreamer_encoder(GStreamerPipeline pipeline,
-                                                     VideoEncoderInit init) {
+                                                     utils::Schedule init) {
     if (pipeline.input_caps.media_type != "video/x-raw")
         throw std::invalid_argument("encoder pipeline requires raw video input");
-    return detail::make_video_encoder(std::move(init), [pipeline = std::move(pipeline)](
+    return gstreamer_detail::make_encoder(std::move(init),
+                                     [pipeline = std::move(pipeline)](
                                                            const VideoEncoderConfig& config) {
-        if (config.bitrate)
-            throw std::invalid_argument(
-                "GStreamer bitrate must be set through explicit encoder properties");
         if (!config.codec.starts_with("avc1.") && !config.codec.starts_with("hvc1.") &&
             !config.codec.starts_with("hev1.") && !config.codec.starts_with("av01.") &&
             config.codec != "mjpeg")
@@ -1047,7 +1031,197 @@ std::unique_ptr<VideoEncoder> make_gstreamer_encoder(GStreamerPipeline pipeline,
                 throw std::invalid_argument("GStreamer framerate is not representable");
             caps.framerate = {numerator, denominator};
         }
-        return std::make_unique<GStreamerCodecBackend<true>>(std::move(configured), config.codec);
+        return std::make_unique<gstreamer_detail::Backend<true>>(std::move(configured), config.codec);
+    });
+}
+} // namespace detail
+
+namespace {
+bool is_codec(std::string_view codec, std::string_view prefix) {
+    return codec.starts_with(prefix);
+}
+
+std::string encoded_media_type(const std::string& codec) {
+    if (is_codec(codec, "avc1.") || is_codec(codec, "avc3."))
+        return "video/x-h264";
+    if (is_codec(codec, "hvc1.") || is_codec(codec, "hev1."))
+        return "video/x-h265";
+    if (is_codec(codec, "av01."))
+        return "video/x-av1";
+    if (codec == "mjpeg")
+        return "image/jpeg";
+    throw std::invalid_argument("unsupported GStreamer codec: " + codec);
+}
+
+std::string default_encoder(const std::string& codec) {
+    if (is_codec(codec, "avc1.") || is_codec(codec, "avc3."))
+        return "x264enc";
+    if (is_codec(codec, "hvc1.") || is_codec(codec, "hev1."))
+        return "x265enc";
+    if (is_codec(codec, "av01."))
+        return "av1enc";
+    if (codec == "mjpeg")
+        return "jpegenc";
+    throw std::invalid_argument("unsupported GStreamer encoder codec: " + codec);
+}
+
+std::string default_decoder(const std::string& codec) {
+    if (is_codec(codec, "avc1.") || is_codec(codec, "avc3."))
+        return "avdec_h264";
+    if (is_codec(codec, "hvc1.") || is_codec(codec, "hev1."))
+        return "avdec_h265";
+    if (is_codec(codec, "av01."))
+        return "avdec_av1";
+    if (codec == "mjpeg")
+        return "jpegdec";
+    throw std::invalid_argument("unsupported GStreamer decoder codec: " + codec);
+}
+
+void append_property(std::vector<std::pair<std::string, int>>& properties, std::string key,
+                     int value) {
+    for (const auto& [name, _] : properties)
+        if (name == key)
+            throw std::invalid_argument("conflicting GStreamer property: " + key);
+    properties.emplace_back(std::move(key), value);
+}
+
+void apply_device(std::vector<std::pair<std::string, int>>& properties,
+                  const std::string& plugin, std::optional<unsigned> device) {
+    if (!device)
+        return;
+    if (*device > INT_MAX)
+        throw std::invalid_argument("GStreamer device ID exceeds integer range");
+    if (plugin.starts_with("nvh") || plugin.starts_with("nvc"))
+        append_property(properties, "cuda-device-id", static_cast<int>(*device));
+    else if (plugin.starts_with("nvv4l2"))
+        append_property(properties, "gpu-id", static_cast<int>(*device));
+    else
+        throw std::invalid_argument("selected GStreamer plugin has no supported device control");
+}
+
+GStreamerPipeline encoder_pipeline(const VideoEncoderConfig& config,
+                                   const GStreamerEncoderOptions& options) {
+    const auto media = encoded_media_type(config.codec);
+    const auto plugin = options.plugin.empty() ? default_encoder(config.codec) : options.plugin;
+    if (config.width > INT_MAX || config.height > INT_MAX)
+        throw std::invalid_argument("GStreamer frame dimensions exceed caps limits");
+    const auto format = options.input_format == PixelFormat::YUV420P
+                            ? "I420"
+                            : options.input_format == PixelFormat::NV12 ? "NV12" : nullptr;
+    if (!format)
+        throw std::invalid_argument("GStreamer encoder requires I420 or NV12 input");
+    GStreamerCaps raw{"video/x-raw", {{"format", format}},
+                      {{"width", static_cast<int>(config.width)},
+                       {"height", static_cast<int>(config.height)}}};
+    if (config.framerate) {
+        int numerator = 0, denominator = 0;
+        gst_util_double_to_fraction(*config.framerate, &numerator, &denominator);
+        if (numerator <= 0 || denominator <= 0)
+            throw std::invalid_argument("GStreamer framerate is not representable");
+        raw.framerate = {numerator, denominator};
+    }
+    GStreamerPipeline pipeline{std::move(raw), {}, {}, {}, options.cuda_context};
+    auto properties = options.properties;
+    apply_device(properties, plugin, options.device);
+    if (config.bitrate) {
+        // Most GStreamer software/NVENC encoders accept kbit/s; V4L2 uses bit/s.
+        const bool v4l2 = plugin == "nvv4l2h264enc" || plugin == "nvv4l2h265enc";
+        if (!v4l2 && plugin != "x264enc" && plugin != "x265enc" &&
+            plugin != "nvh264enc" && plugin != "nvh265enc")
+            throw std::invalid_argument("bitrate mapping is unsupported for plugin: " + plugin);
+        const auto value = v4l2 ? *config.bitrate : (*config.bitrate + 999) / 1000;
+        if (value > INT_MAX)
+            throw std::invalid_argument("GStreamer bitrate exceeds plugin integer range");
+        append_property(properties, "bitrate", static_cast<int>(value));
+    }
+    if (plugin.starts_with("nvv4l2")) {
+        pipeline.elements.push_back(
+            {"nvvidconv", {}, GStreamerCaps{"video/x-raw", {{"format", "NV12"}}, {}, {},
+                                              "memory:NVMM"}});
+    } else if (plugin.starts_with("nvh")) {
+        pipeline.elements.push_back({"videoconvert", {},
+                                     GStreamerCaps{"video/x-raw", {{"format", "NV12"}}}});
+    }
+    pipeline.elements.push_back({plugin, std::move(properties)});
+    if (media == "video/x-h264")
+        pipeline.elements.push_back({"h264parse"});
+    else if (media == "video/x-h265")
+        pipeline.elements.push_back({"h265parse"});
+    else if (media == "video/x-av1")
+        pipeline.elements.push_back({"av1parse"});
+    GStreamerCaps output{media};
+    if (media == "video/x-h264") {
+        output.strings = {{"stream-format", "avc"}, {"alignment", "au"}};
+        if (config.codec.size() != 11)
+            throw std::invalid_argument("invalid AVC codec string");
+        const auto profile = config.codec.substr(5, 2);
+        const char* name = profile == "42"                        ? "baseline"
+                           : (profile == "4d" || profile == "4D") ? "main"
+                           : profile == "64"                      ? "high"
+                                                                 : nullptr;
+        if (!name)
+            throw std::invalid_argument("unsupported AVC encoding profile");
+        output.strings.emplace_back("profile", name);
+    } else if (media == "video/x-h265")
+        output.strings = {{"stream-format", "hvc1"}, {"alignment", "au"}};
+    pipeline.output_caps = std::move(output);
+    return pipeline;
+}
+
+GStreamerPipeline decoder_pipeline(const VideoDecoderConfig& config,
+                                   const GStreamerDecoderOptions& options) {
+    const auto media = encoded_media_type(config.codec);
+    const auto plugin = options.plugin.empty() ? default_decoder(config.codec) : options.plugin;
+    GStreamerCaps input{media};
+    if (media == "video/x-h264")
+        input.strings = {{"stream-format", config.description.empty() ? "byte-stream" : "avc"},
+                         {"alignment", "au"}};
+    else if (media == "video/x-h265")
+        input.strings = {{"stream-format", config.description.empty() ? "byte-stream" : "hvc1"},
+                         {"alignment", "au"}};
+    GStreamerPipeline pipeline{std::move(input), {}, GStreamerCaps{"video/x-raw",
+                                             {{"format", "I420"}}},
+                               options.direct_input ? GStreamerInputMode::Direct
+                                                    : GStreamerInputMode::Queued,
+                               options.cuda_context};
+    auto properties = options.properties;
+    apply_device(properties, plugin, options.device);
+    if (plugin == "nvv4l2decoder") {
+        pipeline.elements.push_back({plugin, std::move(properties)});
+        pipeline.elements.push_back({"nvvidconv", {},
+                                     GStreamerCaps{"video/x-raw", {{"format", "I420"}}}});
+    } else if (plugin.starts_with("nvh")) {
+        pipeline.elements.push_back({plugin, std::move(properties)});
+        pipeline.elements.push_back({"cudadownload"});
+        pipeline.elements.push_back({"videoconvert"});
+    } else {
+        pipeline.elements.push_back({plugin, std::move(properties)});
+        if (config.codec == "mjpeg")
+            pipeline.elements.push_back({"videoconvert"});
+    }
+    return pipeline;
+}
+} // namespace
+
+std::unique_ptr<VideoEncoder> make_gstreamer_encoder(
+    utils::Schedule schedule, GStreamerEncoderOptions options) {
+    if (!schedule)
+        throw std::invalid_argument("GStreamer encoder requires a schedule");
+    return gstreamer_detail::make_encoder(std::move(schedule), [options = std::move(options)](
+                                             const VideoEncoderConfig& config) {
+        auto pipeline = encoder_pipeline(config, options);
+        return std::make_unique<gstreamer_detail::Backend<true>>(std::move(pipeline), config.codec);
+    });
+}
+
+std::unique_ptr<VideoDecoder> make_gstreamer_decoder(
+    utils::Schedule schedule, GStreamerDecoderOptions options) {
+    if (!schedule)
+        throw std::invalid_argument("GStreamer decoder requires a schedule");
+    return gstreamer_detail::make_decoder(std::move(schedule), [options = std::move(options)](
+                                              const VideoDecoderConfig& config) {
+        return std::make_unique<gstreamer_detail::Backend<false>>(
+            decoder_pipeline(config, options));
     });
 }
 

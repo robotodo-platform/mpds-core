@@ -63,16 +63,17 @@ class MP4Container final {
     // index while waiting for the encoder's decoder configuration.
     TrackIndex add_data_track(std::uint32_t timescale, std::uint32_t track_id = 0);
     TrackIndex add_video_track(std::uint32_t timescale, std::uint32_t track_id = 0);
-    void configure_video_track(TrackIndex track, const VideoDecoderConfig& config);
     bool track_configured(TrackIndex index) const;
     static void validate_timebases(std::span<const utils::Fraction> timebases);
     void validate_timestamp(TrackIndex index, utils::Fraction timestamp) const;
     // Write an opaque data sample using the track's native MP4 timebase.
     void write_data_sample(TrackIndex index, utils::Fraction timestamp, Bytes payload);
-    void write_packet(TrackIndex index, EncodedVideoChunk& packet,
-                      const std::optional<CodecParameters>& source);
-    // Preserve MP4-native encoded samples without redundant codec conversion.
-    EncodedVideoChunk read_packet(TrackIndex index, std::size_t sample_index);
+    // A config precedes its packet; config-only samples install a description
+    // without creating an MP4 media sample. At least one field must be present.
+    void write_video_sample(TrackIndex index, VideoSample sample);
+    // Indexed access supports seeking; report configuration at the start of a
+    // read sequence or after a nonsequential access.
+    VideoSample read_video_sample(TrackIndex index, std::size_t sample_index);
     CodecParameters codec_parameters(TrackIndex track) const;
     std::vector<TrackInfo> tracks() const;
     // MPDS stream key is (positive MP4 track_ID - 1), falling back to the
@@ -118,6 +119,7 @@ class MP4Container final {
     Mode mode_;
     bool finalized_ = false;
     std::vector<std::uint32_t> description_ids_;
+    std::vector<std::optional<std::size_t>> next_video_sample_;
     std::vector<std::vector<std::pair<Timestamp, std::uint32_t>>> indices_;
     std::vector<TrackInfo> infos_;
     std::vector<std::optional<Timestamp>> last_dts_;
@@ -127,6 +129,7 @@ class MP4Container final {
     std::vector<Timestamp> origins_;
     std::uint32_t movie_timescale_ = 1000;
     TrackIndex reserve_track_info(const TrackInfo&);
+    void configure_video_track(TrackIndex track, const VideoDecoderConfig& config);
     void ensure_pts_index(TrackIndex track);
     void ensure_sync_index(TrackIndex track);
 };

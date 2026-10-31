@@ -120,7 +120,7 @@ utilization.
 ### Explicit GStreamer CUDA context sharing (verified)
 
 The AV backend now exposes `av::make_gstreamer_cuda_context(device_id)` and
-an optional `GStreamerPipeline::cuda_context` shared pointer. Independent
+an optional `GStreamerEncoderOptions::cuda_context` or `GStreamerDecoderOptions::cuda_context` shared pointer. Independent
 encoder/decoder sessions can use the *same* GStreamer CUDA device context;
 its lifetime is tied to reference-counted session/configuration ownership,
 not to Dataset or feature handlers. There is no automatic global cache.
@@ -153,14 +153,12 @@ The observed steady NVDEC and random-read latencies changed little:
 25.551 → 25.378 ms/read (fresh → shared). Do not claim a per-frame
 throughput win from this optimization.
 
-Example of sharing an AV-layer context across custom GStreamer pipelines:
+Example of sharing an AV-layer context without exposing pipelines:
 
 ```cpp
 auto cuda = mpds::av::make_gstreamer_cuda_context(0);
-mpds::av::GStreamerPipeline encoder = /* typed encoder configuration */;
-mpds::av::GStreamerPipeline decoder = /* typed decoder configuration */;
-encoder.cuda_context = cuda;
-decoder.cuda_context = cuda;
+mpds::av::GStreamerEncoderOptions encoder{.plugin = "nvh264enc", .cuda_context = cuda};
+mpds::av::GStreamerDecoderOptions decoder{.plugin = "nvh264dec", .cuda_context = cuda};
 ```
 
 The current `CodecSession`/Dataset output remains CPU bytes. Native
