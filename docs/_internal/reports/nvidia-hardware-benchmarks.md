@@ -100,6 +100,37 @@ These checks establish correctness only for the tested RTX/GStreamer/software
 configurations. They do **not** establish Jetson V4L2/NVMM behavior or
 GPU-resident image-buffer semantics.
 
+### Follow-up: queued in-place reset (1 November 2026)
+
+Queued decoders now reuse the GStreamer pipeline after EOS instead of
+reconstructing it. Unlike a flush pushed directly onto `appsrc`'s source pad,
+`gst_element_send_event(appsrc, FLUSH_START/FLUSH_STOP)` also clears appsrc's
+internal EOS state, allowing further buffers. Direct mode keeps its existing
+pad-push reset. Decoder sessions are cached only for identical codec headers;
+changed decoder configuration constructs a fresh pipeline.
+
+Correctness: native x86 tests (including 32 repeated decoder resets and
+alternating AVC decoder descriptions), x86 NVDEC B=2, Thor NVDEC B=2, and
+Thor V4L2 B=0 passed under `G_DEBUG=fatal-criticals`. Thor's short V4L2 B=0
+test also passed `G_DEBUG=fatal-warnings`. The pre-existing Thor V4L2 **B=2
+encoder timestamp defect remains**; it is not part of the supported set.
+
+Matched Dataset random-read timings for the new in-place queued mode versus
+unchanged direct mode (milliseconds/read, lower is better):
+
+| Machine / stream / resolution | Direct | Queued in-place | Method |
+| --- | ---: | ---: | --- |
+| RTX 4060, x264 B=2, 1280×720 | 14.06 | 20.03 | Three-run median; 72 frames, 32 seeks |
+| RTX 4060, NVENC B=2, 1280×720 | 16.69 | 23.24 | Three-run median; 72 frames, 32 seeks |
+| Thor, x264 B=2, 1280×720 | 15.11 | 29.17 | Single run; 72 frames, 24 seeks |
+| Thor, NVENC B=2, 1280×720 | 20.47 | 32.54 | Single run; 72 frames, 24 seeks |
+| Thor, V4L2 B=0, 640×360 | 28.27 | 33.70 | Single run; 50 frames, 18 seeks |
+
+In-place queued reuse removes most of the previous decoder-restart overhead,
+but **still does not match direct input for random seeks**. Therefore the
+two input modes remain available. Do not delete direct mode in the name of
+simplification without a new matched performance result.
+
 ## CUDA context and decoder lifetime
 
 GStreamer lifecycle traces for the short opt-in tests (two encoded streams,

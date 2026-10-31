@@ -37,6 +37,7 @@ struct Core {
     CodecState state = CodecState::Configured;
     std::unique_ptr<Session<Input, Result>> session;
     std::function<std::unique_ptr<Session<Input, Result>>()> restart;
+    std::optional<VideoDecoderConfig> source;
     utils::Schedule schedule;
 
     struct Output {
@@ -137,6 +138,7 @@ utils::Task<void> pump(std::shared_ptr<Core<Input, Output>> core) {
                                     session->configure_input(*change.decoder);
                                 return session;
                             };
+                            core->source = change.decoder;
                             core->requested = change.encoder
                                                   ? std::make_shared<VideoEncoderConfig>(
                                                         std::move(*change.encoder))
@@ -243,7 +245,14 @@ class Driver {
         if (state() == CodecState::Closed)
             throw std::logic_error("codec is closed");
         reset();
-        auto session = spare_ ? std::move(spare_) : factory();
+        // A rewound decoder can only be reused with the same codec headers.
+        // A different codec or codec_data requires a newly negotiated graph.
+        const bool compatible = spare_ && source && spare_source_ && *spare_source_ == *source;
+        if (!compatible)
+            spare_.reset();
+        auto session = compatible ? std::move(spare_) : factory();
+        spare_.reset();
+        spare_source_.reset();
         if (source)
             session->configure_input(*source);
         auto create = [factory = std::move(factory), source]() {
@@ -254,6 +263,7 @@ class Driver {
         };
         auto core = std::make_shared<Core<Input, Output>>();
         core->session = std::move(session);
+        core->source = source;
         core->restart = std::move(create);
         core->requested = requested
                               ? std::make_shared<VideoEncoderConfig>(std::move(*requested))
@@ -372,8 +382,10 @@ class Driver {
             std::lock_guard lock(core->mutex);
             if (next == CodecState::Unconfigured && core->session && !core->error) {
                 try {
-                    if (core->session->rewind())
+                    if (core->session->rewind()) {
+                        spare_source_ = core->source;
                         spare_ = std::move(core->session);
+                    }
                 } catch (...) {
                     // A failed rewind cannot prevent pending flush cancellation.
                     // Destroy this session and construct a new one next time.
@@ -386,13 +398,16 @@ class Driver {
                 core->session.reset();
             }
         }
-        if (next == CodecState::Closed)
+        if (next == CodecState::Closed) {
             spare_.reset();
+            spare_source_.reset();
+        }
     }
 
     utils::Schedule schedule_;
     std::shared_ptr<Core<Input, Output>> core_;
     std::unique_ptr<Session<Input, Output>> spare_;
+    std::optional<VideoDecoderConfig> spare_source_;
     std::unique_ptr<utils::Task<void>> task_;
     bool closed_ = false;
 };

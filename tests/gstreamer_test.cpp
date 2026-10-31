@@ -290,9 +290,9 @@ void test_typed_ordered_reconfigure() {
             throw std::runtime_error("midstream reconfiguration changed decoded timestamps");
 }
 
-// The public typed API must retain a direct-input decoder over repeated
-// random-seek resets and EOS, while preserving pictures owned by the caller.
-void test_typed_direct_decoder_reuse() {
+// Both input modes must retain the decoder across repeated seeks and EOS,
+// without losing frames or invalidating caller-owned output.
+void test_typed_decoder_reuse(bool queued) {
     using namespace mpds::av;
     std::ifstream file(std::string(MPDS_FIXTURE_DIR) + "/multi_codec.mp4", std::ios::binary);
     auto io = std::make_shared<mpds::utils::MemoryFile>();
@@ -304,8 +304,11 @@ void test_typed_direct_decoder_reuse() {
     if (source.codec != CodecId::H264 || container.count(1) < 3)
         throw std::runtime_error("typed reuse test requires a multi-frame AVC fixture");
 
-    auto make_decoder = [] {
-        return detail::make_gstreamer_decoder(avc_decoder_pipeline(4), test_schedule());
+    auto make_decoder = [queued] {
+        auto pipeline = avc_decoder_pipeline(4);
+        if (queued)
+            pipeline.input_mode = detail::GStreamerInputMode::Queued;
+        return detail::make_gstreamer_decoder(std::move(pipeline), test_schedule());
     };
     auto decode = [&](VideoDecoder& decoder) {
         std::vector<std::pair<mpds::utils::Fraction, Bytes>> frames;
@@ -352,6 +355,23 @@ void test_typed_direct_decoder_reuse() {
     decoder->close();
     if (!retained || pack_i420(*retained) != reference.front().second)
         throw std::runtime_error("native frame owner did not survive decoder destruction");
+}
+
+// A rewound decoder must not be retained when the subsequent configuration
+// selects a different codec. Both input modes can cache their decoder graph.
+void test_reset_changes_decoder_codec(bool queued) {
+    auto* factory = gst_element_factory_find("avdec_h265");
+    if (!factory)
+        return;
+    gst_object_unref(factory);
+    auto decoder = mpds::av::make_gstreamer_decoder(
+        test_schedule(), {.direct_input = !queued});
+    decoder->decode({mpds::av::VideoDecoderConfig{"avc1.4d001f"}, {}});
+    decoder->reset();
+    decoder->decode({mpds::av::VideoDecoderConfig{"hvc1.1.6.L93.B0"}, {}});
+    if (decoder->state() != mpds::av::CodecState::Configured)
+        throw std::runtime_error("reset did not configure the new decoder codec");
+    decoder->close();
 }
 
 void test_native_image_output() {
@@ -1021,7 +1041,7 @@ void test_dataset_two_h264_tracks(bool minimal = false, int workers = 0) {
     reader.close().get();
 }
 
-void test_direct_decoder_caps_change() {
+void test_decoder_caps_change(bool queued) {
     // Distinct H.264 encoder configurations must actually renegotiate caps,
     // even though seeks within the same stream retain FFmpeg's worker pool.
     struct EncodedStream {
@@ -1047,7 +1067,10 @@ void test_direct_decoder_caps_change() {
     if (streams[0].parameters.extradata == streams[1].parameters.extradata)
         throw std::runtime_error("direct H264 reconfiguration fixture has identical codec data");
 
-    auto decoder = mpds::test::make_gstreamer_codec(avc_decoder_pipeline(4));
+    auto pipeline = avc_decoder_pipeline(4);
+    if (queued)
+        pipeline.input_mode = mpds::av::detail::GStreamerInputMode::Queued;
+    auto decoder = mpds::test::make_gstreamer_codec(std::move(pipeline));
     for (int generation = 0; generation < 6; ++generation) {
         const auto& stream = streams[generation % 2];
         decoder->reset();
@@ -1326,7 +1349,10 @@ int main(int argc, char** argv) {
     test_typed_pending_flush_cancellation();
     test_typed_native_flush();
     test_typed_ordered_reconfigure();
-    test_typed_direct_decoder_reuse();
+    test_typed_decoder_reuse(false);
+    test_typed_decoder_reuse(true);
+    test_reset_changes_decoder_codec(false);
+    test_reset_changes_decoder_codec(true);
     test_bframes();
     test_typed_image_encoder();
     test_mp4_decoder_bridge();
@@ -1356,7 +1382,8 @@ int main(int argc, char** argv) {
     test_native_nv12_input();
     test_direct_codec_reconfigure();
     test_async_backend_error();
-    test_direct_decoder_caps_change();
+    test_decoder_caps_change(false);
+    test_decoder_caps_change(true);
     auto frame_threaded = decoder_pipeline();
     frame_threaded.elements[1].properties = {{"max-threads", 4}, {"thread-type", 1}};
     test_dataset_codec_read(1, std::move(frame_threaded));

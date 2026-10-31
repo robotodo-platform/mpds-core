@@ -883,20 +883,28 @@ bool gstreamer_detail::Backend<Encoding>::drained() const {
 template <bool Encoding>
 
 bool gstreamer_detail::Backend<Encoding>::rewind() {
-    if (!impl_->sync_feed || !impl_->image_output || impl_->bus_error)
+    if (!impl_->image_output || impl_->bus_error)
         return false;
     impl_->check_bus();
     auto* pad = gst_element_get_static_pad(impl_->source, "src");
     if (!pad)
-        throw std::runtime_error("GStreamer direct source pad unavailable");
-    const bool started = gst_pad_push_event(pad, gst_event_new_flush_start());
-    const bool stopped = started && gst_pad_push_event(pad, gst_event_new_flush_stop(TRUE));
+        throw std::runtime_error("GStreamer decoder source pad unavailable");
+    // For appsrc, the flush must enter through the element: it resets the
+    // source's EOS latch as well as flushing downstream decoder state.
+    // Pushing only on its src pad leaves push_buffer() returning GST_FLOW_EOS.
+    const bool started = impl_->sync_feed
+                             ? gst_pad_push_event(pad, gst_event_new_flush_start())
+                             : gst_element_send_event(impl_->source, gst_event_new_flush_start());
+    const bool stopped = started &&
+                         (impl_->sync_feed
+                              ? gst_pad_push_event(pad, gst_event_new_flush_stop(TRUE))
+                              : gst_element_send_event(impl_->source, gst_event_new_flush_stop(TRUE)));
     gst_object_unref(pad);
     if (!stopped)
-        throw std::runtime_error("GStreamer direct decoder flush failed");
+        throw std::runtime_error("GStreamer decoder flush failed");
 
-    // Clear the decoder DPB and queued samples. Preserve unchanged CAPS
-    // to avoid unnecessary libavcodec worker initialization on each seek.
+    // Clear the decoder DPB and queued samples without destroying the graph.
+    // Direct mode must send a fresh segment; appsrc handles this itself.
     impl_->sync_segment_needed = true;
     impl_->finishing = false;
     impl_->eos = false;
