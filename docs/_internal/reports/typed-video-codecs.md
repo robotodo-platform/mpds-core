@@ -214,7 +214,11 @@ and GStreamer/WebCodecs. MP4 sample descriptions still use `CodecParameters`
 at the container boundary; their conversion helpers live in
 `av_common/bitstream.cpp` rather than `mp4.cpp`. MP4 data-track configuration
 is a separate container concern, not a reason to expose `CodecParameters` to
-codecs. Data tracks now receive their `mett` sample description at reservation;
+codecs. `add_data_track(timescale, track_id)` immediately installs the `mett`
+sample description; `add_video_track(timescale, track_id)` reserves its stable
+track index and `configure_video_track(track, VideoDecoderConfig)` installs the
+negotiated description. The generic `MediaKind`/`reserve_track`/`configure_track`
+entry points and convenience video-track overload are gone;
 `CodecId::Data` and Dataset's synthetic codec-configuration call were removed.
 Dataset's external API and row behavior are unchanged.
 

@@ -73,12 +73,11 @@ int main() {
         auto file = std::make_shared<mpds::utils::MemoryFile>();
         {
             mpds::av::MP4Container writer(file, mpds::av::MP4Container::Mode::Write);
-            const auto track = writer.reserve_track(mpds::av::MP4Container::MediaKind::Data,
-                                                    1000, 17);
+            const auto track = writer.add_data_track(1000, 17);
             assert(writer.track_configured(track));
             bool rejected = false;
             try {
-                writer.configure_track(track, {mpds::av::CodecId::H264});
+                writer.configure_video_track(track, {"mjpeg", {}, 1, 1});
             } catch (const std::invalid_argument&) {
                 rejected = true;
             }
@@ -196,11 +195,18 @@ int main() {
         auto output = std::make_shared<mpds::utils::MemoryFile>();
         {
             mpds::av::MP4Container writer(output, mpds::av::MP4Container::Mode::Write);
-            const auto video =
-                writer.reserve_track(mpds::av::MP4Container::MediaKind::Video, timescale);
-            const auto label = writer.add_data_track(1000);
+            const auto video = writer.add_video_track(timescale, 23);
+            const auto label = writer.add_data_track(1000, 44);
             assert(video == 0 && label == 1);
             assert(!writer.track_configured(video) && writer.track_configured(label));
+            assert(writer.tracks()[video].id == 23 && writer.tracks()[label].id == 44);
+            bool duplicate_id = false;
+            try {
+                (void)writer.add_data_track(1000, 23);
+            } catch (const std::invalid_argument&) {
+                duplicate_id = true;
+            }
+            assert(duplicate_id && writer.tracks().size() == 2);
             bool rejected = false;
             try {
                 writer.write_sample(video, {0, {1}});
@@ -216,11 +222,18 @@ int main() {
             }
             assert(rejected);
             writer.write_sample(label, {2000, {55}});
-            writer.configure_track(video, h264);
+            rejected = false;
+            try {
+                writer.configure_video_track(video, {"avc1.640028", {}, 64, 64});
+            } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            assert(rejected && !writer.track_configured(video));
+            writer.configure_video_track(video, mpds::av::decoder_config(h264));
             assert(writer.track_configured(video));
             rejected = false;
             try {
-                writer.configure_track(video, h264);
+                writer.configure_video_track(video, mpds::av::decoder_config(h264));
             } catch (const std::logic_error&) {
                 rejected = true;
             }
@@ -232,6 +245,7 @@ int main() {
         assert(check.tracks().size() == 2);
         assert(check.tracks()[0].sample_entry == GF_4CC('a', 'v', 'c', '1'));
         assert(check.tracks()[1].sample_entry == GF_4CC('m', 'e', 't', 't'));
+        assert(check.tracks()[0].id == 23 && check.tracks()[1].id == 44);
         assert(check.codec_parameters(0).extradata == h264.extradata);
         assert(check.read_sample(0, 0).payload == first_video.payload);
         assert(check.read_sample(1, 0).payload == mpds::av::Bytes{55});
@@ -318,8 +332,9 @@ int main() {
         auto remux_file = std::make_shared<mpds::utils::MemoryFile>();
         {
             mpds::av::MP4Container writer(remux_file, mpds::av::MP4Container::Mode::Write);
-            const auto video =
-                writer.add_video_track(fixture.tracks()[1].timescale, fixture.codec_parameters(1));
+            const auto video = writer.add_video_track(fixture.tracks()[1].timescale);
+            writer.configure_video_track(video,
+                                         mpds::av::decoder_config(fixture.codec_parameters(1)));
             for (std::size_t n = 0; n < fixture.count(1); ++n)
                 writer.write_sample(video, fixture.read_sample(1, n));
             writer.finalize();
@@ -411,7 +426,8 @@ int main() {
                                                      info[1].timescale));
             auto output = std::make_shared<mpds::utils::MemoryFile>();
             mpds::av::MP4Container writer(output, mpds::av::MP4Container::Mode::Write);
-            const auto index = writer.add_video_track(info[1].timescale, source);
+            const auto index = writer.add_video_track(info[1].timescale);
+            writer.configure_video_track(index, mpds::av::decoder_config(source));
             auto rejected = native;
             bool incompatible = false;
             try {

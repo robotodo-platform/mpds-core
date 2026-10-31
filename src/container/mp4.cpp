@@ -606,25 +606,24 @@ TrackIndex MP4Container::reserve_track_info(const TrackInfo& info) {
     return track - 1;
 }
 
-TrackIndex MP4Container::add_track(const TrackInfo& info, const CodecParameters& negotiated) {
-    return add_track(mp4_track_info(info, negotiated));
-}
-
-TrackIndex MP4Container::reserve_track(MediaKind kind, std::uint32_t timescale,
-                                       std::uint32_t track_id) {
+TrackIndex MP4Container::add_data_track(std::uint32_t timescale, std::uint32_t track_id) {
     TrackInfo info{};
     info.id = track_id;
     info.timescale = timescale;
-    info.media_type =
-        kind == MediaKind::Video ? GF_4CC('v', 'i', 'd', 'e') : GF_4CC('m', 'e', 't', 'a');
-    if (kind == MediaKind::Data)
-        info.sample_entry = GF_4CC('m', 'e', 't', 't');
+    info.media_type = GF_4CC('m', 'e', 't', 'a');
+    info.sample_entry = GF_4CC('m', 'e', 't', 't');
     const auto index = reserve_track_info(info);
-    if (kind == MediaKind::Data)
-        description_ids_[index] =
-            detail::create_mp4_sample_description(backend_->file, static_cast<u32>(index + 1),
-                                                  info);
+    description_ids_[index] =
+        detail::create_mp4_sample_description(backend_->file, static_cast<u32>(index + 1), info);
     return index;
+}
+
+TrackIndex MP4Container::add_video_track(std::uint32_t timescale, std::uint32_t track_id) {
+    TrackInfo info{};
+    info.id = track_id;
+    info.timescale = timescale;
+    info.media_type = GF_4CC('v', 'i', 'd', 'e');
+    return reserve_track_info(info);
 }
 
 bool MP4Container::track_configured(TrackIndex index) const {
@@ -633,7 +632,7 @@ bool MP4Container::track_configured(TrackIndex index) const {
     return description_ids_[index] != 0;
 }
 
-void MP4Container::configure_track(TrackIndex index, const CodecParameters& negotiated) {
+void MP4Container::configure_video_track(TrackIndex index, const VideoDecoderConfig& config) {
     if (mode_ != Mode::Write || finalized_)
         throw std::logic_error("not writable");
     if (index >= infos_.size())
@@ -642,6 +641,10 @@ void MP4Container::configure_track(TrackIndex index, const CodecParameters& nego
         throw std::invalid_argument("codec parameters apply only to video tracks");
     if (track_configured(index))
         throw std::logic_error("track already configured");
+    const auto negotiated = mpds::av::codec_parameters(config);
+    if ((negotiated.codec == CodecId::H264 || negotiated.codec == CodecId::H265) &&
+        negotiated.bitstream_format != BitstreamFormat::LengthPrefixedNAL)
+        throw std::invalid_argument("MP4 AVC/HEVC samples require a decoder description");
     const auto info = mp4_track_info(infos_[index], negotiated);
     const auto description =
         detail::create_mp4_sample_description(backend_->file, static_cast<u32>(index + 1), info);
@@ -672,28 +675,10 @@ void MP4Container::validate_timebases(std::span<const utils::Fraction> timebases
     validate_timescales(scales);
 }
 
-TrackIndex MP4Container::reserve_track(MediaKind kind, utils::Fraction timebase,
-                                       std::uint32_t track_id) {
-    if (timebase.numerator() <= 0 || timebase.denominator() > UINT32_MAX)
-        throw std::invalid_argument("MP4 cannot represent feature timebase");
-    return reserve_track(kind, static_cast<std::uint32_t>(timebase.denominator()), track_id);
-}
-
 void MP4Container::validate_timestamp(TrackIndex index, utils::Fraction timestamp) const {
     if (index >= infos_.size())
         throw std::out_of_range("unknown track index");
     (void)timestamp.ticks_exact(infos_[index].timescale);
-}
-
-TrackIndex MP4Container::add_data_track(std::uint32_t timescale) {
-    return reserve_track(MediaKind::Data, timescale);
-}
-
-TrackIndex MP4Container::add_video_track(std::uint32_t timescale, const CodecParameters& codec) {
-    TrackInfo info{};
-    info.timescale = timescale;
-    info.media_type = GF_4CC('v', 'i', 'd', 'e');
-    return add_track(info, codec);
 }
 
 void MP4Container::write_data_sample(TrackIndex index, utils::Fraction timestamp, Bytes payload) {

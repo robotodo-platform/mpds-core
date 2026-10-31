@@ -45,7 +45,6 @@ class MP4Container final {
   public:
     enum class Mode { Read, Write };
     enum class SearchMode { Before, After, Exact };
-    enum class MediaKind { Data, Video };
     explicit MP4Container(std::shared_ptr<utils::FileIO> file, Mode mode = Mode::Read);
 
     Mode mode() const noexcept {
@@ -60,20 +59,14 @@ class MP4Container final {
     MP4Container& operator=(const MP4Container&) = delete;
     // Returns the zero-based index; ISO track_ID remains in TrackInfo::id.
     TrackIndex add_track(const TrackInfo&);
-    TrackIndex add_track(const TrackInfo&, const CodecParameters&);
-    // Reserve a stable physical MP4 track index. Data tracks receive a
-    // complete mett sample description immediately; video tracks await
-    // negotiated codec parameters before samples can be written.
-    TrackIndex reserve_track(MediaKind kind, std::uint32_t timescale, std::uint32_t track_id = 0);
-    void configure_track(TrackIndex index, const CodecParameters& negotiated);
+    // Data tracks are ready immediately; video tracks retain their stable
+    // index while waiting for the encoder's decoder configuration.
+    TrackIndex add_data_track(std::uint32_t timescale, std::uint32_t track_id = 0);
+    TrackIndex add_video_track(std::uint32_t timescale, std::uint32_t track_id = 0);
+    void configure_video_track(TrackIndex track, const VideoDecoderConfig& config);
     bool track_configured(TrackIndex index) const;
-    // Media registration accepts clock information for all tracks, and
-    // negotiated codec parameters only for video tracks.
     static void validate_timebases(std::span<const utils::Fraction> timebases);
-    TrackIndex reserve_track(MediaKind kind, utils::Fraction timebase, std::uint32_t track_id = 0);
     void validate_timestamp(TrackIndex index, utils::Fraction timestamp) const;
-    TrackIndex add_data_track(std::uint32_t timescale);
-    TrackIndex add_video_track(std::uint32_t timescale, const CodecParameters& codec);
     // Write an opaque data sample using the track's native MP4 timebase.
     void write_data_sample(TrackIndex index, utils::Fraction timestamp, Bytes payload);
     void write_packet(TrackIndex index, EncodedVideoChunk& packet,

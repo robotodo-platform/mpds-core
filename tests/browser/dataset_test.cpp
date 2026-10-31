@@ -74,7 +74,8 @@ EMSCRIPTEN_KEEPALIVE int mpds_dataset_begin(const std::uint8_t* config, int conf
                                              mpds::av::BitstreamFormat::LengthPrefixedNAL,
                                              static_cast<std::uint32_t>(width),
                                              static_cast<std::uint32_t>(height)};
-        video_track = static_cast<std::uint32_t>(writer->add_video_track(1'000'000, parameters));
+        video_track = static_cast<std::uint32_t>(writer->add_video_track(1'000'000));
+        writer->configure_video_track(video_track, mpds::av::decoder_config(parameters));
         annotation_track = static_cast<std::uint32_t>(writer->add_data_track(1'000'000));
         writer->set_metadata(
             "mpds_metadata",

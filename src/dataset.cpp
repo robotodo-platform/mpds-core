@@ -132,12 +132,14 @@ struct Dataset::Impl {
         for (const auto& feature : parsed) {
             av::TrackIndex index;
             if (creating) {
-                index = storage->reserve_track(video(feature) ? av::MP4Container::MediaKind::Video
-                                                              : av::MP4Container::MediaKind::Data,
-                                               feature.time_base,
-                                               static_cast<std::uint32_t>(feature.index + 1));
-                if (video(feature))
+                const auto timescale = static_cast<std::uint32_t>(feature.time_base.denominator());
+                const auto track_id = static_cast<std::uint32_t>(feature.index + 1);
+                if (video(feature)) {
+                    index = storage->add_video_track(timescale, track_id);
                     pending_configuration.emplace(feature.name);
+                } else {
+                    index = storage->add_data_track(timescale, track_id);
+                }
             } else
                 index = *storage->track_for_stream_key(feature.index);
             columns.emplace(feature.name, index);
@@ -159,14 +161,14 @@ struct Dataset::Impl {
                                              "renegotiation is unsupported");
                 encoder_descriptions.insert_or_assign(name, *metadata.decoder_config);
             }
-            if (auto description = encoder_descriptions.find(name);
-                description != encoder_descriptions.end())
+            const auto description = encoder_descriptions.find(name);
+            if (description != encoder_descriptions.end())
                 parameters = av::codec_parameters(description->second);
             if (pending_configuration.contains(name)) {
                 if (!parameters)
                     throw std::runtime_error(
                         "encoder omitted decoder configuration on first output");
-                storage->configure_track(columns.at(name), *parameters);
+                storage->configure_video_track(columns.at(name), description->second);
                 pending_configuration.erase(name);
             }
             storage->write_packet(columns.at(name), chunk, parameters);

@@ -15,8 +15,11 @@ int main() {
         av::MP4Container writer(file, av::MP4Container::Mode::Write);
         const av::CodecParameters parameters{
             av::CodecId::MJPEG, {}, av::BitstreamFormat::JPEG, 1, 1};
-        writer.add_video_track(1000, parameters);
-        writer.add_video_track(30000, parameters);
+        const auto a_track = writer.add_video_track(1000);
+        const auto b_track = writer.add_video_track(30000);
+        const auto config = av::decoder_config(parameters);
+        writer.configure_video_track(a_track, config);
+        writer.configure_video_track(b_track, config);
         writer.set_metadata("mpds_metadata", R"({"features":{
             "a":{"type":"video/mjpeg","index":0,"time_base":"1/1000"},
             "b":{"type":"video/mjpeg","index":1,"time_base":"1/30000"}}})");

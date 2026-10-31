@@ -92,8 +92,7 @@ int main(int argc, char** argv) {
         auto file =
             std::make_shared<mpds::utils::DiskFile>(argv[2], mpds::utils::DiskFile::Mode::Create);
         mpds::av::MP4Container container(file, mpds::av::MP4Container::Mode::Write);
-        const auto track = container.reserve_track(mpds::av::MP4Container::MediaKind::Video,
-                                                   mpds::utils::Fraction(1, 25000));
+        const auto track = container.add_video_track(25000);
         std::size_t packets = 0;
 
         auto drain = [&] {
@@ -102,7 +101,7 @@ int main(int argc, char** argv) {
                 if (!params)
                     throw std::runtime_error("encoder output lacks codec description");
                 if (!container.track_configured(track))
-                    container.configure_track(track, *params);
+                    container.configure_video_track(track, mpds::av::decoder_config(*params));
                 mpds::av::EncodedVideoChunk chunk{
                     std::move(packet->data), packet->pts, packet->duration,
                     packet->keyframe ? mpds::av::EncodedVideoChunkType::Key
