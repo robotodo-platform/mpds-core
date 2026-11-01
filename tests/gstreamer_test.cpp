@@ -243,6 +243,62 @@ void test_typed_native_flush() {
 
 // Reconfigure while delayed B-frames are still pending. All old packets must
 // be emitted before new packets, even if the caller drains only at the end.
+void test_parallel_direct_encoders() {
+    using namespace mpds::av;
+    TestExecutor first_executor, second_executor;
+    auto make = [](TestExecutor& executor) {
+        auto pipeline = encoder_pipeline(2, 12);
+        pipeline.input_mode = detail::GStreamerInputMode::Direct;
+        auto encoder = detail::make_gstreamer_encoder(std::move(pipeline), executor.schedule());
+        encoder->configure({"avc1.4d001f", 64, 64, 500'000, 25.0});
+        return encoder;
+    };
+    auto first = make(first_executor);
+    auto second = make(second_executor);
+    auto run = [](VideoEncoder& encoder, int stream) {
+        std::optional<VideoDecoderConfig> configuration;
+        for (int epoch = 0; epoch < 3; ++epoch) {
+            for (int frame = 0; frame < 16; ++frame) {
+                const int index = epoch * 16 + frame;
+                Bytes pixels(64 * 64 * 3 / 2, 128);
+                std::fill_n(pixels.begin(), 64 * 64,
+                            static_cast<std::uint8_t>(40 + stream * 30 + index % 32));
+                encoder.encode({image_from_i420(64, 64, std::move(pixels)),
+                                mpds::utils::Fraction(index, 25)});
+            }
+            encoder.flush().get();
+            std::vector<VideoSample> samples;
+            while (auto sample = encoder.try_receive())
+                samples.push_back(std::move(*sample));
+            if (samples.size() != 16)
+                throw std::runtime_error("parallel direct encoding lost packets");
+            for (auto& sample : samples)
+                if (sample.config)
+                    configuration = sample.config;
+            if (!configuration)
+                throw std::runtime_error("parallel direct encoding omitted initial configuration");
+            auto decoder = make_gstreamer_decoder(test_schedule());
+            decoder->decode({*configuration, {}});
+            for (auto& sample : samples)
+                decoder->decode({{}, std::move(sample.packet)});
+            decoder->flush().get();
+            std::vector<mpds::utils::Fraction> times;
+            while (auto output = decoder->try_receive())
+                times.push_back(output->timestamp);
+            if (times.size() != 16)
+                throw std::runtime_error("parallel direct encoding failed decode roundtrip");
+            for (int frame = 0; frame < 16; ++frame)
+                if (times[frame] != mpds::utils::Fraction(epoch * 16 + frame, 25))
+                    throw std::runtime_error("parallel direct encoding reordered timestamps");
+        }
+        encoder.close();
+    };
+    auto a = std::async(std::launch::async, [&] { run(*first, 0); });
+    auto b = std::async(std::launch::async, [&] { run(*second, 1); });
+    a.get();
+    b.get();
+}
+
 void test_typed_ordered_reconfigure() {
     using namespace mpds::av;
     auto encoder = make_gstreamer_encoder(
@@ -1348,6 +1404,7 @@ int main(int argc, char** argv) {
     test_native_lifecycle();
     test_typed_pending_flush_cancellation();
     test_typed_native_flush();
+    test_parallel_direct_encoders();
     test_typed_ordered_reconfigure();
     test_typed_decoder_reuse(false);
     test_typed_decoder_reuse(true);

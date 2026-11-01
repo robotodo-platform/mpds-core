@@ -385,10 +385,7 @@ struct gstreamer_detail::Backend<Encoding>::Impl {
     std::optional<VideoDecoderConfig> output_parameters;
 
     Impl(Backend* o, GStreamerPipeline c, std::string codec)
-        : owner(o), config(std::move(c)), encoder_codec(std::move(codec)) {
-        if (sync_feed && config.input_caps.media_type == "video/x-raw")
-            throw std::invalid_argument("direct GStreamer input currently supports decoders only");
-    }
+        : owner(o), config(std::move(c)), encoder_codec(std::move(codec)) {}
 
     void send_direct_events(GstPad* pad) {
         if (!sync_stream_started) {
