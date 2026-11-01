@@ -96,6 +96,41 @@ encoding x264 on a shared serial dispatcher can reduce concurrent track
 throughput. Before changing production defaults, test typed encoder and
 Dataset end-to-end scheduling. No production code changed in this experiment.
 
+#### Why queued x264 can win: thread-level parallelism
+
+The prior x264 experiments specified `tune=zerolatency`, which enables
+**slice threading**. A GStreamer/x264 runtime log confirmed
+`sliced_threads=1` and five threads in that configuration; the B-frame
+setting does not make this a frame-threading benchmark. GStreamer exposes
+`threads` and `sliced-threads` independently. To isolate the effect, a
+follow-up experiment removed the zero-latency tune, explicitly selected
+frame/slice threading and the number of threads, and compared two x264
+encoders sharing one packet-submission thread. The workload is 720p B=0,
+120 frames per encoder, four-run median **aggregate** throughput:
+
+| Encoder threading | RTX direct / queued fps | Thor direct / queued fps |
+| --- | ---: | ---: |
+| One frame thread | 405 / 773 | 193 / 382 |
+| Four frame threads | 1742 / 1840 | 1001 / 1280 |
+| Automatic frame threads | 1348 / 1377 | 1274 / 1285 |
+| Four slice threads | 1001 / 1414 | 257 / 589 |
+
+Process CPU-time instrumentation found that the RTX one-thread direct case
+averaged about **1.0 CPU core**, but queued averaged **2.0**. With four frame
+threads, utilization reached about 7.1 versus 8.4 effective cores;
+the queued throughput advantage was much smaller. Thus the multi-track
+regression reflects **insufficient overlap between encoders**, not a
+fundamental synchronous encoding overhead.
+
+An affinity control using two one-thread encoders further confirmed this.
+Pinned to **one** CPU, RTX throughput was 404 direct / 401 queued fps and
+Thor was 208 / 208 fps. With all CPUs available, RTX was 404 / 780 fps
+and Thor 192 / 404 fps. Measured utilization was about one core for
+direct and two for queued in the unrestricted case. x264 frame threading
+can close most of the gap, but changes latency and buffering behavior;
+its best settings depend on stream count and CPU allocation. These remain
+isolated GStreamer experiments, not Dataset end-to-end results.
+
 ## Decoding: direct input and matched source MP4
 
 | Encoded MP4 | Decoder | First frame (ms) | Steady sequential (ms/frame) | Random (ms/read) | Random batch (ms/frame) |
