@@ -131,6 +131,41 @@ can close most of the gap, but changes latency and buffering behavior;
 its best settings depend on stream count and CPU allocation. These remain
 isolated GStreamer experiments, not Dataset end-to-end results.
 
+#### Fix validated: concurrent direct submission
+
+A separate isolated GStreamer test assigned **one producer thread per
+encoder**, without using appsrc, rather than pushing both encoders from
+one serial thread. Two x264 encoders at 720p, 100 frames each, seven-run
+median aggregate throughput (frames/second):
+
+| Host / x264 threading | Direct serial | Queued serial | Direct parallel |
+| --- | ---: | ---: | ---: |
+| RTX / one frame thread | 405 | 774 | 774 |
+| RTX / four slice threads | 1053 | 1415 | 1485 |
+| RTX / automatic frame threads | 1336 | 1384 | 1482 |
+| Thor / one frame thread | 201 | 405 | 407 |
+| Thor / four slice threads | 257 | 574 | 623 |
+| Thor / automatic frame threads | 1304 | 1365 | 1351 |
+
+The original two-stream regression disappears with concurrent direct pushes.
+RTX x264 B=2 (three runs, auto frame threads) also recovered approximately
+1307–1371 fps direct parallel versus 1292–1332 fps queued.
+For one-thread x264 on RTX, measured median **voluntary context switches**
+were 208 direct serial, 214 queued serial and 213 direct parallel across
+200 encoded frames. The extra appsrc handoff does **not** imply a large
+process-wide context-switch reduction: x264's workers and waits dominate
+in other configurations.
+
+**MPDS integration:** the GStreamer backend currently rejects direct
+raw-video input, and Dataset passes its single serial executor to all codec
+factories. Supporting direct encoding without the multitrack regression
+requires enabling direct encoder input and running each independent encoder
+pump on a concurrent schedule (e.g., separate existing SerialExecutors),
+while preserving per-encoder command order, frame/keyframe events, EOS,
+output draining, and reset/reconfiguration. No extra GStreamer input queue
+is needed. Benchmark and test the typed encoder and multi-track Dataset path
+before changing defaults. No production change was made in this experiment.
+
 ## Decoding: direct input and matched source MP4
 
 | Encoded MP4 | Decoder | First frame (ms) | Steady sequential (ms/frame) | Random (ms/read) | Random batch (ms/frame) |
