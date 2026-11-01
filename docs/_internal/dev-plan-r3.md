@@ -127,12 +127,24 @@ in [architecture.md](architecture.md).
 
 **Design gate:** See [architecture and API boundaries](architecture.md).
 
-- [ ] Support concurrent Dataset reads and writes as a **non-P0**
-  capability. Define visibility of committed samples, metadata/track
-  changes, shared-file synchronization, and independent reader/writer
-  decoder state. Do not assume an unfinished MP4 is safely readable:
-  explicitly design a consistent snapshot or finalized-fragment
-  mechanism before exposing live concurrent reads.
+- [ ] Support **overlapping reads on the same Dataset instance** (non-P0).
+  Currently `OperationGuard` rejects them; existing concurrent-reader
+  tests cover separate Dataset instances / forked MP4 readers only.
+  Isolate per-operation seek/decoder state, coordinate shared indexes and
+  file access, and test concurrent reads of different tracks, timestamps,
+  random seeks, cancellation and close without serializing all decoding.
+- [ ] Support **concurrent Dataset writes and live read/write** (non-P0).
+  Preserve per-track timestamp order, MP4 writer consistency and error/
+  close semantics. Define visibility of committed samples, metadata/track
+  changes and shared-file synchronization; do not expose unfinished MP4
+  reads until a consistent snapshot or finalized-fragment mechanism exists.
+- [ ] **Parallelize independent direct encoder pumps** without replacing
+  Dataset's serial metadata/MP4 writer executor with a thread pool.
+  Give each codec a serial execution context that can run concurrently
+  with other codecs; preserve per-codec command order, task/executor lifetime,
+  flush, reconfiguration, cancellation and output draining. Verify multi-track
+  Dataset roundtrips and compare direct versus queued throughput, latency and
+  context switches on x86 and Thor before changing encoding defaults.
 - [ ] Design codec-domain registration for data formats and AV, custom
   codec precedence, typed value ownership and runtime options. No
   handler/dispatcher layer is permitted.
