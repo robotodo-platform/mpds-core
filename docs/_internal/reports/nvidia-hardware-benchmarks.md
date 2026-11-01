@@ -131,6 +131,37 @@ but **still does not match direct input for random seeks**. Therefore the
 two input modes remain available. Do not delete direct mode in the name of
 simplification without a new matched performance result.
 
+### Root cause: speculative input after asynchronous submission
+
+The queued/direct gap is not just decoder initialization or `appsrc` overhead.
+In the matched 720p B=2 Dataset random-seek workload (24 requests), temporary
+backend counters recorded **284/285 packets submitted in direct mode versus
+656 in queued mode** on RTX 4060 (x264/NVENC source MP4, respectively). Thor
+showed 284/271 direct versus 656 queued. `Dataset::read_impl` submits the next
+packet after a coroutine scheduling yield; the queued `appsrc` accepts packets
+faster than its separate streaming thread can produce the requested output,
+so Dataset reads ahead unnecessarily. Direct pad-push provides natural
+backpressure because the submitting thread executes downstream decoding.
+GStreamer's [appsrc contract](https://gstreamer.freedesktop.org/documentation/applib/gstappsrc.html)
+explicitly requires queueing and a separate streaming thread.
+
+A standalone pass-through test measured median submit-to-sample latency of
+0.45 µs direct vs 3.80 µs queued on RTX, and 1.04 vs 18.54 µs on Thor
+(300 samples per mode). This confirms a scheduling cost but is insufficient
+alone to explain the millisecond-scale Dataset gap. A **diagnostic-only**
+100–250 µs delay after Dataset submissions reduced queued packet counts and
+improved RTX 720p queued latency (x264 MP4: 19.2 → 16.7 → 15.2 ms/read;
+NVENC MP4: 22.5 → 18.9 → 17.0 ms/read). The delay is not a viable fix:
+it blocks the executor and also slows direct mode. These are individual
+diagnostic runs, not controlled performance medians.
+
+**Next optimization target:** output-aware, nonblocking input pacing with
+correct handling of delayed B-frames and codec reorder depth. `Driver`'s
+`queued_inputs` counts only commands not yet submitted to GStreamer, not
+buffers already accepted into `appsrc`; it is not sufficient as-is for
+end-to-end backpressure. Keep synchronous direct input as the random-seek
+baseline until a paced queued path matches it without extra decoding.
+
 ## CUDA context and decoder lifetime
 
 GStreamer lifecycle traces for the short opt-in tests (two encoded streams,
