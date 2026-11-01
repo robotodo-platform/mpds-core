@@ -36,6 +36,66 @@ quality-/bitrate-matched encoder results.
 The GPU streams are around 5–8× larger. The encoder settings and quality
 levels are **not matched**: these are not compression-efficiency comparisons.
 
+### Direct versus queued encoding (1 November 2026)
+
+Isolated GStreamer experiment (not an MPDS Dataset benchmark): replace only
+the source element (identity with synchronous pad push versus nonblocking
+appsrc), keeping the encoder/parser/sink graph and input frames constant.
+Preallocated 25 fps I420 (x264) or NV12 (NVIDIA) frames, 4 Mbit/s bitrate,
+GOP 30, and continuous output collection on a separate thread. Timings
+include **all submissions plus EOS/drain**, not just input enqueueing.
+Warmup is excluded, mode order alternates, and fatal GStreamer criticals
+are enabled. Seven-run medians, 720p, 120 frames, frames per second:
+
+| Host | Encoder | Direct | Queued | Direct gain |
+| --- | --- | ---: | ---: | ---: |
+| RTX 4060 | x264 B=0 | 1339 | 1301 | +3% |
+| RTX 4060 | x264 B=2 | 1179 | 1106 | +7% |
+| RTX 4060 | NVENC B=0 | 1065 | 958 | +11% |
+| RTX 4060 | NVENC B=2 | 1019 | 915 | +11% |
+| Thor | x264 B=0 | 461 | 451 | +2% |
+| Thor | NVENC B=0 | 938 | 780 | +20% |
+| Thor | NVENC B=2 | 968 | 795 | +22% |
+| Thor | V4L2 B=0 | 1367 | 823 | +66% |
+
+At 1080p (80 frames; five-run medians), direct also won every tested
+single-stream case: RTX x264 B=0/B=2 +5%/+3%, NVENC B=0/B=2 +8%/+9%;
+Thor x264 B=0 +20%, NVENC B=0/B=2 +15%/+17%, V4L2 B=0 +40%.
+Nonblocking appsrc accepts frames almost immediately but completes them
+asynchronously; enqueue latency is not encoder throughput. A bounded/blocking
+appsrc policy was separately checked at 720p, with broadly similar total
+throughput but very different per-submit latency.
+
+Two pipelines sharing **one submission thread**, 720p, 100 frames *per
+encoder*, seven-run median aggregate frames per second:
+
+| Host | Encoder | Direct | Queued | Faster |
+| --- | --- | ---: | ---: | --- |
+| RTX 4060 | x264 B=0 | 1302 | 1442 | Queued +11% |
+| RTX 4060 | x264 B=2 | 1095 | 1192 | Queued +9% |
+| RTX 4060 | NVENC B=0 | 1071 | 1071 | Equivalent |
+| RTX 4060 | NVENC B=2 | 1029 | 1022 | Equivalent |
+| Thor | x264 B=0 | 370 | 557 | Queued +50% |
+| Thor | NVENC B=0 | 1834 | 1455 | Direct +26% |
+| Thor | NVENC B=2 | 1890 | 1109 | Direct +70% |
+| Thor | V4L2 B=0 | 1727 | 1108 | Direct +56% |
+
+A longer two-stream, 160-frame x264 check again favored queued input (RTX
+approximately 1502 vs 1347 fps; Thor 687 vs 358 fps, queued vs direct).
+Thor throughput varied substantially across repetitions; do not extrapolate
+the precise gain across thermals, load, or other encoder configurations.
+
+All measured runs returned the expected frame counts and unique valid PTS,
+with keyframes and no GStreamer errors. Independent H.264 decoding verified
+40/40 frames with unique PTS for both modes (x264, NVENC B=0/B=2, and Thor
+V4L2 B=0). The known-failing V4L2 B-frame path is excluded.
+
+**Decision:** a universal switch to direct encoding is **not** justified.
+It benefits single-stream and NVIDIA hardware throughput, but synchronously
+encoding x264 on a shared serial dispatcher can reduce concurrent track
+throughput. Before changing production defaults, test typed encoder and
+Dataset end-to-end scheduling. No production code changed in this experiment.
+
 ## Decoding: direct input and matched source MP4
 
 | Encoded MP4 | Decoder | First frame (ms) | Steady sequential (ms/frame) | Random (ms/read) | Random batch (ms/frame) |
