@@ -24,6 +24,7 @@ FetchContent_MakeAvailable(simdjson jsoncons)
 add_library(mpds_core
   src/dataset.cpp
   src/metadata.cpp
+  src/spec.cpp
   src/datatypes/buffer.cpp
   src/datatypes/image.cpp
   src/datatypes/tensor.cpp
@@ -294,6 +295,12 @@ if(BUILD_TESTING)
     MPDS_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
     MPDS_TEST_OUTPUT_DIR="${CMAKE_CURRENT_BINARY_DIR}")
   add_test(NAME mpds_metadata_tests COMMAND mpds_metadata_tests)
+endif()
+
+if(BUILD_TESTING)
+  add_executable(mpds_spec_tests tests/spec_test.cpp)
+  target_link_libraries(mpds_spec_tests PRIVATE mpds::core)
+  add_test(NAME mpds_spec_tests COMMAND mpds_spec_tests)
 endif()
 
 if(BUILD_TESTING)

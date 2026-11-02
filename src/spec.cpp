@@ -1,0 +1,183 @@
+#include "mpds/spec.hpp"
+#include <array>
+#include <cstdint>
+#include <jsoncons/json.hpp>
+#include <limits>
+#include <stdexcept>
+#include <type_traits>
+#include <unordered_set>
+
+namespace mpds {
+namespace {
+using Json = jsoncons::ojson;
+
+constexpr std::array scalar_names{
+    std::pair{DataType::Bool, "bool"},       std::pair{DataType::Int8, "int8"},
+    std::pair{DataType::Int16, "int16"},     std::pair{DataType::Int32, "int32"},
+    std::pair{DataType::Int64, "int64"},     std::pair{DataType::UInt8, "uint8"},
+    std::pair{DataType::UInt16, "uint16"},   std::pair{DataType::UInt32, "uint32"},
+    std::pair{DataType::UInt64, "uint64"},   std::pair{DataType::Float32, "float32"},
+    std::pair{DataType::Float64, "float64"}, std::pair{DataType::String, "string"},
+    std::pair{DataType::Bytes, "bytes"},
+};
+constexpr std::array pixel_names{
+    std::pair{PixelFormat::Gray, "Gray"},      std::pair{PixelFormat::RGB, "RGB"},
+    std::pair{PixelFormat::RGBA, "RGBA"},      std::pair{PixelFormat::YUV420P, "YUV420P"},
+    std::pair{PixelFormat::NV12, "NV12"},
+};
+
+template <class E, std::size_t N>
+const char* name_of(E value, const std::array<std::pair<E, const char*>, N>& names) {
+    for (auto [item, name] : names)
+        if (item == value)
+            return name;
+    throw std::invalid_argument("unknown MPDS datatype");
+}
+
+template <class E, std::size_t N>
+E from_name(std::string_view value, const std::array<std::pair<E, const char*>, N>& names) {
+    for (auto [item, name] : names)
+        if (value == name)
+            return item;
+    throw std::invalid_argument("unknown MPDS datatype: " + std::string(value));
+}
+
+const Json& field(const Json& object, const char* key) {
+    if (!object.is_object() || !object.contains(key))
+        throw std::invalid_argument(std::string("missing MPDS field: ") + key);
+    return object.at(key);
+}
+
+std::string string_field(const Json& object, const char* key) {
+    const auto& value = field(object, key);
+    if (!value.is_string())
+        throw std::invalid_argument(std::string("invalid MPDS field: ") + key);
+    return value.as<std::string>();
+}
+
+void size_is(const Json& object, std::size_t size) {
+    if (!object.is_object() || object.size() != size)
+        throw std::invalid_argument("unexpected MPDS schema field");
+}
+
+Json encode_shape(const std::vector<std::size_t>& shape) {
+    if (shape.empty())
+        throw std::invalid_argument("MPDS shape must not be empty");
+    Json result = Json::array();
+    for (auto dimension : shape) {
+        if (!dimension)
+            throw std::invalid_argument("MPDS shape dimensions must be positive");
+        result.push_back(static_cast<std::uint64_t>(dimension));
+    }
+    return result;
+}
+
+std::vector<std::size_t> decode_shape(const Json& value) {
+    if (!value.is_array())
+        throw std::invalid_argument("MPDS shape must be an array");
+    std::vector<std::size_t> shape;
+    for (const auto& dimension : value.array_range()) {
+        if (!dimension.is_int64() && !dimension.is_uint64())
+            throw std::invalid_argument("MPDS shape dimensions must be integers");
+        if (dimension.is_int64() && dimension.as<std::int64_t>() <= 0)
+            throw std::invalid_argument("MPDS shape dimensions must be positive");
+        const auto number = dimension.as<std::uint64_t>();
+        if (!number || number > std::numeric_limits<std::size_t>::max())
+            throw std::invalid_argument("MPDS shape dimensions must be positive and bounded");
+        shape.push_back(static_cast<std::size_t>(number));
+    }
+    if (shape.empty())
+        throw std::invalid_argument("MPDS shape must not be empty");
+    return shape;
+}
+
+Json encode_dtype(const DType& dtype) {
+    Json result = Json::object();
+    std::visit(
+        [&](const auto& type) {
+            using T = std::decay_t<decltype(type)>;
+            if constexpr (std::is_same_v<T, DataType>) {
+                result["name"] = name_of(type, scalar_names);
+            } else if constexpr (std::is_same_v<T, ArraySpec>) {
+                result["name"] = "array";
+                result["shape"] = encode_shape(type.shape);
+                result["dtype"] = name_of(type.dtype, scalar_names);
+            } else {
+                result["name"] = "image";
+                result["shape"] = encode_shape(type.shape);
+                result["pixel_format"] = name_of(type.pixel_format, pixel_names);
+            }
+        },
+        dtype);
+    return result;
+}
+
+DType decode_dtype(const Json& value) {
+    const auto name = string_field(value, "name");
+    if (name == "image") {
+        size_is(value, 3);
+        return ImageSpec{decode_shape(field(value, "shape")),
+                         from_name(string_field(value, "pixel_format"), pixel_names)};
+    }
+    if (name == "array") {
+        size_is(value, 3);
+        return ArraySpec{decode_shape(field(value, "shape")),
+                         from_name(string_field(value, "dtype"), scalar_names)};
+    }
+    size_is(value, 1);
+    return from_name(name, scalar_names);
+}
+} // namespace
+
+std::string DatasetSpec::serialize() const {
+    if (index.type != IndexType::Fraction)
+        throw std::invalid_argument("unsupported MPDS index type");
+    Json document = Json::object();
+    document["version"] = "2.0.0";
+    document["index"]["type"]["name"] = "fraction";
+    document["columns"] = Json::array();
+    std::unordered_set<std::string> names;
+    for (const auto& [name, type] : columns) {
+        if (name.empty() || !names.insert(name).second)
+            throw std::invalid_argument("MPDS column names must be nonempty and unique");
+        Json column = Json::object();
+        column["name"] = name;
+        column["type"] = encode_dtype(type);
+        document["columns"].push_back(std::move(column));
+    }
+    return document.to_string();
+}
+
+DatasetSpec DatasetSpec::parse(std::string_view text) {
+    Json document;
+    try {
+        document = Json::parse(std::string(text));
+    } catch (const std::exception& e) {
+        throw std::invalid_argument(std::string("invalid MPDS JSON: ") + e.what());
+    }
+    size_is(document, 3);
+    if (string_field(document, "version") != "2.0.0")
+        throw std::invalid_argument("unsupported MPDS schema version");
+    const auto& index = field(document, "index");
+    size_is(index, 1);
+    const auto& index_type = field(index, "type");
+    size_is(index_type, 1);
+    if (string_field(index_type, "name") != "fraction")
+        throw std::invalid_argument("only fraction indexes are supported");
+
+    const auto& columns = field(document, "columns");
+    if (!columns.is_array())
+        throw std::invalid_argument("MPDS columns must be an array");
+    DatasetSpec spec;
+    std::unordered_set<std::string> names;
+    for (const auto& column : columns.array_range()) {
+        size_is(column, 2);
+        auto name = string_field(column, "name");
+        if (name.empty() || !names.insert(name).second)
+            throw std::invalid_argument("MPDS column names must be nonempty and unique");
+        spec.columns.emplace_back(std::move(name), decode_dtype(field(column, "type")));
+    }
+    return spec;
+}
+
+} // namespace mpds

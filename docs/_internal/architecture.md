@@ -70,6 +70,7 @@ before Dataset reads. Deferred binding drafts are not an active consumer.
 | `codecs` | Media encode/decode, backend/device selection, raw frame negotiation, asynchronous codec lifecycle; future data codecs | MP4 sample indexing and Dataset selection |
 | `container` | MP4 track IDs, samples, sample descriptions, timing/indexing, seeking, persistence | Feature serialization and codec policies |
 | `datatypes` | `Buffer`, `Tensor`, `Image`, device/plane/stride and value ownership | Format- or backend-specific behavior |
+| `DatasetSpec` / `DType` (v2 model) | Ordered named columns, scalar/image/array type descriptions and JSON serialization | Runtime buffers, MP4 track IDs, codec choice |
 | `Metadata` | Declarative MPDS schema and feature properties | Runtime encoder/device choice |
 | `Dataset` | MPDS metadata-driven feature resolution, asynchronous reads/writes, sparse coordinates, independent seeks, lifetime and errors | GStreamer, GPAC and codec-specific internals |
 
@@ -82,6 +83,9 @@ hardware-frame zero-copy and cross-backend interop are not yet implemented.
 
 A Dataset is an **MPDS dataset backed by MP4**. Generic MP4 inspection belongs
 to MP4Container. Dataset::open rejects files without MPDS metadata.
+The typed v2 `DatasetSpec` is currently a standalone schema model; Dataset
+I/O still uses the existing `Metadata` / `FeatureInfo` path. Connecting v2
+schema to track-title matching and Dataset create/open remains separate work.
 
 ## Codec and Dataset API
 
