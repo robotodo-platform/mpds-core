@@ -801,6 +801,20 @@ std::vector<TrackInfo> MP4Container::tracks() const {
     return infos_;
 }
 
+std::optional<TrackIndex> MP4Container::track_for_title(std::string_view title) const {
+    if (title.empty())
+        return std::nullopt;
+    std::optional<TrackIndex> result;
+    for (TrackIndex i = 0; i < infos_.size(); ++i) {
+        if (infos_[i].title != title)
+            continue;
+        if (result)
+            throw std::invalid_argument("ambiguous MP4 track title");
+        result = i;
+    }
+    return result;
+}
+
 std::optional<TrackIndex> MP4Container::track_for_stream_key(std::size_t key) const {
     std::optional<TrackIndex> result;
     for (TrackIndex i = 0; i < infos_.size(); ++i) {

@@ -697,8 +697,30 @@ int main() {
         assert(named.tracks().size() == 1);
         assert(named.tracks()[0].id == 42);
         assert(named.tracks()[0].title == "camera_front");
+        assert(named.track_for_title("camera_front") == 0);
+        assert(!named.track_for_title("missing"));
         auto fork = named.fork_reader();
         assert(fork->tracks()[0].title == "camera_front");
+        assert(fork->track_for_title("camera_front") == 0);
+    }
+    {
+        auto file = std::make_shared<mpds::utils::MemoryFile>();
+        {
+            mpds::av::MP4Container writer(file, mpds::av::MP4Container::Mode::Write);
+            writer.add_data_track(1000, 3, "duplicate");
+            writer.add_data_track(1000, 7, "duplicate");
+            writer.write_data_sample(0, mpds::utils::Fraction{1, 1000}, {1});
+            writer.write_data_sample(1, mpds::utils::Fraction{1, 1000}, {2});
+            writer.finalize();
+        }
+        mpds::av::MP4Container reader(file);
+        bool ambiguous = false;
+        try {
+            (void)reader.track_for_title("duplicate");
+        } catch (const std::invalid_argument&) {
+            ambiguous = true;
+        }
+        assert(ambiguous);
     }
     std::cout << "GPAC memory file roundtrip passed\n";
 }

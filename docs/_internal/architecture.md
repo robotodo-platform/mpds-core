@@ -87,6 +87,15 @@ The typed v2 `DatasetSpec` is currently a standalone schema model; Dataset
 I/O still uses the existing `Metadata` / `FeatureInfo` path. Connecting v2
 schema to track-title matching and Dataset create/open remains separate work.
 
+For v2, use native MP4 `trak/udta/name` as the column identity.
+`MP4Container::track_for_title()` resolves names and rejects ambiguity;
+physical indexes and track IDs are not schema identities. Reserve a track
+only after the Dataset knows its timescale (first nonzero timestamp, or
+an explicit runtime override); the container already reserves video tracks
+before decoder parameters are known. No scalar/array encoding is implemented
+at this stage. Empty MP4 writers without any media sample currently do not
+produce readable files; do not synthesize samples to hide this.
+
 ## Codec and Dataset API
 
 `codecs/av_codec.hpp` contains VideoDecoder, VideoEncoder, their configuration,

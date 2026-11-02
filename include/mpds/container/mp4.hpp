@@ -79,6 +79,9 @@ class MP4Container final {
     VideoSample read_video_sample(TrackIndex index, std::size_t sample_index);
     CodecParameters codec_parameters(TrackIndex track) const;
     std::vector<TrackInfo> tracks() const;
+    // Exact native trak/udta/name lookup. Missing titles do not match;
+    // ambiguous titles are an error rather than picking a physical track.
+    std::optional<TrackIndex> track_for_title(std::string_view title) const;
     // MPDS stream key is (positive MP4 track_ID - 1), falling back to the
     // physical zero-based index if the track_ID is absent.
     std::optional<TrackIndex> track_for_stream_key(std::size_t key) const;
