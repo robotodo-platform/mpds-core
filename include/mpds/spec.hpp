@@ -8,16 +8,10 @@
 
 namespace mpds {
 
-enum class IndexType { Fraction };
-
-struct IndexSpec {
-    IndexType type = IndexType::Fraction;
-};
-
 // Named columns retain declaration order. Only logical data descriptions
 // belong here, never container track details or codec runtime configuration.
 struct DatasetSpec {
-    IndexSpec index;
+    DataType index = DataType::Fraction;
     std::vector<std::pair<std::string, DType>> columns;
 
     std::string serialize() const;

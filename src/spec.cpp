@@ -17,8 +17,8 @@ constexpr std::array scalar_names{
     std::pair{DataType::Int64, "int64"},     std::pair{DataType::UInt8, "uint8"},
     std::pair{DataType::UInt16, "uint16"},   std::pair{DataType::UInt32, "uint32"},
     std::pair{DataType::UInt64, "uint64"},   std::pair{DataType::Float32, "float32"},
-    std::pair{DataType::Float64, "float64"}, std::pair{DataType::String, "string"},
-    std::pair{DataType::Bytes, "bytes"},
+    std::pair{DataType::Float64, "float64"}, std::pair{DataType::Fraction, "fraction"},
+    std::pair{DataType::String, "string"},   std::pair{DataType::Bytes, "bytes"},
 };
 constexpr std::array pixel_names{
     std::pair{PixelFormat::Gray, "Gray"},      std::pair{PixelFormat::RGB, "RGB"},
@@ -130,7 +130,7 @@ DType decode_dtype(const Json& value) {
 } // namespace
 
 std::string DatasetSpec::serialize() const {
-    if (index.type != IndexType::Fraction)
+    if (index != DataType::Fraction)
         throw std::invalid_argument("unsupported MPDS index type");
     Json document = Json::object();
     document["version"] = "2.0.0";
@@ -162,13 +162,16 @@ DatasetSpec DatasetSpec::parse(std::string_view text) {
     size_is(index, 1);
     const auto& index_type = field(index, "type");
     size_is(index_type, 1);
-    if (string_field(index_type, "name") != "fraction")
+    const auto index_name = string_field(index_type, "name");
+    const auto index_dtype = from_name(index_name, scalar_names);
+    if (index_dtype != DataType::Fraction)
         throw std::invalid_argument("only fraction indexes are supported");
 
     const auto& columns = field(document, "columns");
     if (!columns.is_array())
         throw std::invalid_argument("MPDS columns must be an array");
     DatasetSpec spec;
+    spec.index = index_dtype;
     std::unordered_set<std::string> names;
     for (const auto& column : columns.array_range()) {
         size_is(column, 2);

@@ -15,6 +15,7 @@ enum class DataType {
     UInt64,
     Float32,
     Float64,
+    Fraction,
     String,
     Bytes,
 };

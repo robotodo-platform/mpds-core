@@ -21,7 +21,7 @@ int main() {
     using namespace mpds;
 
     DatasetSpec spec{
-        .index = {.type = IndexType::Fraction},
+        .index = DataType::Fraction,
         .columns = {
             {"camera", ImageSpec{.shape = {224, 224, 3}, .pixel_format = PixelFormat::RGB}},
             {"imu", ArraySpec{.shape = {3}, .dtype = DataType::Float32}},
@@ -35,6 +35,7 @@ int main() {
     assert(json.find("\"version\":\"2.0.0\"") != std::string::npos);
     assert(json.find("\"type\":{\"name\":\"float32\"}") != std::string::npos);
     const auto parsed = DatasetSpec::parse(json);
+    assert(parsed.index == DataType::Fraction);
     assert(parsed.columns.size() == spec.columns.size());
     for (std::size_t i = 0; i < spec.columns.size(); ++i) {
         assert(parsed.columns[i].first == spec.columns[i].first);
@@ -43,6 +44,7 @@ int main() {
     assert(parsed.serialize() == json);
 
     rejects([&] { DatasetSpec::parse(R"({"version":"2.0.0","index":{"type":{"name":"datetime"}},"columns":[]})"); });
+    rejects([&] { DatasetSpec::parse(R"({"version":"2.0.0","index":{"type":{"name":"int64"}},"columns":[]})"); });
     rejects([&] { DatasetSpec::parse(R"({"version":"1.0.0","index":{"type":{"name":"fraction"}},"columns":[]})"); });
     rejects([&] { DatasetSpec::parse(R"({"version":"2.0.0","index":{"type":{"name":"fraction"}},"columns":[{"name":"x","type":{"name":"oops"}}]})"); });
     rejects([&] { DatasetSpec::parse(R"({"version":"2.0.0","index":{"type":{"name":"fraction"}},"columns":[{"name":"x","type":{"name":"int64"}},{"name":"x","type":{"name":"int64"}}]})"); });
