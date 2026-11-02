@@ -127,17 +127,21 @@ in [architecture.md](architecture.md).
 
 **Design gate:** See [architecture and API boundaries](architecture.md).
 
+**Concurrency implementation order:** (1) overlapping reads on one Dataset,
+(2) concurrent write submissions, then (3) parallel direct encoding. Do not
+advance encoder scheduling ahead of Dataset read/write concurrency work.
+
 - [ ] Support **overlapping reads on the same Dataset instance** (non-P0).
   Currently `OperationGuard` rejects them; existing concurrent-reader
   tests cover separate Dataset instances / forked MP4 readers only.
   Isolate per-operation seek/decoder state, coordinate shared indexes and
   file access, and test concurrent reads of different tracks, timestamps,
   random seeks, cancellation and close without serializing all decoding.
-- [ ] Support **concurrent Dataset writes and live read/write** (non-P0).
-  Preserve per-track timestamp order, MP4 writer consistency and error/
-  close semantics. Define visibility of committed samples, metadata/track
-  changes and shared-file synchronization; do not expose unfinished MP4
-  reads until a consistent snapshot or finalized-fragment mechanism exists.
+- [ ] Support **concurrent Dataset write submissions** (non-P0), while
+  serializing MP4 mutations. Preserve per-track timestamp order, whole-row
+  validation, writer failure handling and close/finalization semantics.
+  **Live read/write of an unfinished MP4 is out of scope**; readers operate
+  on finalized datasets only. No snapshot or fragmentation work is required.
 - [ ] **Parallelize independent direct encoder pumps** without replacing
   Dataset's serial metadata/MP4 writer executor with a thread pool.
   Give each codec a serial execution context that can run concurrently

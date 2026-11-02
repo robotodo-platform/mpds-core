@@ -85,11 +85,13 @@ replace the latest audit snapshot rather than accumulating a diary.
   WebCodecs for browsers. Address random-seek performance within the
   existing implementation, prioritizing native frame layout, strides,
   buffer ownership and avoiding implicit packing/host copies.
-- **Concurrent Dataset I/O:** Support simultaneous readers and
-  writers, but not as P0. Define MP4 snapshot/commit visibility,
-  independent codec state and shared-storage synchronization during
-  the Dataset API design gate. Do not claim that unfinished MP4
-  metadata is readable without an explicit persistence mechanism.
+- **Concurrent Dataset I/O:** Same-Dataset overlapping reads and concurrent
+  write submissions are non-P0 goals. Reads require independent codec/seek
+  state; writes retain serialized MP4 mutations and ordered commits.
+  **Live reads of an unfinished MP4 are out of scope.** Readers use finalized
+  datasets; no MP4 snapshot/fragment publication design is required now.
+  Implement overlapping reads first, concurrent write submissions second,
+  and parallel direct encoding only after both.
 - **Data model:** Dataset is an MP4-backed **MPDS** dataset; generic
   MP4 inspection belongs to the container. Existing mpds-python
   semantics define compatibility. Preserve MP4 **track IDs**, not
