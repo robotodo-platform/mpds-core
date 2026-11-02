@@ -329,6 +329,41 @@ std::mutex& gpac_handle_mutex() {
     return mutex;
 }
 
+constexpr u32 track_name_box = GF_4CC('n', 'a', 'm', 'e');
+
+std::string read_track_title(GF_ISOFile* file, u32 track) {
+    const auto count = gf_isom_get_user_data_count(file, track, track_name_box, nullptr);
+    if (!count)
+        return {};
+    if (count != 1)
+        throw std::invalid_argument("ambiguous MP4 track title");
+    u8* payload = nullptr;
+    u32 length = 0;
+    const auto error =
+        gf_isom_get_user_data(file, track, track_name_box, nullptr, 1, &payload, &length);
+    if (error != GF_OK)
+        throw std::runtime_error("cannot read MP4 track title");
+    std::unique_ptr<u8, decltype(&gf_free)> owned(payload, &gf_free);
+    if (length < 4 || !payload || payload[0] || payload[1] || payload[2] || payload[3])
+        throw std::invalid_argument("invalid MP4 track title");
+    std::string title(reinterpret_cast<const char*>(payload + 4), length - 4);
+    if (title.empty() || title.find('\0') != std::string::npos)
+        throw std::invalid_argument("invalid MP4 track title");
+    return title;
+}
+
+void write_track_title(GF_ISOFile* file, u32 track, std::string_view title) {
+    if (title.empty())
+        return;
+    if (title.find('\0') != std::string_view::npos || title.size() > UINT32_MAX - 4)
+        throw std::invalid_argument("invalid MP4 track title");
+    std::vector<u8> payload(4 + title.size());
+    std::copy(title.begin(), title.end(), payload.begin() + 4);
+    if (gf_isom_add_user_data(file, track, track_name_box, nullptr, payload.data(),
+                             static_cast<u32>(payload.size())) != GF_OK)
+        throw std::runtime_error("cannot write MP4 track title");
+}
+
 CodecParameters mp4_codec_description(const TrackInfo& info) {
     CodecParameters desc;
     desc.extradata = info.codec_config;
@@ -458,6 +493,7 @@ MP4Container::MP4Container(std::shared_ptr<utils::FileIO> file, Mode mode,
             for (u32 i = 1; i <= count; ++i) {
                 TrackInfo t;
                 t.id = gf_isom_get_track_id(backend_->file, i);
+                t.title = read_track_title(backend_->file, i);
                 t.media_type = gf_isom_get_media_type(backend_->file, i);
                 t.sample_entry = gf_isom_get_media_subtype(backend_->file, i, 1);
                 t.timescale = gf_isom_get_media_timescale(backend_->file, i);
@@ -594,6 +630,7 @@ TrackIndex MP4Container::reserve_track_info(const TrackInfo& info) {
     const auto track = gf_isom_new_track(backend_->file, info.id, info.media_type, info.timescale);
     if (!track)
         throw std::runtime_error("track creation failed");
+    write_track_title(backend_->file, track, info.title);
     TrackInfo actual = info;
     actual.id = gf_isom_get_track_id(backend_->file, track);
     infos_.push_back(actual);
@@ -608,9 +645,11 @@ TrackIndex MP4Container::reserve_track_info(const TrackInfo& info) {
     return track - 1;
 }
 
-TrackIndex MP4Container::add_data_track(std::uint32_t timescale, std::uint32_t track_id) {
+TrackIndex MP4Container::add_data_track(std::uint32_t timescale, std::uint32_t track_id,
+                                        std::string_view title) {
     TrackInfo info{};
     info.id = track_id;
+    info.title = title;
     info.timescale = timescale;
     info.media_type = GF_4CC('m', 'e', 't', 'a');
     info.sample_entry = GF_4CC('m', 'e', 't', 't');
@@ -620,9 +659,11 @@ TrackIndex MP4Container::add_data_track(std::uint32_t timescale, std::uint32_t t
     return index;
 }
 
-TrackIndex MP4Container::add_video_track(std::uint32_t timescale, std::uint32_t track_id) {
+TrackIndex MP4Container::add_video_track(std::uint32_t timescale, std::uint32_t track_id,
+                                         std::string_view title) {
     TrackInfo info{};
     info.id = track_id;
+    info.title = title;
     info.timescale = timescale;
     info.media_type = GF_4CC('v', 'i', 'd', 'e');
     return reserve_track_info(info);

@@ -34,6 +34,7 @@ struct TrackInfo {
     std::uint32_t width = 0;
     std::uint32_t height = 0;
     std::uint32_t object_type = 0; // MPEG-4 ObjectTypeIndication (e.g., JPEG in mp4v)
+    std::string title; // Native trak/udta/name, logical dataset column identity
 };
 
 } // namespace mpds::av
@@ -61,8 +62,10 @@ class MP4Container final {
     TrackIndex add_track(const TrackInfo&);
     // Data tracks are ready immediately; video tracks retain their stable
     // index while waiting for the encoder's decoder configuration.
-    TrackIndex add_data_track(std::uint32_t timescale, std::uint32_t track_id = 0);
-    TrackIndex add_video_track(std::uint32_t timescale, std::uint32_t track_id = 0);
+    TrackIndex add_data_track(std::uint32_t timescale, std::uint32_t track_id = 0,
+                              std::string_view title = {});
+    TrackIndex add_video_track(std::uint32_t timescale, std::uint32_t track_id = 0,
+                               std::string_view title = {});
     bool track_configured(TrackIndex index) const;
     static void validate_timebases(std::span<const utils::Fraction> timebases);
     void validate_timestamp(TrackIndex index, utils::Fraction timestamp) const;

@@ -684,5 +684,21 @@ int main() {
     for (auto& thread : concurrent_readers)
         thread.join();
     assert(concurrent_ok);
+    // The native MP4 track title is persisted independently of its track ID.
+    {
+        auto named_file = std::make_shared<mpds::utils::MemoryFile>();
+        {
+            mpds::av::MP4Container writer(named_file, mpds::av::MP4Container::Mode::Write);
+            writer.add_data_track(1000, 42, "camera_front");
+            writer.write_data_sample(0, mpds::utils::Fraction{1, 1000}, {7});
+            writer.finalize();
+        }
+        mpds::av::MP4Container named(named_file);
+        assert(named.tracks().size() == 1);
+        assert(named.tracks()[0].id == 42);
+        assert(named.tracks()[0].title == "camera_front");
+        auto fork = named.fork_reader();
+        assert(fork->tracks()[0].title == "camera_front");
+    }
     std::cout << "GPAC memory file roundtrip passed\n";
 }
