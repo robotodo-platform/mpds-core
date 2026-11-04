@@ -1,54 +1,73 @@
 #pragma once
 
+#include "mpds/datatypes/buffer.hpp"
 #include "mpds/datatypes/tensor.hpp"
-#include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <utility>
 #include <vector>
 
 namespace mpds {
 
-enum class PixelFormat { Gray, RGB, RGBA, YUV420P, NV12 };
+enum class PixelFormat {
+    GRAY8,
+    RGB24,
+    YUV420P,
+    NV12,
+    L = GRAY8,
+    RGB = RGB24,
+};
 
-// Logical image description; unlike Image, owns no pixel storage.
 struct ImageSpec {
-    std::vector<std::size_t> shape;
-    PixelFormat pixel_format;
-
+    std::optional<std::vector<std::size_t>> shape;
+    std::optional<PixelFormat> pixel_format;
     bool operator==(const ImageSpec&) const = default;
 };
 
-// A logical image with native, potentially padded/planar frame data. Planes
-// own their buffers through Tensor. No color conversion is performed.
+// Logical image interface. Implementations own their native pixel storage.
 class Image {
   public:
-    Image(std::uint32_t width, std::uint32_t height, PixelFormat format,
-          std::vector<Tensor> planes);
+    virtual ~Image() = default;
+    virtual PixelFormat pixel_format() const noexcept = 0;
+    virtual std::uint32_t width() const noexcept = 0;
+    virtual std::uint32_t height() const noexcept = 0;
+    // One tensor; conversion may allocate, but never implicitly changes device.
+    virtual Tensor tensor() const = 0;
+};
 
-    std::uint32_t width() const noexcept {
-        return width_;
-    }
+class TensorImage final : public Image {
+  public:
+    TensorImage(std::uint32_t width, std::uint32_t height, PixelFormat format, Buffer data,
+                std::size_t row_stride = 0);
+    TensorImage(const Tensor& tensor, PixelFormat format);
 
-    std::uint32_t height() const noexcept {
-        return height_;
-    }
-
-    PixelFormat format() const noexcept {
+    PixelFormat pixel_format() const noexcept override {
         return format_;
     }
 
-    const std::vector<Tensor>& planes() const noexcept {
-        return planes_;
+    std::uint32_t width() const noexcept override {
+        return width_;
     }
 
-    bool is_packed() const noexcept;
-    const Tensor& packed_tensor() const;
-    bool operator==(const Image& other) const;
+    std::uint32_t height() const noexcept override {
+        return height_;
+    }
+
+    Tensor tensor() const override;
+
+    const Buffer& buffer() const noexcept {
+        return data_;
+    }
+
+    std::size_t row_stride() const noexcept {
+        return stride_;
+    }
 
   private:
-    std::uint32_t width_;
-    std::uint32_t height_;
+    Buffer data_;
+    std::uint32_t width_, height_;
     PixelFormat format_;
-    std::vector<Tensor> planes_;
+    std::size_t stride_;
 };
 
 } // namespace mpds

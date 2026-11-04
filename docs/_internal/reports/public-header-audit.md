@@ -1,4 +1,4 @@
-# Public-header audit — 30 October 2026
+# Public-header audit — 2 November 2026
 
 ## Change / Reason
 
@@ -10,18 +10,18 @@ alias or forwarding header preserves it.
 
 | Header | Disposition |
 | --- | --- |
-| `codecs/av_codec.hpp` | Separate VideoDecoder/VideoEncoder, configuration, typed async-pull output, state, frames/chunks and async flush. No backend declarations or mixed buffer. |
-| `codecs/bitstream.hpp` | Supported public MP4/codec representation conversions, CodecParameters and framing. Implementation lives with MP4. |
+| `codecs/av_codec.hpp` | Separate VideoDecoder/VideoEncoder, construction-only backend factories, configuration, typed async-pull output, state, frames/chunks and async flush. No forwarding façade or mixed buffer. |
 | `codecs/gstreamer.hpp` | Backend-selected plugins, advanced properties/device/CUDA context and typed factories; pipeline/caps/elements are private. No backend implementation class or image-output toggle. |
 | `codecs/webcodecs.hpp` | Emscripten typed factories and supported encoder policy options. No host callback implementation or native mock. |
 | `codecs/utils.hpp` | Explicit CPU I420 layout conversion for owning Images. Implementation lives with Image. No hidden transfers or colorspace conversion. |
 | `container/mp4.hpp` | Supported samples/tracks, clocks, indexing, seeks, forked readers and metadata. GPAC handles, callback ABI, IOContext and backend state moved directly into mp4.cpp. |
-| `dataset.hpp` | Public create/open, typed runtime codec factories, Image video/Bytes opaque rows, iteration/batch/metadata reads and close. No container constructor, test friendship, track hooks or metadata setters. |
-| `metadata.hpp` | Structured schema, parsing, exact feature clocks and serialization. Parser ownership is necessary for DOM lifetime; JSON engines are existing explicit dependencies. |
+| `dataset.hpp` | V2-only create/open, per-column runtime backend selectors, Image-only video rows, iteration/batch and close. No V1 overloads, custom codec injection, container constructor, test friendship, track hooks or metadata setters. |
+| `spec.hpp` | The sole DatasetSpec/DType schema contract and V2 serialization/parsing. No MP4 track or codec runtime fields. |
+| `datatypes/array.hpp` | Fixed-shape array schema descriptor; runtime typed array values remain deferred. |
 | `datatypes/buffer.hpp` | Shared owning CPU/device memory, wrapping and views. Used by actual Tensor/Image/backend paths. |
+| `datatypes/scalar.hpp` | Primitive logical datatype enumeration used by DatasetSpec. |
 | `datatypes/tensor.hpp` | Shape, dtype, signed strides, selection, transpose, explicit clone and equality support real image layouts and datatype users. |
 | `datatypes/image.hpp` | Owning planes, geometry, pixel format, color and device are the raw-frame contract. No duplicate RawVideoInput. |
-| `datatypes/value.hpp` | Dataset video uses Image; data uses Bytes. Tensor remains a real public datatype; typed data serialization is deferred. |
 | `utils/fraction.hpp` | Storage-only constructor, validation on numeric use, exact parsing/conversion, canonical components, arithmetic and clocks. No mutable cache. |
 | `utils/io.hpp` | Supported FileIO, MemoryFile and DiskFile ownership plus offset-based operations required by the container. |
 | `utils/executor.hpp` | Native serial dispatcher, including Dataset's default executor. No backend/device policy. |

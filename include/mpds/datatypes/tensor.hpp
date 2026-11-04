@@ -1,78 +1,28 @@
 #pragma once
 
 #include "mpds/datatypes/buffer.hpp"
+#include <dlpack/dlpack.h>
 #include <cstddef>
 #include <cstdint>
-#include <span>
-#include <string>
+#include <memory>
 #include <vector>
 
 namespace mpds {
 
-// Immutable, shallow-copyable n-dimensional view. `dtype` uses NumPy dtype.str
-// (including endianness), and strides are signed BYTE strides. Broadcast and
-// reversed views are representable; all views retain the owner of their buffer.
+// Shallow, ownership-preserving DLPack view; no tensor execution machinery.
+// DLPack strides are in elements (unlike NumPy byte strides).
 class Tensor {
   public:
-    Tensor(Buffer storage, std::string dtype, std::vector<std::size_t> shape,
-           std::vector<std::ptrdiff_t> strides = {}, std::size_t offset = 0);
-    Tensor(std::string dtype, std::vector<std::size_t> shape, std::vector<std::uint8_t> owned_data);
+    Tensor(Buffer buffer, DLDataType dtype, std::vector<std::int64_t> shape,
+           std::vector<std::int64_t> strides = {}, std::size_t byte_offset = 0);
+    static Tensor from_dlpack(DLManagedTensorVersioned* handle); // Adopts ownership.
+    DLManagedTensorVersioned* to_dlpack() const; // Caller owns exported handle.
 
-    const std::string& dtype() const noexcept {
-        return dtype_;
-    }
-
-    const std::vector<std::size_t>& shape() const noexcept {
-        return shape_;
-    }
-
-    const std::vector<std::ptrdiff_t>& strides() const noexcept {
-        return strides_;
-    }
-
-    const Buffer& storage() const noexcept {
-        return storage_;
-    }
-
-    std::size_t offset() const noexcept {
-        return offset_;
-    }
-
-    Device device() const noexcept {
-        return storage_.device();
-    }
-
-    std::size_t itemsize() const noexcept {
-        return itemsize_;
-    }
-
-    std::size_t numel() const noexcept {
-        return elements_;
-    }
-
-    std::size_t nbytes() const noexcept {
-        return bytes_;
-    }
-
-    bool is_contiguous() const noexcept;
-    const std::uint8_t* data() const; // First logical element, CPU only
-    std::span<const std::uint8_t> contiguous_bytes() const;
-
-    Tensor select(std::size_t axis, std::size_t index) const;
-    Tensor transpose(std::span<const std::size_t> permutation) const;
-    Tensor clone() const; // Explicit copy to C-contiguous CPU storage
-    bool operator==(const Tensor& other) const;
+    const DLTensor& view() const noexcept { return managed_->dl_tensor; }
 
   private:
-    void validate() const;
-    Buffer storage_;
-    std::string dtype_;
-    std::vector<std::size_t> shape_;
-    std::vector<std::ptrdiff_t> strides_;
-    std::size_t offset_ = 0;
-    std::size_t itemsize_ = 0;
-    std::size_t elements_ = 0;
-    std::size_t bytes_ = 0;
+    explicit Tensor(std::shared_ptr<DLManagedTensorVersioned> managed);
+    std::shared_ptr<DLManagedTensorVersioned> managed_;
 };
 
 } // namespace mpds

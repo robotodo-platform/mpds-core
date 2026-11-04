@@ -1,11 +1,12 @@
+#include "dataset_test_support.hpp"
 #include "mpds/container/mp4.hpp"
-#include "mpds/dataset.hpp"
 #include "test_executor.hpp"
 
 #include <atomic>
 #include <barrier>
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
@@ -13,10 +14,6 @@
 #include <memory>
 #include <thread>
 #include <vector>
-
-static mpds::utils::Fraction N(std::int64_t nanoseconds) {
-    return mpds::utils::Fraction::nanoseconds(nanoseconds);
-}
 
 using namespace mpds;
 using namespace mpds::av;
@@ -168,31 +165,42 @@ int main() {
     // Even with slow remote-like reads, no MPDS-wide I/O mutex serializes workers.
     assert(io->max_parallel_reads() >= 2);
 
-    // Independent public Dataset readers share immutable FileIO, never a codec.
-    auto dataset_file = std::make_shared<mpds::utils::MemoryFile>();
+    // Independent public Dataset readers share immutable FileIO and each own
+    // their own decoder and executor.
+    auto dataset_memory = std::make_shared<mpds::utils::MemoryFile>();
+    constexpr std::size_t dataset_frames = 40;
     {
-        auto writer = mpds::Dataset::create(
-            dataset_file,
-            mpds::Metadata::parse(
-                R"({"features":{"data":{"type":"application/octet-stream","time_base":"1/1000"}}})"));
-        for (std::size_t i = 0; i < expected[4].size(); ++i)
-            writer->write(mpds::Timestamp(i, 1000), {{"data", expected[4][i].payload}}).get();
+        auto options = mpds::test::video_create_options();
+        options.columns["video"].timescale = 25;
+        options.spec = mpds::test::video_schema({"video"});
+        auto writer = mpds::test::create_dataset(dataset_memory, std::move(options));
+        for (std::size_t i = 0; i < dataset_frames; ++i)
+            writer
+                ->write(mpds::Timestamp(i, 25),
+                        {{"video", mpds::test::video_frame(static_cast<std::uint8_t>(32 + i * 3))}})
+                .get();
         writer->close().get();
     }
+    std::vector<std::uint8_t> dataset_bytes(dataset_memory->size());
+    assert(dataset_memory->read_at(0, dataset_bytes) == dataset_bytes.size());
+    auto slow_dataset_file = std::make_shared<SlowFile>(std::move(dataset_bytes));
+    slow_dataset_file->enable_delay();
+
     std::vector<std::thread> dataset_workers;
     for (int w = 0; w < workers; ++w) {
         dataset_workers.emplace_back([&] {
             try {
                 TestExecutor executor;
-                auto dataset = mpds::Dataset::open(dataset_file, executor.schedule());
-                for (std::size_t i = 0; i < expected[4].size(); ++i) {
-                    const auto row = dataset->read(mpds::Timestamp(i, 1000)).get();
-                    if (std::get<Bytes>(row.at("data")) != expected[4][i].payload)
+                auto dataset =
+                    mpds::Dataset::open(slow_dataset_file, {.executor = executor.schedule()}).get();
+                for (std::size_t i = 0; i < dataset_frames; ++i) {
+                    const auto row = dataset->read(mpds::Timestamp(i, 25)).get();
+                    if (std::abs(int(mpds::test::pixel(row.at("video"))) - int(32 + i * 3)) > 5)
                         correct = false;
                 }
                 dataset->close().get();
             } catch (const std::exception& e) {
-                std::fprintf(stderr, "concurrent Dataset reader failed: %s\n", e.what());
+                std::fprintf(stderr, "concurrent Dataset reader failed: %s\\n", e.what());
                 correct = false;
             } catch (...) {
                 correct = false;
@@ -202,4 +210,5 @@ int main() {
     for (auto& thread : dataset_workers)
         thread.join();
     assert(correct);
+    assert(slow_dataset_file->max_parallel_reads() >= 2);
 }

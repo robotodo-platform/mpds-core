@@ -1,147 +1,109 @@
 #include "mpds/datatypes/buffer.hpp"
 #include "mpds/datatypes/image.hpp"
 #include "mpds/datatypes/tensor.hpp"
-#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <stdexcept>
-#include <string>
-#include <utility>
 #include <vector>
 
 using namespace mpds;
 
 namespace {
-template <class Fn> void rejects(Fn&& fn) {
-    bool raised = false;
-    try {
-        fn();
-    } catch (const std::exception&) {
-        raised = true;
-    }
-    assert(raised);
+template <class F> void rejects(F&& f) {
+    bool rejected = false;
+    try { f(); } catch (const std::exception&) { rejected = true; }
+    assert(rejected);
 }
-
-std::vector<std::uint8_t> as_vec(const Tensor& t) {
-    auto s = t.contiguous_bytes();
-    return {s.begin(), s.end()};
 }
-} // namespace
 
 int main() {
-    // Buffer copies and slices retain their allocation, never duplicate it.
-    auto packet = Buffer::from_vector({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11});
-    assert(packet.size() == 12 && packet.bytes()[5] == 5);
-    auto part = packet.slice(3, 6);
-    assert(part.data() == packet.data() + 3 && part.owner() == packet.owner());
-    assert(part.bytes()[5] == 8);
-    rejects([&] { packet.slice(12, 1); });
-    rejects([&] { packet.slice(SIZE_MAX, 1); });
-    rejects([] { Buffer::wrap({}, reinterpret_cast<const void*>(0x1234), 1); });
-    auto lifetime = [&] {
-        auto temp = Buffer::from_vector({4, 5, 6});
-        return temp.slice(1, 2);
-    }();
-    assert(lifetime.bytes().size() == 2);
-    assert(lifetime.bytes()[0] == 5 && lifetime.bytes()[1] == 6);
-
-    // C order, offset/stride views and cloning do not alias accidentally.
-    Tensor a(packet, "|u1", {3, 4});
-    assert(a.numel() == 12 && a.nbytes() == 12 && a.is_contiguous());
-    assert(a.data() == packet.data() && a.storage().owner() == packet.owner());
-    Tensor shallow = a;
-    assert(shallow.data() == a.data() && shallow.storage().owner() == a.storage().owner());
-    auto row = a.select(0, 1);
-    assert(row.shape() == (std::vector<std::size_t>{4}) && row.data() == packet.data() + 4);
-    assert(as_vec(row) == (std::vector<std::uint8_t>{4, 5, 6, 7}));
-    auto dims = std::array<std::size_t, 2>{1, 0};
-    auto transposed = a.transpose(dims);
-    assert(!transposed.is_contiguous());
-    assert(transposed.strides() == (std::vector<std::ptrdiff_t>{1, 4}));
-    assert(as_vec(transposed.clone()) ==
-           (std::vector<std::uint8_t>{0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11}));
-    assert(transposed.clone() == transposed);
-    assert(transposed.storage().owner() == a.storage().owner());
-    assert(transposed.clone().storage().owner() != a.storage().owner());
-    rejects([&] { transposed.contiguous_bytes(); });
-    rejects([&] { a.select(2, 0); });
-    rejects([&] { a.select(0, 3); });
-    rejects([&] { a.transpose(std::array<std::size_t, 2>{0, 0}); });
-
-    Tensor backwards(packet, "|u1", {4}, std::vector<std::ptrdiff_t>{-1}, 3);
-    assert(as_vec(backwards.clone()) == (std::vector<std::uint8_t>{3, 2, 1, 0}));
-    assert(backwards.select(0, 2).data() == packet.data() + 1);
-    Tensor broadcast(packet, "|u1", {3}, std::vector<std::ptrdiff_t>{0}, 1);
-    assert(as_vec(broadcast.clone()) == (std::vector<std::uint8_t>{1, 1, 1}));
-    rejects([&] { Tensor(packet, "|u1", {4}, std::vector<std::ptrdiff_t>{-1}, 2); });
-    rejects([&] { Tensor(packet, "|u1", {3}, std::vector<std::ptrdiff_t>{10}, 0); });
-    rejects([&] { Tensor(packet, "|u1", {3}, std::vector<std::ptrdiff_t>{1, 2}, 0); });
-    rejects([&] { Tensor(packet, "|u1", {3}, std::vector<std::ptrdiff_t>{1}, 13); });
-    rejects([&] { Tensor(packet, "|u1", {SIZE_MAX, 2}); });
-    rejects([&] { Tensor("|u1", {4}, {1, 2, 3}); });
-    rejects([&] { Tensor("|O8", {1}, std::vector<std::uint8_t>(8)); });
-    rejects([&] { Tensor("<b2", {1}, std::vector<std::uint8_t>(2)); });
-
-    Tensor scalar("<f4", {}, std::vector<std::uint8_t>{0, 0, 0, 0});
-    assert(scalar.numel() == 1 && scalar.nbytes() == 4 && scalar.shape().empty());
-    Tensor empty("|b1", {0, 99}, std::vector<std::uint8_t>{});
-    assert(empty.numel() == 0 && empty.nbytes() == 0 && empty.is_contiguous());
-    assert(as_vec(empty.clone()).empty());
-    Tensor unicode("<U3", {1}, std::vector<std::uint8_t>(12));
-    assert(unicode.itemsize() == 12 && unicode.nbytes() == 12);
-    Tensor bytes16(">u2", {2}, std::vector<std::uint8_t>{0, 1, 0, 2});
-    assert(bytes16.itemsize() == 2 && bytes16.numel() == 2);
-
-    // Packed gray / RGB / RGBA, including padded row strides.
-    auto pixels = Buffer::from_vector(std::vector<std::uint8_t>(16, 7));
-    Tensor padded(pixels, "|u1", {2, 2, 3}, std::vector<std::ptrdiff_t>{8, 3, 1});
-    Image rgb(2, 2, PixelFormat::RGB, {padded});
-    assert(rgb.is_packed() && &rgb.packed_tensor() == &rgb.planes()[0]);
-    assert(rgb.packed_tensor().storage().owner() == pixels.owner());
-    assert(rgb == Image(rgb));
-    assert(Image(2, 2, PixelFormat::Gray, {Tensor("<u2", {2, 2, 1}, std::vector<std::uint8_t>(8))})
-               .is_packed());
-    rejects([&] {
-        Image(2, 2, PixelFormat::RGB, {Tensor("|u1", {2, 2, 1}, std::vector<std::uint8_t>(4))});
+    const DLDataType u8{kDLUInt, 8, 1};
+    auto pixels = Buffer::from_vector({
+        1, 2, 3, 4, 5, 6, 0xee, 0xee,
+        7, 8, 9, 10, 11, 12, 0xee, 0xee
     });
-    rejects([&] {
-        Image(2, 2, PixelFormat::Gray, {Tensor("|i1", {2, 2, 1}, std::vector<std::uint8_t>(4))});
-    });
-    rejects([&] { Image(0, 2, PixelFormat::RGB, {padded}); });
+    Tensor padded(pixels, u8, {2, 2, 3}, {8, 3, 1});
+    const auto& view = padded.view();
+    assert(view.device.device_type == kDLCPU && view.device.device_id == 0);
+    assert(view.dtype.code == kDLUInt && view.dtype.bits == 8);
+    assert(view.ndim == 3 && view.shape[0] == 2 && view.shape[1] == 2 && view.shape[2] == 3);
+    assert(view.strides[0] == 8 && view.strides[1] == 3 && view.strides[2] == 1);
+    assert(view.data == pixels.data());
+    assert(view.byte_offset == 0);
 
-    // Odd NV12 dimensions, separate UV plane with codec-style row padding,
-    // and both planes backed by the same decoded frame allocation.
-    auto frame = Buffer::from_vector(std::vector<std::uint8_t>(40, 99));
-    Tensor y(frame, "|u1", {3, 5}, std::vector<std::ptrdiff_t>{8, 1}, 0);
-    Tensor uv(frame, "|u1", {2, 3, 2}, std::vector<std::ptrdiff_t>{8, 2, 1}, 24);
-    Image nv12(5, 3, PixelFormat::NV12, {y, uv});
-    assert(!nv12.is_packed() && nv12.planes().size() == 2);
-    assert(nv12.planes()[0].storage().owner() == nv12.planes()[1].storage().owner());
-    rejects([&] { nv12.packed_tensor(); });
-    rejects([&] { Image(5, 3, PixelFormat::NV12, {y, y}); });
-    assert(Image(5, 3, PixelFormat::YUV420P,
-                 {y, Tensor("|u1", {2, 3}, std::vector<std::uint8_t>(6)),
-                  Tensor("|u1", {2, 3}, std::vector<std::uint8_t>(6))})
-               .planes()
-               .size() == 3);
-    rejects([&] { Image(5, 3, PixelFormat::YUV420P, {y, uv, uv}); });
-    rejects([&] {
-        Image(5, 3, PixelFormat::YUV420P,
-              {y, Tensor("<u2", {2, 3}, std::vector<std::uint8_t>(12)),
-               Tensor("|u1", {2, 3}, std::vector<std::uint8_t>(6))});
-    });
+    const auto image = TensorImage(padded, PixelFormat::RGB24);
+    assert(image.width() == 2 && image.height() == 2);
+    assert(image.row_stride() == 8 && image.buffer().data() == pixels.data());
+    auto roundtrip = image.tensor();
+    assert(roundtrip.view().data == pixels.data());
+    assert(roundtrip.view().strides[0] == 8);
+    assert(roundtrip.view().shape[2] == 3);
 
-    // Device buffers must not expose host pointers or silently copy to CPU.
+    // A managed DLPack export retains the pixels even after its originating
+    // Tensor and Image are destroyed.
+    DLManagedTensorVersioned* exported = nullptr;
+    {
+        auto value = TensorImage(padded, PixelFormat::RGB24).tensor();
+        exported = value.to_dlpack();
+        assert(exported->version.major == DLPACK_MAJOR_VERSION);
+        assert(exported->flags & DLPACK_FLAG_BITMASK_READ_ONLY);
+    }
+    assert(exported->dl_tensor.data == pixels.data());
+    assert(static_cast<const std::uint8_t*>(exported->dl_tensor.data)[8] == 7);
+    {
+        auto adopted = Tensor::from_dlpack(exported); // Ownership transfer.
+        auto copy = adopted; // Shallow ownership share, not pixel copy.
+        assert(copy.view().data == pixels.data());
+        exported = nullptr;
+    }
+
+    std::weak_ptr<Bytes> released;
+    DLManagedTensorVersioned* lifetime = nullptr;
+    {
+        auto owner = std::make_shared<Bytes>(Bytes{2, 4, 6, 8});
+        released = owner;
+        Tensor temporary(Buffer::wrap(owner, owner->data(), owner->size()), u8, {4});
+        lifetime = temporary.to_dlpack();
+    }
+    assert(!released.expired());
+    assert(static_cast<std::uint8_t*>(lifetime->dl_tensor.data)[2] == 6);
+    lifetime->deleter(lifetime);
+    assert(released.expired());
+
+    // GRAY8 has a single HW tensor.
+    auto gray = TensorImage(2, 2, PixelFormat::GRAY8,
+                      Buffer::from_vector({16, 32, 64, 235}));
+    auto g = gray.tensor();
+    assert(g.view().ndim == 2 && g.view().shape[0] == 2 && g.view().shape[1] == 2);
+    assert(g.view().data == gray.buffer().data());
+
+    // A single tensor cannot represent the color planes of I420 or NV12.
+    for (auto fmt : {PixelFormat::YUV420P, PixelFormat::NV12}) {
+        rejects([&] {
+            (void)TensorImage(2, 2, fmt, Buffer::from_vector({16, 81, 235, 16, 90, 240}));
+        });
+    }
+
+    rejects([&] { (void)TensorImage(padded, PixelFormat::GRAY8); });
+    rejects([&] { (void)TensorImage(padded, PixelFormat::YUV420P); });
+    rejects([&] { Tensor(pixels, {kDLUInt, 7, 1}, {2, 2}); });
+    rejects([&] { Tensor(pixels, u8, {2, 2, 3}, {8, 3}); });
+    rejects([&] { Tensor(pixels, u8, {2, 2, 3}, {20, 3, 1}); });
+    rejects([&] { Tensor(pixels, u8, {-1, 2}); });
+
+    // CUDA pointers remain opaque: their metadata can be exchanged without
+    // a CPU read or implicit staging copy.
     auto gpu_owner = std::make_shared<int>(1);
-    auto gpu =
-        Buffer::wrap(gpu_owner, reinterpret_cast<const void*>(0x1000), 128, {DeviceType::CUDA, 0});
-    Tensor gpu_array(gpu, "|u1", {2, 4});
-    assert(gpu_array.device().type == DeviceType::CUDA);
-    rejects([&] { gpu.bytes(); });
-    rejects([&] { gpu_array.data(); });
-    rejects([&] { gpu_array.clone(); });
-    rejects([&] { gpu.slice(0, 4); });
+    auto cuda = Buffer::wrap(gpu_owner, reinterpret_cast<void*>(0x1000), 128,
+                             Device{DeviceType::CUDA, 0});
+    Tensor gpu(cuda, u8, {4, 8});
+    assert(gpu.view().device.device_type == kDLCUDA);
+    assert(gpu.view().data == reinterpret_cast<void*>(0x1000));
+    auto* gpu_export = gpu.to_dlpack();
+    assert(gpu_export->dl_tensor.device.device_type == kDLCUDA);
+    gpu_export->deleter(gpu_export);
+    rejects([&] { (void)cuda.bytes(); });
+    rejects([&] { (void)TensorImage(gpu, PixelFormat::GRAY8); });
 }

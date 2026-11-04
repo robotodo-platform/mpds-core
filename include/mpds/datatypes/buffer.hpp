@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mpds/device.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -8,13 +9,7 @@
 
 namespace mpds {
 
-enum class DeviceType { CPU, CUDA, WebGPU };
-
-struct Device {
-    DeviceType type = DeviceType::CPU;
-    int index = 0;
-    bool operator==(const Device&) const = default;
-};
+using Bytes = std::vector<std::uint8_t>;
 
 // Read-only reference-counted storage. Its owner controls allocation lifetime
 // (MP4 sample, codec frame, external allocation, etc.); copying never copies bytes.
@@ -30,6 +25,12 @@ class Buffer {
     Buffer slice(std::size_t start, std::size_t length) const;
     std::span<const std::uint8_t> bytes() const;
     const std::uint8_t* data() const;
+
+    // Opaque pointer for external device-memory interchange; never dereference
+    // this address without the device's own mapping/synchronization API.
+    const void* opaque_address() const noexcept {
+        return address_;
+    }
 
     std::size_t size() const noexcept {
         return size_;

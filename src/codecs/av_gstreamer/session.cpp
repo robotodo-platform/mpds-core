@@ -15,24 +15,23 @@ std::exception_ptr aborted() {
     return std::make_exception_ptr(std::runtime_error("codec operation aborted"));
 }
 
-template <class Input, class Output>
-using Session = Backend<std::is_same_v<Input, EncoderInput>>;
+template <class Input, class Output> using Session = Backend<std::is_same_v<Input, EncoderInput>>;
 
-struct Flush {
+class Flush {
+  public:
     std::shared_ptr<utils::AsyncEvent> changed = std::make_shared<utils::AsyncEvent>();
     bool done = false;
     std::exception_ptr error;
 };
 
-template <class Input, class Output>
-struct Reconfigure {
+template <class Input, class Output> struct Reconfigure {
     std::function<std::unique_ptr<Session<Input, Output>>()> create;
     std::optional<VideoDecoderConfig> decoder;
     std::optional<VideoEncoderConfig> encoder;
 };
 
-template <class Input, class Result>
-struct Core {
+template <class Input, class Result> class Core {
+  public:
     std::recursive_mutex mutex;
     CodecState state = CodecState::Configured;
     std::unique_ptr<Session<Input, Result>> session;
@@ -101,6 +100,15 @@ void fail(const std::shared_ptr<Core<Input, Output>>& core, std::exception_ptr e
 template <class Input, class Output>
 void deliver(const std::shared_ptr<Core<Input, Output>>& core, Output output,
              std::optional<VideoDecoderConfig> parameters) {
+    if constexpr (std::is_same_v<Input, EncoderInput>) {
+        if (!parameters)
+            throw std::runtime_error("GStreamer encoder output omitted codec configuration");
+        if (core->requested && !core->requested->codec_id.empty() &&
+            parameters->codec_id != core->requested->codec_id)
+            throw std::runtime_error("GStreamer encoder did not satisfy requested codec " +
+                                     core->requested->codec_id + "; produced " +
+                                     parameters->codec_id);
+    }
     if (!core->threshold || output.timestamp >= *core->threshold) {
         core->outputs.push_back(
             {std::move(output), std::move(parameters), core->requested, core->generation});
@@ -122,7 +130,7 @@ utils::Task<void> pump(std::shared_ptr<Core<Input, Output>> core) {
                 while (auto output = core->threshold
                                          ? core->session->drain_at_or_after(*core->threshold)
                                          : core->session->drain())
-                    deliver(core, std::move(*output), core->session->output_parameters());
+                    deliver(core, std::move(*output), core->session->output_config());
 
                 if (core->flushing) {
                     if (core->session->drained()) {
@@ -131,6 +139,8 @@ utils::Task<void> pump(std::shared_ptr<Core<Input, Output>> core) {
                             auto next = change.create();
                             if (change.decoder)
                                 next->configure_input(*change.decoder);
+                            if constexpr (std::is_same_v<Input, Packet>)
+                                next->set_output_timestamp_threshold(core->threshold);
                             core->session = std::move(next);
                             core->restart = [change]() {
                                 auto session = change.create();
@@ -139,15 +149,16 @@ utils::Task<void> pump(std::shared_ptr<Core<Input, Output>> core) {
                                 return session;
                             };
                             core->source = change.decoder;
-                            core->requested = change.encoder
-                                                  ? std::make_shared<VideoEncoderConfig>(
-                                                        std::move(*change.encoder))
-                                                  : nullptr;
+                            core->requested = change.encoder ? std::make_shared<VideoEncoderConfig>(
+                                                                   std::move(*change.encoder))
+                                                             : nullptr;
                             ++core->generation;
                             core->reconfiguring.reset();
                         } else if (!core->session->rewind()) {
                             // Preserve native decoder workers when safe.
                             core->session = core->restart();
+                            if constexpr (std::is_same_v<Input, Packet>)
+                                core->session->set_output_timestamp_threshold(core->threshold);
                         }
                         core->idle = true;
                         if (auto ticket = std::exchange(core->flushing, {}))
@@ -201,8 +212,7 @@ utils::Task<void> wait_flush(std::shared_ptr<Core<Input, Output>> core,
     }
 }
 
-template <class Input, class Output>
-class Driver {
+template <class Input, class Output> class Driver {
   public:
     explicit Driver(utils::Schedule schedule) : schedule_(std::move(schedule)) {
         if (!schedule_)
@@ -265,9 +275,8 @@ class Driver {
         core->session = std::move(session);
         core->source = source;
         core->restart = std::move(create);
-        core->requested = requested
-                              ? std::make_shared<VideoEncoderConfig>(std::move(*requested))
-                              : nullptr;
+        core->requested =
+            requested ? std::make_shared<VideoEncoderConfig>(std::move(*requested)) : nullptr;
         core->schedule = schedule_;
         core_ = core;
         task_ = std::make_unique<utils::Task<void>>(pump(std::move(core)));
@@ -355,6 +364,8 @@ class Driver {
         std::lock_guard lock(core->mutex);
         core->check();
         core->threshold = timestamp;
+        if constexpr (std::is_same_v<Input, Packet>)
+            core->session->set_output_timestamp_threshold(timestamp);
         core->session->wake();
     }
 
@@ -415,7 +426,8 @@ class Driver {
 class Decoder final : public VideoDecoder {
   public:
     Decoder(utils::Schedule init,
-            std::function<std::unique_ptr<DecoderBackend>(const VideoDecoderConfig&)> factory)
+            std::function<std::unique_ptr<DecoderBackend>(const VideoDecoderConfig&, PixelFormat)>
+                factory)
         : factory_(std::move(factory)), driver_(std::move(init)) {}
 
     CodecState state() const noexcept override {
@@ -432,7 +444,9 @@ class Decoder final : public VideoDecoder {
         if (sample.config) {
             auto config = std::move(*sample.config);
             auto factory = factory_;
-            auto create = [factory, config] { return factory(config); };
+            auto create = [factory, config, mode = output_pixel_format_] {
+                return factory(config, mode);
+            };
             if (driver_.state() == CodecState::Configured)
                 driver_.reconfigure(std::move(create), config);
             else {
@@ -484,8 +498,15 @@ class Decoder final : public VideoDecoder {
             driver_.threshold(timestamp);
     }
 
+    void set_output_pixel_format(PixelFormat mode) override {
+        if (driver_.state() != CodecState::Unconfigured)
+            throw std::logic_error("decoder output pixel format must be selected before configure");
+        output_pixel_format_ = mode;
+    }
+
   private:
-    std::function<std::unique_ptr<DecoderBackend>(const VideoDecoderConfig&)> factory_;
+    std::function<std::unique_ptr<DecoderBackend>(const VideoDecoderConfig&, PixelFormat)> factory_;
+    PixelFormat output_pixel_format_ = PixelFormat::RGB;
     std::optional<utils::Fraction> threshold_;
     Driver<Packet, VideoFrame> driver_;
 };
@@ -505,10 +526,8 @@ class Encoder final : public VideoEncoder {
     }
 
     void configure(VideoEncoderConfig config) override {
-        if (!config.width || !config.height || config.codec.empty() ||
-            (config.bitrate && !*config.bitrate) ||
-            (config.framerate && (!std::isfinite(*config.framerate) ||
-                                   *config.framerate <= 0)))
+        if (!config.width || !config.height || (config.bitrate && !*config.bitrate) ||
+            (config.framerate && (!std::isfinite(*config.framerate) || *config.framerate <= 0)))
             throw std::invalid_argument("invalid video encoder configuration");
         auto factory = factory_;
         auto create = [factory, config] { return factory(config); };
@@ -523,7 +542,9 @@ class Encoder final : public VideoEncoder {
         (void)frame.timestamp.numerator();
         if (frame.duration && *frame.duration < utils::Fraction{})
             throw std::invalid_argument("frame duration must not be negative");
-        if (frame.width() != config_.width || frame.height() != config_.height)
+        if (!frame.image || frame.image->width() != config_.width ||
+            frame.image->height() != config_.height ||
+            frame.image->pixel_format() != config_.input_pixel_format)
             throw std::invalid_argument("frame dimensions do not match encoder configuration");
         driver_.send(EncoderInput{std::move(frame), options});
     }
@@ -536,21 +557,10 @@ class Encoder final : public VideoEncoder {
         auto& parameters = output->parameters;
         if (!parameters)
             throw std::runtime_error("encoder did not provide encoded data/config");
-        const auto& expected = output->requested->codec;
-        const auto& actual = parameters->codec;
-        const bool same_codec =
-            (expected.starts_with("avc1.") || expected.starts_with("avc3."))
-                ? (actual.starts_with("avc1.") || actual.starts_with("avc3."))
-            : (expected.starts_with("hvc1.") || expected.starts_with("hev1."))
-                ? (actual.starts_with("hvc1.") || actual.starts_with("hev1."))
-            : expected.starts_with("av01.") ? actual.starts_with("av01.")
-                                             : expected == actual;
-        if (!same_codec)
-            throw std::runtime_error("encoder returned a different configured codec");
         auto description = *parameters;
         VideoSample sample;
-        if (!metadata_ || *metadata_ != description ||
-            !last_generation_ || *last_generation_ != output->generation) {
+        if (!metadata_ || *metadata_ != description || !last_generation_ ||
+            *last_generation_ != output->generation) {
             sample.config = description;
             metadata_ = std::move(description);
         }
@@ -587,15 +597,16 @@ class Encoder final : public VideoEncoder {
 
 } // namespace
 
-std::unique_ptr<VideoDecoder> make_decoder(
-    utils::Schedule init,
-    std::function<std::unique_ptr<DecoderBackend>(const VideoDecoderConfig&)> factory) {
+std::unique_ptr<VideoDecoder>
+make_decoder(utils::Schedule init,
+             std::function<std::unique_ptr<DecoderBackend>(const VideoDecoderConfig&, PixelFormat)>
+                 factory) {
     return std::make_unique<Decoder>(std::move(init), std::move(factory));
 }
 
-std::unique_ptr<VideoEncoder> make_encoder(
-    utils::Schedule init,
-    std::function<std::unique_ptr<EncoderBackend>(const VideoEncoderConfig&)> factory) {
+std::unique_ptr<VideoEncoder>
+make_encoder(utils::Schedule init,
+             std::function<std::unique_ptr<EncoderBackend>(const VideoEncoderConfig&)> factory) {
     return std::make_unique<Encoder>(std::move(init), std::move(factory));
 }
 

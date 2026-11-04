@@ -1,6 +1,9 @@
 build/
+build-sanitize/
 cmake-build-*/
+/workspaces/
 .pixi/
 /hello_world.mp4
 __pycache__/
 *.py[cod]
+pixi.lock

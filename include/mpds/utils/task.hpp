@@ -20,7 +20,8 @@ using Schedule = std::function<void(std::function<void()>)>;
 namespace detail {
 using ExecutionGate = std::recursive_mutex;
 
-struct Continuation {
+class Continuation {
+  public:
     std::shared_ptr<ExecutionGate> gate;
     std::coroutine_handle<> coroutine;
     bool cancelled = false; // All access is under gate.
@@ -38,7 +39,8 @@ struct Continuation {
     }
 };
 
-struct TaskPromiseBase {
+class TaskPromiseBase {
+  public:
     std::exception_ptr error;
     std::coroutine_handle<> continuation;
     std::shared_ptr<ExecutionGate> gate = std::make_shared<ExecutionGate>();
@@ -54,7 +56,8 @@ struct TaskPromiseBase {
         return {};
     }
 
-    struct FinalAwaiter {
+    class FinalAwaiter {
+      public:
         bool await_ready() const noexcept {
             return false;
         }
@@ -88,7 +91,8 @@ struct TaskPromiseBase {
     }
 };
 
-struct ScheduleAwaiter {
+class ScheduleAwaiter {
+  public:
     const Schedule* schedule;
     std::shared_ptr<Continuation> pending;
 
@@ -127,7 +131,8 @@ template <class T = void> class Task;
 
 template <class T> class Task {
   public:
-    struct promise_type : detail::TaskPromiseBase {
+    class promise_type : public detail::TaskPromiseBase {
+      public:
         std::optional<T> result;
 
         Task get_return_object() {
@@ -205,7 +210,8 @@ template <class T> class Task {
 
 template <> class Task<void> {
   public:
-    struct promise_type : detail::TaskPromiseBase {
+    class promise_type : public detail::TaskPromiseBase {
+      public:
         Task get_return_object() {
             return Task{Handle::from_promise(*this)};
         }

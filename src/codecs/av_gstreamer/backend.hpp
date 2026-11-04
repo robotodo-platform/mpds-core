@@ -1,8 +1,8 @@
 #pragma once
 
-#include "pipeline.hpp"
 #include "../../utils/async_event.hpp"
 #include "mpds/codecs/av_codec.hpp"
+#include "pipeline.hpp"
 
 #include <functional>
 #include <memory>
@@ -18,8 +18,7 @@ struct EncoderInput {
 
 // Concrete GStreamer session. The public VideoEncoder/VideoDecoder contracts
 // are implemented by the owning GStreamer codec, not by another transport API.
-template <bool Encoding>
-class Backend final {
+template <bool Encoding> class Backend final {
     using Input = std::conditional_t<Encoding, EncoderInput, Packet>;
     using Output = std::conditional_t<Encoding, Packet, VideoFrame>;
 
@@ -35,16 +34,26 @@ class Backend final {
     void finish();
     bool drained() const;
     bool rewind();
-    std::optional<VideoDecoderConfig> output_parameters() const;
+    std::optional<VideoDecoderConfig> output_config() const;
     void configure_input(const VideoDecoderConfig& source);
+    // Decoder-only: let GStreamer clip pre-roll before RGB conversion.
+    void set_output_timestamp_threshold(std::optional<utils::Fraction> timestamp);
 
-    std::uint64_t activity_version() const { return activity_->version(); }
-    utils::Task<void> wait_for_activity(std::uint64_t observed,
-                                       const utils::Schedule& schedule) {
+    std::uint64_t activity_version() const {
+        return activity_->version();
+    }
+
+    utils::Task<void> wait_for_activity(std::uint64_t observed, const utils::Schedule& schedule) {
         co_await activity_->wait(observed, schedule);
     }
-    void wake() { activity_->signal(); }
-    void notify_activity() { activity_->signal(); }
+
+    void wake() {
+        activity_->signal();
+    }
+
+    void notify_activity() {
+        activity_->signal();
+    }
 
   private:
     std::optional<Output> drain_filtered(std::optional<utils::Fraction> min_pts);
@@ -56,11 +65,11 @@ class Backend final {
 using DecoderBackend = Backend<false>;
 using EncoderBackend = Backend<true>;
 
-std::unique_ptr<VideoDecoder> make_decoder(
-    utils::Schedule schedule,
-    std::function<std::unique_ptr<DecoderBackend>(const VideoDecoderConfig&)> factory);
-std::unique_ptr<VideoEncoder> make_encoder(
-    utils::Schedule schedule,
-    std::function<std::unique_ptr<EncoderBackend>(const VideoEncoderConfig&)> factory);
+std::unique_ptr<VideoDecoder>
+make_decoder(utils::Schedule schedule,
+             std::function<std::unique_ptr<DecoderBackend>(const VideoDecoderConfig&, PixelFormat)> factory);
+std::unique_ptr<VideoEncoder>
+make_encoder(utils::Schedule schedule,
+             std::function<std::unique_ptr<EncoderBackend>(const VideoEncoderConfig&)> factory);
 
 } // namespace mpds::av::gstreamer_detail

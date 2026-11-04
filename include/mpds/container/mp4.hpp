@@ -1,5 +1,5 @@
 #pragma once
-#include "mpds/codecs/bitstream.hpp"
+#include "mpds/codecs/av_codec.hpp"
 #include "mpds/utils/io.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -30,11 +30,11 @@ struct TrackInfo {
     std::uint32_t media_type = 0;
     std::uint32_t sample_entry = 0;
     std::uint32_t timescale = 0;
-    Bytes codec_config; // MP4 decoder configuration record (avcC / hvcC / av1C)
+    Bytes codec_privdata; // MP4 decoder configuration record (avcC / hvcC / av1C)
     std::uint32_t width = 0;
     std::uint32_t height = 0;
     std::uint32_t object_type = 0; // MPEG-4 ObjectTypeIndication (e.g., JPEG in mp4v)
-    std::string title; // Native trak/udta/name, logical dataset column identity
+    std::string title;             // Native trak/udta/name, logical dataset column identity
 };
 
 } // namespace mpds::av
@@ -46,6 +46,7 @@ class MP4Container final {
   public:
     enum class Mode { Read, Write };
     enum class SearchMode { Before, After, Exact };
+    enum class TrackKind { Video, Data, Other };
     explicit MP4Container(std::shared_ptr<utils::FileIO> file, Mode mode = Mode::Read);
 
     Mode mode() const noexcept {
@@ -76,9 +77,11 @@ class MP4Container final {
     void write_video_sample(TrackIndex index, VideoSample sample);
     // Indexed access supports seeking; report configuration at the start of a
     // read sequence or after a nonsequential access.
-    VideoSample read_video_sample(TrackIndex index, std::size_t sample_index);
-    CodecParameters codec_parameters(TrackIndex track) const;
+    VideoSample read_video_sample(TrackIndex index, std::size_t sample_index,
+                                  bool include_configuration = false);
+    VideoDecoderConfig video_config(TrackIndex track) const;
     std::vector<TrackInfo> tracks() const;
+    TrackKind track_kind(TrackIndex track) const;
     // Exact native trak/udta/name lookup. Missing titles do not match;
     // ambiguous titles are an error rather than picking a physical track.
     std::optional<TrackIndex> track_for_title(std::string_view title) const;
@@ -99,6 +102,8 @@ class MP4Container final {
     std::vector<Timestamp> timestamps(TrackIndex track);
     // Read a sample's presentation timestamp without loading its payload.
     utils::Fraction presentation_time(TrackIndex track, std::size_t sample_index) const;
+    // Read a timestamp by presentation-order index (not decode-order sample index).
+    utils::Fraction presentation_time_at(TrackIndex track, std::size_t presentation_index);
     std::vector<utils::Fraction> presentation_times(TrackIndex track);
     std::optional<std::string> metadata(std::string_view key) const;
     void set_metadata(std::string_view key, std::string_view value);
@@ -125,6 +130,7 @@ class MP4Container final {
     Mode mode_;
     bool finalized_ = false;
     std::vector<std::uint32_t> description_ids_;
+    mutable std::vector<std::optional<std::string>> codec_strings_;
     std::vector<std::optional<std::size_t>> next_video_sample_;
     std::vector<std::vector<std::pair<Timestamp, std::uint32_t>>> indices_;
     std::vector<TrackInfo> infos_;

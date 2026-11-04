@@ -1,16 +1,20 @@
 #include "../codec_collector.hpp"
-#include "mpds/codecs/utils.hpp"
+#include "../test_image.hpp"
 #include "mpds/codecs/webcodecs.hpp"
 // Browser Emscripten integration fixture. Executes the *real* C++
 // typed video codec, calls real browser VideoDecoder, then validates the returned
 // C++ callback outputs. No codec mocks or simulated native callbacks.
 #include "mpds/codecs/av_codec.hpp"
+#include "mpds/container/mp4.hpp"
+#include "mpds/utils/io.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <emscripten.h>
 #include <memory>
 #include <set>
+#include <span>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -19,8 +23,8 @@ std::unique_ptr<mpds::test::CodecCollector> codec;
 std::vector<std::int64_t> decoded_pts;
 std::unique_ptr<mpds::test::CodecCollector> encoder;
 std::vector<mpds::test::MediaBuffer> encoded_packets;
-std::optional<mpds::av::CodecParameters> encoded_parameters;
-std::optional<mpds::av::CodecParameters> decoder_parameters;
+std::optional<mpds::av::VideoDecoderConfig> encoded_parameters;
+std::optional<mpds::av::VideoDecoderConfig> decoder_parameters;
 std::unordered_map<std::int64_t, mpds::av::Bytes> expected_frames;
 std::set<std::int64_t> decoded_seen;
 std::set<std::int64_t> encoded_seen;
@@ -51,17 +55,17 @@ std::int64_t pts_microseconds(const mpds::utils::Fraction& t) {
 
 extern "C" {
 
-EMSCRIPTEN_KEEPALIVE int mpds_wasm_open(const std::uint8_t* avcc, int size, int width, int height) {
+EMSCRIPTEN_KEEPALIVE int mpds_wasm_open(const std::uint8_t* avcc, int size,
+                                        const char* codec_string, int width, int height) {
     try {
-        if (!avcc || size < 7 || width < 1 || height < 1)
+        if (!avcc || size < 7 || !codec_string || !*codec_string || width < 1 || height < 1)
             throw std::invalid_argument("bad browser AVC configuration");
-        mpds::av::CodecParameters parameters{mpds::av::CodecId::H264,
-                                             {avcc, avcc + size},
-                                             mpds::av::BitstreamFormat::LengthPrefixedNAL,
-                                             static_cast<std::uint32_t>(width),
-                                             static_cast<std::uint32_t>(height)};
+        mpds::av::VideoDecoderConfig parameters{codec_string,
+                                                {avcc, avcc + size},
+                                                static_cast<std::uint32_t>(width),
+                                                static_cast<std::uint32_t>(height)};
         codec = mpds::test::make_browser_webcodecs_decoder();
-        codec->configure_input(parameters);
+        codec->configure(parameters);
         expected_width = static_cast<std::uint32_t>(width);
         expected_height = static_cast<std::uint32_t>(height);
         decoder_parameters = parameters;
@@ -77,13 +81,13 @@ EMSCRIPTEN_KEEPALIVE int mpds_wasm_open(const std::uint8_t* avcc, int size, int 
     }
 }
 
-EMSCRIPTEN_KEEPALIVE int mpds_wasm_open_image(const std::uint8_t* avcc, int size, int width,
-                                              int height) {
-    if (mpds_wasm_open(avcc, size, width, height) != 0)
+EMSCRIPTEN_KEEPALIVE int mpds_wasm_open_image(const std::uint8_t* avcc, int size,
+                                              const char* codec_string, int width, int height) {
+    if (mpds_wasm_open(avcc, size, codec_string, width, height) != 0)
         return -1;
     try {
         codec = mpds::test::make_browser_webcodecs_decoder(true);
-        codec->configure_input(*decoder_parameters);
+        codec->configure(*decoder_parameters);
         return 0;
     } catch (const std::exception& e) {
         codec.reset();
@@ -91,18 +95,18 @@ EMSCRIPTEN_KEEPALIVE int mpds_wasm_open_image(const std::uint8_t* avcc, int size
     }
 }
 
-EMSCRIPTEN_KEEPALIVE int mpds_wasm_open_av1(const std::uint8_t* av1c, int size, int width,
-                                            int height) {
+EMSCRIPTEN_KEEPALIVE int mpds_wasm_open_av1(const std::uint8_t* av1c, int size,
+                                            const char* codec_string, int width, int height) {
     try {
-        if (!av1c || size < 4 || av1c[0] != 0x81 || width < 1 || height < 1)
+        if (!av1c || size < 4 || av1c[0] != 0x81 || !codec_string || !*codec_string || width < 1 ||
+            height < 1)
             throw std::invalid_argument("invalid AV1 decoder description");
-        mpds::av::CodecParameters params{mpds::av::CodecId::AV1,
-                                         {av1c, av1c + size},
-                                         mpds::av::BitstreamFormat::AV1OBU,
-                                         static_cast<std::uint32_t>(width),
-                                         static_cast<std::uint32_t>(height)};
+        mpds::av::VideoDecoderConfig params{codec_string,
+                                            {av1c, av1c + size},
+                                            static_cast<std::uint32_t>(width),
+                                            static_cast<std::uint32_t>(height)};
         codec = mpds::test::make_browser_webcodecs_decoder(true);
-        codec->configure_input(params);
+        codec->configure(params);
         expected_width = static_cast<std::uint32_t>(width);
         expected_height = static_cast<std::uint32_t>(height);
         decoder_parameters = params;
@@ -118,18 +122,18 @@ EMSCRIPTEN_KEEPALIVE int mpds_wasm_open_av1(const std::uint8_t* av1c, int size, 
     }
 }
 
-EMSCRIPTEN_KEEPALIVE int mpds_wasm_open_hevc(const std::uint8_t* hvcc, int size, int width,
-                                             int height) {
+EMSCRIPTEN_KEEPALIVE int mpds_wasm_open_hevc(const std::uint8_t* hvcc, int size,
+                                             const char* codec_string, int width, int height) {
     try {
-        if (!hvcc || size < 23 || hvcc[0] != 1 || width < 1 || height < 1)
+        if (!hvcc || size < 23 || hvcc[0] != 1 || !codec_string || !*codec_string || width < 1 ||
+            height < 1)
             throw std::invalid_argument("invalid HEVC decoder description");
-        mpds::av::CodecParameters params{mpds::av::CodecId::H265,
-                                         {hvcc, hvcc + size},
-                                         mpds::av::BitstreamFormat::LengthPrefixedNAL,
-                                         static_cast<std::uint32_t>(width),
-                                         static_cast<std::uint32_t>(height)};
+        mpds::av::VideoDecoderConfig params{codec_string,
+                                            {hvcc, hvcc + size},
+                                            static_cast<std::uint32_t>(width),
+                                            static_cast<std::uint32_t>(height)};
         codec = mpds::test::make_browser_webcodecs_decoder(true);
-        codec->configure_input(params);
+        codec->configure(params);
         expected_width = static_cast<std::uint32_t>(width);
         expected_height = static_cast<std::uint32_t>(height);
         decoder_parameters = params;
@@ -145,19 +149,19 @@ EMSCRIPTEN_KEEPALIVE int mpds_wasm_open_hevc(const std::uint8_t* hvcc, int size,
     }
 }
 
-// Host capability preflight must use the exact codec string from C++.
-EMSCRIPTEN_KEEPALIVE const char* mpds_wasm_hevc_codec_string(const std::uint8_t* hvcc, int size) {
+// Use the same GPAC sample-description helper as MP4Container::video_config().
+EMSCRIPTEN_KEEPALIVE const char* mpds_wasm_mp4_codec_string(const std::uint8_t* data, int size) {
     static std::string result;
     try {
-        if (!hvcc || size < 23)
-            throw std::invalid_argument("invalid hvcC for capability probe");
-        result = mpds::av::decoder_config({mpds::av::CodecId::H265,
-                                           {hvcc, hvcc + size},
-                                           mpds::av::BitstreamFormat::LengthPrefixedNAL})
-                     .codec;
+        if (!data || size <= 0)
+            throw std::invalid_argument("invalid MP4 for codec-string lookup");
+        auto file = std::make_shared<mpds::utils::MemoryFile>();
+        file->write_at(0, std::span<const std::uint8_t>(data, static_cast<std::size_t>(size)));
+        mpds::av::MP4Container container(file);
+        result = container.video_config(0).codec_id;
         return result.c_str();
     } catch (const std::exception& e) {
-        fail("HEVC codec string", e);
+        fail("MP4 codec string", e);
         return nullptr;
     }
 }
@@ -193,28 +197,31 @@ EMSCRIPTEN_KEEPALIVE int mpds_wasm_drain() {
         if (!codec)
             throw std::logic_error("decoder not started");
         while (auto frame = codec->drain()) {
-            auto pixels = frame->image ? mpds::av::pack_i420(*frame->image) : frame->data;
+            auto pixels = frame->image ? mpds::test::image_bytes(frame->image) : frame->data;
             if (frame->image) {
                 if (frame->image->width() != expected_width ||
                     frame->image->height() != expected_height ||
-                    frame->image->format() != mpds::PixelFormat::YUV420P || !frame->data.empty())
-                    throw std::runtime_error("typed decoded output is not an I420 Image");
+                    frame->image->pixel_format() != mpds::PixelFormat::RGB || !frame->data.empty())
+                    throw std::runtime_error("typed decoded output is not an RGB Image");
             }
-            if (pixels.size() != expected_i420_bytes())
-                throw std::runtime_error("unexpected decoded I420 buffer size");
+            if (pixels.size() != static_cast<std::size_t>(expected_width) * expected_height * 3)
+                throw std::runtime_error("unexpected decoded RGB buffer size");
             const auto pts = pts_microseconds(frame->pts);
             if (!decoded_seen.insert(pts).second)
                 throw std::runtime_error("duplicate decoded picture PTS");
             if (auto it = expected_frames.find(pts); it != expected_frames.end()) {
-                if (pixels.size() != it->second.size())
-                    throw std::runtime_error("unexpected decoded picture dimensions");
+                const auto count = static_cast<std::size_t>(expected_width) * expected_height;
+                if (it->second.size() != expected_i420_bytes())
+                    throw std::runtime_error("independent YUV reference has wrong dimensions");
                 std::uint64_t error = 0;
-                for (std::size_t i = 0; i < pixels.size(); ++i)
-                    error += std::abs(int(pixels[i]) - int(it->second[i]));
-                // Real hardware/software browser decoders may differ slightly
-                // in chroma matrix/range conversions, not frame identity.
-                if (error > static_cast<std::uint64_t>(allowed_mae) * pixels.size())
-                    throw std::runtime_error("decoded picture differs from FFmpeg reference");
+                for (std::size_t i = 0; i < count; ++i) {
+                    const auto* rgb = pixels.data() + 3 * i;
+                    const int full_luma = (54 * rgb[0] + 183 * rgb[1] + 19 * rgb[2] + 128) >> 8;
+                    const int limited_luma = 16 + (219 * full_luma + 127) / 255;
+                    error += std::abs(limited_luma - static_cast<int>(it->second[i]));
+                }
+                if (error > static_cast<std::uint64_t>(allowed_mae + 5) * count)
+                    throw std::runtime_error("decoded RGB luminance differs from independent reference");
             }
             decoded_pts.push_back(pts);
         }
@@ -266,7 +273,7 @@ EMSCRIPTEN_KEEPALIVE int mpds_wasm_reset_decoder() {
         if (!codec || !decoder_parameters)
             throw std::logic_error("decoder not configured");
         codec->reset();
-        codec->configure_input(*decoder_parameters);
+        codec->configure(*decoder_parameters);
         decoded_pts.clear();
         decoded_seen.clear();
         ++total_resets;
@@ -276,20 +283,20 @@ EMSCRIPTEN_KEEPALIVE int mpds_wasm_reset_decoder() {
     }
 }
 
-EMSCRIPTEN_KEEPALIVE int mpds_wasm_reconfigure(const std::uint8_t* avcc, int size, int width,
-                                               int height) {
+EMSCRIPTEN_KEEPALIVE int mpds_wasm_reconfigure(const std::uint8_t* avcc, int size,
+                                               const char* codec_string, int width, int height) {
     try {
-        if (!codec || !avcc || size < 7 || width <= 0 || height <= 0)
+        if (!codec || !avcc || size < 7 || !codec_string || !*codec_string || width <= 0 ||
+            height <= 0)
             throw std::invalid_argument("invalid decoder reconfiguration");
-        const mpds::av::CodecParameters updated{mpds::av::CodecId::H264,
-                                                {avcc, avcc + size},
-                                                mpds::av::BitstreamFormat::LengthPrefixedNAL,
-                                                static_cast<std::uint32_t>(width),
-                                                static_cast<std::uint32_t>(height)};
-        if (decoder_parameters && updated.extradata == decoder_parameters->extradata)
+        const mpds::av::VideoDecoderConfig updated{codec_string,
+                                                   {avcc, avcc + size},
+                                                   static_cast<std::uint32_t>(width),
+                                                   static_cast<std::uint32_t>(height)};
+        if (decoder_parameters && updated.codec_privdata == decoder_parameters->codec_privdata)
             throw std::runtime_error("test reconfiguration did not change codec parameters");
         codec->reset();
-        codec->configure_input(updated);
+        codec->configure(updated);
         decoder_parameters = updated;
         expected_width = static_cast<std::uint32_t>(width);
         expected_height = static_cast<std::uint32_t>(height);
@@ -307,7 +314,9 @@ EMSCRIPTEN_KEEPALIVE int mpds_wasm_reconfigure(const std::uint8_t* avcc, int siz
 // callback before reconstructing the codec; never assume synchronous failure.
 EMSCRIPTEN_KEEPALIVE int mpds_wasm_submit_malformed_avc() {
     try {
-        if (!codec || !decoder_parameters || decoder_parameters->codec != mpds::av::CodecId::H264)
+        if (!codec || !decoder_parameters ||
+            !(decoder_parameters->codec_id.starts_with("avc1.") ||
+              decoder_parameters->codec_id.starts_with("avc3.")))
             throw std::logic_error("malformed AVC test requires configured H.264 decoder");
         codec->submit(
             {{0, 0, 0, 50, 0x65}, mpds::utils::Fraction(97, 25), std::nullopt, std::nullopt, true});
@@ -384,9 +393,9 @@ EMSCRIPTEN_KEEPALIVE int mpds_wasm_encoder_submit_image(const std::uint8_t* data
                                                         int pts_us, int key) {
     try {
         if (!encoder || !data || size != 64 * 64 * 3 / 2)
-            throw std::invalid_argument("typed encoder requires 64x64 I420 Image");
+            throw std::invalid_argument("typed encoder fixture requires 64x64 input reference");
         mpds::test::MediaBuffer input;
-        input.image = mpds::av::image_from_i420(64, 64, mpds::av::Bytes(data, data + size));
+        input.image = mpds::test::image_from_luma(64, 64, mpds::av::Bytes(data, data + size));
         input.pts = mpds::utils::Fraction(pts_us, 1'000'000);
         input.keyframe = key != 0;
         encoder->submit(std::move(input));
@@ -424,7 +433,8 @@ EMSCRIPTEN_KEEPALIVE int mpds_wasm_encoder_drain() {
             last_encoded_dts = *packet->dts;
             encoded_packets.push_back(std::move(*packet));
         }
-        encoded_parameters = encoder->output_parameters();
+        if (encoder->decoder_config_updates() != 0)
+            encoded_parameters = encoder->output_config();
         return static_cast<int>(encoded_packets.size());
     } catch (const std::exception& e) {
         return fail("encoder drain", e);
@@ -435,8 +445,8 @@ EMSCRIPTEN_KEEPALIVE int mpds_wasm_encoder_reconfigure(int bitrate) {
     try {
         if (!encoder || bitrate <= 0)
             throw std::logic_error("encoder reconfiguration requires an active encoder");
-        encoder->reconfigure_encoder({"avc1.4d001f", 64, 64,
-                                      static_cast<std::uint64_t>(bitrate), 25.0});
+        encoder->reconfigure_encoder(
+            {"avc1.4d001f", 64, 64, static_cast<std::uint64_t>(bitrate), 25.0});
         return 0;
     } catch (const std::exception& e) {
         return fail("encoder reconfigure", e);
@@ -461,11 +471,15 @@ EMSCRIPTEN_KEEPALIVE int mpds_wasm_encoder_drained() {
 }
 
 EMSCRIPTEN_KEEPALIVE int mpds_wasm_encoder_avcc_size() {
-    return encoded_parameters ? static_cast<int>(encoded_parameters->extradata.size()) : 0;
+    return encoded_parameters ? static_cast<int>(encoded_parameters->codec_privdata.size()) : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE const char* mpds_wasm_encoder_codec_string() {
+    return encoded_parameters ? encoded_parameters->codec_id.c_str() : nullptr;
 }
 
 EMSCRIPTEN_KEEPALIVE const std::uint8_t* mpds_wasm_encoder_avcc_ptr() {
-    return encoded_parameters ? encoded_parameters->extradata.data() : nullptr;
+    return encoded_parameters ? encoded_parameters->codec_privdata.data() : nullptr;
 }
 
 EMSCRIPTEN_KEEPALIVE int mpds_wasm_encoder_packet_size(int index) {

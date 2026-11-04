@@ -24,13 +24,17 @@ Packet.decode_timestamp preserves native/container DTS as an explicit
 extension. The encoder emits VideoSample with optional config followed by
 optional packet; configuration takes effect before the associated packet.
 
-Dataset factories take direction-specific codec factories; encoder factories
-return configured encoders. Dataset forwards VideoSample values to decoders,
+Dataset uses the single V2 DatasetSpec schema. Create/open take per-column
+runtime backend selectors and use `make_video_encoder()` /
+`make_video_decoder()`, which return unconfigured codecs with no generic
+forwarding façade. Only the backend chooses codec defaults and negotiates
+stream metadata. Dataset forwards VideoSample values to decoders,
 including the effective configuration from persisted stream descriptions.
-Video feature values are Images; opaque data values are Bytes.
+Video column values are Images; nonvideo values are currently unsupported.
 Whole-row key/type/clock validation precedes submission; failures after side
 effects fail the writer closed. Missing encoder metadata or mid-track decoder
-configuration changes fail closed. Metadata-free MP4s are rejected by open.
+configuration changes fail closed. Files without a valid V2 DatasetSpec,
+including V1 files, are rejected by open; there is no compatibility parser.
 
 ## Reason and implementation boundaries
 
@@ -61,7 +65,9 @@ The real-platform cases are not substitutes for hardware validation.
 
 ## Migration
 
-- Include `codecs/gstreamer.hpp` or `codecs/webcodecs.hpp` for backend selection.
+- Include `codecs/av_codec.hpp` for `make_video_encoder()` and
+  `make_video_decoder()`. Include the concrete backend headers only for
+  their advanced options or direct backend construction.
 - Supply a serial asynchronous schedule to the backend factory; configure
   the encoder before encoding. Decoder configuration arrives in VideoSample.
 - Replace submit/drain/finish with decode/encode, `try_receive()`,
@@ -74,10 +80,10 @@ The real-platform cases are not substitutes for hardware validation.
 - Construct Dataset with create/open and metadata, without MP4/track injection.
 - Construct a fresh codec after an asynchronous error; Closed cannot reset.
 
-`examples/video_codec.cpp` demonstrates public native encode/decode, metadata,
-B-frame output, async flush and retained frame ownership. `hello_world.cpp`
-remains the data-only first-run example. No JS/Python binding implementation is
-introduced; existing deferred drafts still require migration when resumed.
+Native encode/decode, metadata, B-frame output, async flush and retained frame
+ownership are covered by the codec tests. Dataset usage is demonstrated by the
+two-column `workspaces/cpp_dataset.ipynb` notebook. Older standalone C++
+examples were removed to avoid maintaining duplicate demonstrations.
 
 ## Validation
 
@@ -135,16 +141,17 @@ H.264 with configured bitrate/framerate; broader encoder families are deferred.
 Advanced decoder profile compatibility and hardware key requests need more
 platform coverage. GPU-resident interop remains unverified.
 
-Synchronous Dataset::create still waits on initialization and must not run on
-its own dispatcher/event-loop thread. Browser async create/open, transactional
-filesystem creation, concurrent read/write, data-codec registration and MP4
-sample-description renegotiation remain open. The pre-existing GPAC submodule
-change remains separate.
+Dataset create/open now return awaitable Tasks, without internal `.get()` or
+public encoder/decoder factories; native and browser tests verify serial
+executor composition. Underlying GPAC/FileIO operations remain synchronous
+when dispatched. Transactional filesystem creation, concurrent read/write,
+data-codec registration and MP4 sample-description renegotiation remain open.
+The pre-existing GPAC submodule change remains separate.
 
 ## Next
 
 Verify advanced profiles and GPU/resource lifetime on actual supported devices.
-Browser async creation, bounded backpressure and data-codec design remain open.
+Bounded backpressure and data-codec design remain open.
 
 ## Packet-path cleanup and API audit (31 October 2026)
 
@@ -157,7 +164,7 @@ implementation and explicit-format container read overload. GStreamer
 `configure_input` installs the requested codec_data and rejects incompatible
 stream formats instead of returning a second format for adaptation. The
 GStreamer's private decoder configuration function returns void; WebCodecs uses
-the supplied `avcC` `description` and length-prefixed AVC packets directly,
+the supplied `avcC` `codec_privdata` and length-prefixed AVC packets directly,
 without JavaScript `mp4ToAnnexB` or SPS/PPS injection. Encoder chunks and
 metadata remain typed. MP4 writes reject incompatible packet descriptions
 instead of silently converting bytes. This changes behavior for callers that
@@ -178,9 +185,11 @@ NVDEC, and V4L2 paths were not retested.
 **Complexity:** The cleanup removes 222 net production source/header lines
 (`src/` and `include/`), with no replacement bitstream adapter. All
 occurrences of `convert_codec_packet`, `parseAvcC` and `mp4ToAnnexB`
-are gone from production and fixture code. The remaining
-`CodecParameters` description is required by the native container and
-backend caps, not a conversion contract.
+are gone from production and fixture code. The follow-up configuration
+cleanup also removes `CodecParameters`, `CodecId`, `BitstreamFormat` and their
+conversion source entirely. `VideoDecoderConfig` is now the only codec
+configuration contract; MP4-native sample-entry identity, object type and
+configuration bytes remain in `TrackInfo`.
 
 **Post-change local CPU benchmark:** TorchCodec 0.9.0 and MPDS, four decoder
 threads, same 64x64 H.264 inputs/indices, median of three runs:
@@ -228,19 +237,20 @@ GStreamer passes under `G_DEBUG=fatal-criticals`. No hardware or matched
 performance benchmark was run. Simplifying the remaining command pump is a
 separate increment.
 
-GStreamer and WebCodecs receive `VideoDecoderConfig` directly. MP4 sample
-descriptions still use `CodecParameters`
-at the container boundary; their conversion helpers live in
-`av_common/bitstream.cpp` rather than `mp4.cpp`. MP4 data-track configuration
-is a separate container concern, not a reason to expose `CodecParameters` to
-codecs. `add_data_track(timescale, track_id)` immediately installs the `mett`
+GStreamer and WebCodecs receive `VideoDecoderConfig` directly. MP4 also
+exposes `VideoDecoderConfig` directly through `video_config()`; it derives the
+RFC 6381 codec string with GPAC's
+`gf_media_get_rfc_6381_codec_name()` and caches it for the active sample
+description. No shared codec-parameter or bitstream-format conversion layer
+remains. GStreamer owns its caps and packet-framing mapping. MP4 data-track
+configuration is a separate container concern. `add_data_track(timescale, track_id)` immediately installs the `mett`
 sample description; `add_video_track(timescale, track_id)` reserves its stable
 track index and `write_video_sample(track, VideoSample)` installs a configuration
 when provided, then writes the optional packet. Indexed `read_video_sample` provides
 the configuration on the first read or after a jump. The generic
 `MediaKind`/`reserve_track`/`configure_track`
 entry points and convenience video-track overload are gone;
-`CodecId::Data` and Dataset's synthetic codec-configuration call were removed.
+the former `CodecId` and Dataset's synthetic codec-configuration call were removed.
 Dataset's external API and row behavior are unchanged.
 
 The major local x86-64 seek bottlenecks from the separate performance report

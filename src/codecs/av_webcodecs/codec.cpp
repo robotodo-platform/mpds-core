@@ -1,9 +1,9 @@
 #include "../../utils/async_event.hpp"
 #include "mpds/codecs/av_codec.hpp"
-#include "mpds/codecs/utils.hpp"
 #include "mpds/codecs/webcodecs.hpp"
 
 #ifdef __EMSCRIPTEN__
+#include "image.hpp"
 #include "decode_order_clock.hpp"
 #include <algorithm>
 #include <atomic>
@@ -14,31 +14,60 @@
 #include <functional>
 #include <limits>
 #include <mutex>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <variant>
 
 namespace mpds::av {
-struct EncoderInput { VideoFrame frame; VideoEncoderEncodeOptions options; };
+using detail::WebCodecsImage;
+
+Tensor detail::WebCodecsImage::tensor() const {
+    const auto count = static_cast<std::size_t>(width_) * height_;
+    if (format_ == PixelFormat::RGB24) {
+        Bytes rgb(count * 3);
+        for (std::size_t i = 0; i < count; ++i)
+            std::copy_n(pixels_->data() + i * 4, 3, rgb.data() + i * 3);
+        return Tensor(Buffer::from_vector(std::move(rgb)), {kDLUInt, 8, 1},
+                      {height_, width_, 3});
+    }
+    if (format_ == PixelFormat::GRAY8) {
+        Bytes gray(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto* pixel = pixels_->data() + i * 4;
+            gray[i] = static_cast<std::uint8_t>(
+                (54u * pixel[0] + 183u * pixel[1] + 19u * pixel[2] + 128u) >> 8);
+        }
+        return Tensor(Buffer::from_vector(std::move(gray)), {kDLUInt, 8, 1},
+                      {height_, width_});
+    }
+    throw std::logic_error("tensor() supports RGB24 and GRAY8 only");
+}
+
+struct EncoderInput {
+    VideoFrame frame;
+    VideoEncoderEncodeOptions options;
+};
 
 namespace {
 
-template <class Output>
-using CodecOutput = std::variant<Output, VideoDecoderConfig>;
+template <class Output> using CodecOutput = std::variant<Output, VideoDecoderConfig>;
 
-template <class Input, class Output>
-struct WebCodecsHost {
+template <class Input, class Output> struct WebCodecsHost {
     std::function<void(const Input&, std::function<void(CodecOutput<Output>)>)> submit;
     std::function<void(std::function<void()>)> flush;
     std::function<void(const VideoDecoderConfig&)> configure_input;
     std::function<void(std::function<void(std::string)>)> on_error;
 };
 
-template <class Input, class Output>
-class WebCodecsCodecBackend final {
+template <class Input, class Output> class WebCodecsCodecBackend final {
   public:
-    struct Result { Output buffer; std::optional<VideoDecoderConfig> parameters; };
+    struct Result {
+        Output buffer;
+        std::optional<VideoDecoderConfig> parameters;
+    };
+
   public:
     explicit WebCodecsCodecBackend(WebCodecsHost<Input, Output> host) : host_(std::move(host)) {
         if (!host_.submit || !host_.flush)
@@ -165,26 +194,34 @@ class WebCodecsCodecBackend final {
     void set_activity(std::shared_ptr<utils::AsyncEvent> event) {
         *external_link_ = std::move(event);
     }
+
     void interrupt() {
         failed_ = true;
         activity_->signal();
         if (auto event = external_link_->lock())
             event->signal();
     }
+
     bool has_output() const {
         check_failed();
         std::lock_guard lock(state_->mutex);
         return !state_->outputs.empty();
     }
-    std::uint64_t activity_version() const { return activity_->version(); }
+
+    std::uint64_t activity_version() const {
+        return activity_->version();
+    }
+
     auto wait_for_activity(std::uint64_t observed, const utils::Schedule& schedule) {
         return activity_->wait(observed, schedule);
     }
+
     bool finished() const {
         check_failed();
         std::lock_guard lock(state_->mutex);
         return finishing_ && state_->flushed;
     }
+
     void resume() {
         check_failed();
         finishing_ = false;
@@ -247,13 +284,13 @@ EM_JS(void, wc_destroy, (unsigned id), {
 });
 EM_JS(int, wc_encoder_create,
       (unsigned id, unsigned width, unsigned height, unsigned bitrate, double framerate,
-       unsigned keyframe_interval, const char* codec),
+       int has_framerate, unsigned keyframe_interval, const char* codec),
       {
     if (!Module.mpdsWebCodecs?.createEncoder)
         return 0;
     try {
-        Module.mpdsWebCodecs.createEncoder(id, width, height, bitrate, framerate, keyframe_interval,
-                                           UTF8ToString(codec));
+        Module.mpdsWebCodecs.createEncoder(id, width, height, bitrate, framerate, !!has_framerate,
+                                           keyframe_interval, UTF8ToString(codec));
         return 1;
     } catch (e) {
         console.error(e);
@@ -271,7 +308,9 @@ EM_JS(int, wc_encoder_submit, (unsigned id, const void* data, int size, double t
           }
       });
 
-struct BrowserDecoder {
+class BrowserDecoder {
+  public:
+    PixelFormat output_pixel_format = PixelFormat::RGB;
     unsigned id = 0;
     std::unordered_map<std::int64_t, utils::Fraction> submitted;
     std::function<void(CodecOutput<VideoFrame>)> emit;
@@ -288,12 +327,14 @@ struct BrowserDecoder {
 
 struct BrowserH264EncoderConfig {
     std::uint32_t width = 0, height = 0, bitrate = 1'000'000;
-    double framerate = 30;
+    std::optional<double> framerate;
     std::uint32_t keyframe_interval = 30;
-    std::string codec;
+    std::string codec_id;
+    std::string requested_codec;
 };
 
-struct BrowserEncoder {
+class BrowserEncoder {
+  public:
     unsigned id = 0;
     BrowserH264EncoderConfig config;
     std::unordered_map<std::int64_t, utils::Fraction> submitted;
@@ -350,115 +391,34 @@ std::int64_t to_microseconds(utils::Fraction timestamp) {
     return static_cast<std::int64_t>(rounded);
 }
 
-enum class BrowserPixelFormat : int { I420 = 0, NV12 = 1, BGRX = 2 };
-enum class ColorMatrix { Unspecified, RGB, BT601, BT709, BT2020 };
-enum class ColorRange { Unspecified, Full, Limited };
-
-// Browser output layouts are copied byte-for-byte by the JS host. All
-// representation and color conversion takes place in the C++ codec domain.
-Bytes browser_frame_to_i420(const std::uint8_t* bytes, int size, int width, int height, int format,
-                            ColorMatrix matrix, ColorRange range) {
-    const auto w = static_cast<std::size_t>(width);
-    const auto h = static_cast<std::size_t>(height);
-    const auto cw = (w + 1) / 2, ch = (h + 1) / 2;
-    const auto luma = w * h, chroma = cw * ch;
-    const auto yuv_size = luma + 2 * chroma;
-    const auto native_size = format == 2 ? luma * 4 : yuv_size;
-    if (!bytes || size < 0 || native_size != static_cast<std::size_t>(size))
-        throw std::invalid_argument("invalid WebCodecs decoded pixel layout/size");
-    if (format == static_cast<int>(BrowserPixelFormat::I420))
-        return Bytes(bytes, bytes + size);
-    Bytes result(yuv_size);
-    if (format == static_cast<int>(BrowserPixelFormat::NV12)) {
-        std::copy_n(bytes, luma, result.data());
-        for (std::size_t i = 0; i < chroma; ++i) {
-            result[luma + i] = bytes[luma + i * 2];
-            result[luma + chroma + i] = bytes[luma + i * 2 + 1];
-        }
-        return result;
-    }
-    if (format != static_cast<int>(BrowserPixelFormat::BGRX))
-        throw std::invalid_argument("unsupported browser native pixel format");
-    if (range == ColorRange::Unspecified ||
-        (matrix != ColorMatrix::BT601 && matrix != ColorMatrix::BT709))
-        throw std::invalid_argument("BGRX conversion requires known BT601/BT709 matrix and range");
-    const auto kr = matrix == ColorMatrix::BT709 ? 0.2126 : 0.299;
-    const auto kb = matrix == ColorMatrix::BT709 ? 0.0722 : 0.114;
-    const auto kg = 1.0 - kr - kb;
-    const bool full = range == ColorRange::Full;
-    std::vector<double> u(chroma), v(chroma);
-    std::vector<unsigned> count(chroma);
-    for (std::size_t y = 0; y < h; ++y) {
-        for (std::size_t x = 0; x < w; ++x) {
-            const auto i = (y * w + x) * 4;
-            const auto b = bytes[i], g = bytes[i + 1], r = bytes[i + 2];
-            const auto brightness = kr * r + kg * g + kb * b;
-            const auto cell = (y / 2) * cw + (x / 2);
-            result[y * w + x] = static_cast<std::uint8_t>(std::clamp(
-                std::round(full ? brightness : 16 + brightness * (219.0 / 255.0)), 0.0, 255.0));
-            u[cell] += (b - brightness) / (2 * (1 - kb));
-            v[cell] += (r - brightness) / (2 * (1 - kr));
-            ++count[cell];
-        }
-    }
-    const auto scale = full ? 1.0 : 224.0 / 255.0;
-    for (std::size_t i = 0; i < chroma; ++i) {
-        result[luma + i] = static_cast<std::uint8_t>(
-            std::clamp(std::round(128 + scale * u[i] / count[i]), 0.0, 255.0));
-        result[luma + chroma + i] = static_cast<std::uint8_t>(
-            std::clamp(std::round(128 + scale * v[i] / count[i]), 0.0, 255.0));
-    }
-    return result;
-}
-
 } // namespace
 
 extern "C" {
 EMSCRIPTEN_KEEPALIVE void mpds_wc_decoded(unsigned id, const std::uint8_t* bytes, int size,
-                                          double timestamp, int width, int height, int format,
-                                          int primaries, int transfer, int matrix, int range) {
+                                          double timestamp, int width, int height) {
     auto state = lookup(id);
     if (!state)
         return;
     try {
-        if (size < 0 || !std::isfinite(timestamp) || std::trunc(timestamp) != timestamp ||
+        if (!std::isfinite(timestamp) || std::trunc(timestamp) != timestamp ||
             std::abs(timestamp) > 9'007'199'254'740'991.0 || width <= 0 || height <= 0)
             throw std::runtime_error("invalid WebCodecs decoded frame");
-        if (primaries < 0 || primaries > 3 || transfer < 0 || transfer > 5 || matrix < 0 ||
-            matrix > 4 || range < 0 || range > 2)
-            throw std::invalid_argument("invalid browser color metadata");
-        const auto w = static_cast<std::uint64_t>(width);
-        const auto h = static_cast<std::uint64_t>(height);
-        const auto native_size = format == static_cast<int>(BrowserPixelFormat::BGRX)
-                                     ? w * h * 4
-                                     : w * h + 2 * ((w + 1) / 2) * ((h + 1) / 2);
-        if (!bytes || native_size > INT32_MAX || native_size != static_cast<std::uint64_t>(size) ||
-            format < 0 || format > static_cast<int>(BrowserPixelFormat::BGRX))
-            throw std::invalid_argument("invalid native browser frame payload");
-        const auto native_matrix = static_cast<ColorMatrix>(matrix);
-        const auto native_range = static_cast<ColorRange>(range);
-        if (format == static_cast<int>(BrowserPixelFormat::BGRX) &&
-            (native_range == ColorRange::Unspecified ||
-             (native_matrix != ColorMatrix::BT601 && native_matrix != ColorMatrix::BT709)))
-            throw std::invalid_argument("BGRX conversion requires known matrix and range");
+        const auto expected = static_cast<std::uint64_t>(width) * height * 4;
+        if (!bytes || size < 0 || expected > INT32_MAX ||
+            expected != static_cast<std::uint64_t>(size))
+            throw std::invalid_argument("invalid browser RGBA frame payload");
         const auto time = static_cast<std::int64_t>(timestamp);
         const auto it = state->submitted.find(time);
         if (it == state->submitted.end())
             throw std::runtime_error("decoded picture timestamp has no matching MPDS input");
-        auto pts = it->second; // retain exact rational timestamp, not rounded microseconds
+        auto pts = it->second;
         state->submitted.erase(it);
         if (state->emit) {
             auto owned = std::make_shared<Bytes>(bytes, bytes + size);
-            state->emit(VideoFrame(
-                [owned, width, height, format, native_matrix, native_range] {
-                    auto pixels = browser_frame_to_i420(
-                        owned->data(), static_cast<int>(owned->size()), width, height, format,
-                        native_matrix, native_range);
-                    return image_from_i420(static_cast<std::uint32_t>(width),
-                                           static_cast<std::uint32_t>(height),
-                                           std::move(pixels));
-                },
-                static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height), pts));
+            state->emit(VideoFrame{std::make_shared<WebCodecsImage>(std::move(owned), width, height,
+                                                                    state->output_pixel_format),
+                                   pts,
+                                   {}});
         }
     } catch (const std::exception& e) {
         state->error(e.what());
@@ -487,8 +447,7 @@ EMSCRIPTEN_KEEPALIVE void mpds_wc_encoded_config(unsigned id, const std::uint8_t
     try {
         if (!avcc || size < 7 || avcc[0] != 1)
             throw std::runtime_error("WebCodecs encoder did not return valid avcC");
-        // WebCodecs publishes the decoder configuration alongside encoded chunks.
-        state->configured = true;
+        // WebCodecs publishes the actual profile/level alongside encoded chunks.
         if (state->emit) {
             constexpr char hex[] = "0123456789abcdef";
             std::string codec = "avc1.";
@@ -496,9 +455,13 @@ EMSCRIPTEN_KEEPALIVE void mpds_wc_encoded_config(unsigned id, const std::uint8_t
                 codec.push_back(hex[avcc[i] >> 4]);
                 codec.push_back(hex[avcc[i] & 15]);
             }
+            if (!state->config.requested_codec.empty() && codec != state->config.requested_codec)
+                throw std::runtime_error("WebCodecs encoder did not satisfy requested codec " +
+                                         state->config.requested_codec + "; produced " + codec);
             state->emit(VideoDecoderConfig{std::move(codec), Bytes(avcc, avcc + size),
                                            state->config.width, state->config.height});
         }
+        state->configured = true;
     } catch (const std::exception& e) {
         state->error(e.what());
     }
@@ -523,10 +486,8 @@ EMSCRIPTEN_KEEPALIVE void mpds_wc_encoded(unsigned id, const std::uint8_t* bytes
         const auto dts = state->decoding_clock.next_dts();
         state->submitted.erase(it);
         if (state->emit)
-            state->emit(
-                Packet{Bytes(bytes, bytes + size), pts, std::nullopt,
-                                  key ? PacketType::Key : PacketType::Delta,
-                                  dts});
+            state->emit(Packet{Bytes(bytes, bytes + size), pts, std::nullopt,
+                               key ? PacketType::Key : PacketType::Delta, dts});
     } catch (const std::exception& e) {
         state->error(e.what());
     }
@@ -551,8 +512,10 @@ EMSCRIPTEN_KEEPALIVE void mpds_wc_encoder_flushed(unsigned id) {
 }
 }
 
-static std::shared_ptr<WebCodecsCodecBackend<Packet, VideoFrame>> make_browser_decoder_session() {
+static std::shared_ptr<WebCodecsCodecBackend<Packet, VideoFrame>>
+make_browser_decoder_session(PixelFormat mode) {
     auto state = std::make_shared<BrowserDecoder>();
+    state->output_pixel_format = mode;
     state->id = next_id.fetch_add(1);
     if (!wc_create(state->id))
         throw std::runtime_error(
@@ -561,15 +524,14 @@ static std::shared_ptr<WebCodecsCodecBackend<Packet, VideoFrame>> make_browser_d
 
     WebCodecsHost<Packet, VideoFrame> host;
     host.configure_input = [state](const VideoDecoderConfig& input) {
-        if (input.description.size() > INT32_MAX)
+        if (input.codec_privdata.size() > INT32_MAX)
             throw std::overflow_error("WebCodecs decoder configuration is too large");
-        if (!wc_configure(state->id, input.codec.c_str(), input.description.data(),
-                          static_cast<int>(input.description.size()), input.coded_width,
+        if (!wc_configure(state->id, input.codec_id.c_str(), input.codec_privdata.data(),
+                          static_cast<int>(input.codec_privdata.size()), input.coded_width,
                           input.coded_height))
             throw std::runtime_error("WebCodecs VideoDecoder.configure failed");
     };
-    host.submit = [state](const Packet& input,
-                          std::function<void(CodecOutput<VideoFrame>)> emit) {
+    host.submit = [state](const Packet& input, std::function<void(CodecOutput<VideoFrame>)> emit) {
         if (input.data.size() > INT32_MAX)
             throw std::overflow_error("WebCodecs encoded frame is too large");
         const auto timestamp = to_microseconds(input.timestamp);
@@ -596,14 +558,15 @@ static std::shared_ptr<WebCodecsCodecBackend<Packet, VideoFrame>> make_browser_d
 
 static std::shared_ptr<WebCodecsCodecBackend<EncoderInput, Packet>>
 make_browser_encoder_session(BrowserH264EncoderConfig config) {
-    if (!config.width || !config.height || !config.bitrate || !config.framerate ||
-        !config.keyframe_interval || config.width > 16'384 || config.height > 16'384)
+    if (!config.width || !config.height || !config.bitrate || !config.keyframe_interval ||
+        config.width > 16'384 || config.height > 16'384)
         throw std::invalid_argument("invalid browser H.264 encoder dimensions or bitrate");
     auto state = std::make_shared<BrowserEncoder>();
     state->id = next_id.fetch_add(1);
     state->config = config;
-    if (!wc_encoder_create(state->id, config.width, config.height, config.bitrate, config.framerate,
-                           config.keyframe_interval, config.codec.c_str()))
+    if (!wc_encoder_create(state->id, config.width, config.height, config.bitrate,
+                           config.framerate.value_or(0.0), config.framerate.has_value(),
+                           config.keyframe_interval, config.codec_id.c_str()))
         throw std::runtime_error("browser VideoEncoder unavailable or configure failed");
     encoder_registry.emplace(state->id, state);
 
@@ -611,15 +574,41 @@ make_browser_encoder_session(BrowserH264EncoderConfig config) {
     host.submit = [state](const EncoderInput& input,
                           std::function<void(CodecOutput<Packet>)> emit) {
         const auto width = state->config.width, height = state->config.height;
-        const auto length = static_cast<std::uint64_t>(width) * height +
-                            2 * static_cast<std::uint64_t>((width + 1) / 2) * ((height + 1) / 2);
+        const auto length = static_cast<std::uint64_t>(width) * height * 4;
         if (length > INT32_MAX)
             throw std::invalid_argument("browser H.264 encoder frame exceeds byte limit");
-        if (input.frame.width() != width || input.frame.height() != height)
+        if (!input.frame.image || input.frame.image->width() != width ||
+            input.frame.image->height() != height)
             throw std::invalid_argument("raw frame dimensions do not match encoder");
-        Bytes packed = pack_i420(input.frame.image());
-        if (packed.size() != length)
-            throw std::invalid_argument("browser H.264 encoder expects packed I420 frame bytes");
+        const bool rgb = input.frame.image->pixel_format() == PixelFormat::RGB;
+        Bytes packed;
+        std::span<const std::uint8_t> rgba;
+        if (const auto* native = dynamic_cast<const WebCodecsImage*>(input.frame.image.get());
+            native && rgb) {
+            rgba = native->rgba_bytes();
+        } else {
+            const auto count = static_cast<std::size_t>(width) * height;
+            const auto* cpu = dynamic_cast<const mpds::TensorImage*>(input.frame.image.get());
+            if (!cpu)
+                throw std::invalid_argument(
+                    "WebCodecs encoder requires a CPU Image or a native WebCodecs frame");
+            const auto* source = cpu->buffer().data();
+            const auto stride = cpu->row_stride();
+            const auto channels = rgb ? 3u : 1u;
+            packed.resize(count * 4);
+            for (std::size_t i = 0; i < count; ++i) {
+                auto* pixel = packed.data() + 4 * i;
+                const auto* input_pixel = source + (i / width) * stride + (i % width) * channels;
+                if (rgb)
+                    std::copy_n(input_pixel, 3, pixel);
+                else
+                    pixel[0] = pixel[1] = pixel[2] = *input_pixel;
+                pixel[3] = 255;
+            }
+            rgba = packed;
+        }
+        if (rgba.size() != static_cast<std::size_t>(width) * height * 4)
+            throw std::invalid_argument("invalid WebCodecs RGBA input");
         const auto time = to_microseconds(input.frame.timestamp);
         if (state->last_input_pts && time <= *state->last_input_pts)
             throw std::invalid_argument("browser H.264 encoder requires increasing PTS");
@@ -629,9 +618,9 @@ make_browser_encoder_session(BrowserH264EncoderConfig config) {
         state->decoding_clock.submit(input.frame.timestamp);
         state->emit = std::move(emit);
         // The explicit key-frame request supplements the backend GOP policy.
-        const auto keyframe =
-            input.options.key_frame || state->frames_submitted % state->config.keyframe_interval == 0;
-        if (!wc_encoder_submit(state->id, packed.data(), static_cast<int>(packed.size()),
+        const auto keyframe = input.options.key_frame ||
+                              state->frames_submitted % state->config.keyframe_interval == 0;
+        if (!wc_encoder_submit(state->id, rgba.data(), static_cast<int>(rgba.size()),
                                static_cast<double>(time), keyframe)) {
             state->submitted.erase(it);
             throw std::runtime_error("browser VideoEncoder.encode failed");
@@ -657,18 +646,30 @@ using DecoderSession = WebCodecsCodecBackend<Packet, VideoFrame>;
 using EncoderSession = WebCodecsCodecBackend<EncoderInput, Packet>;
 
 BrowserH264EncoderConfig browser_config(const VideoEncoderConfig& config,
-                                       WebCodecsEncoderOptions options) {
-    if (!config.codec.starts_with("avc1.") || !config.width || !config.height)
+                                        WebCodecsEncoderOptions options) {
+    if (config.input_pixel_format != PixelFormat::RGB24 &&
+        config.input_pixel_format != PixelFormat::GRAY8)
+        throw std::invalid_argument("WebCodecs encoder only accepts RGB24 or GRAY8 images");
+    // WebCodecs requires a codec string when configuring the browser encoder.
+    // The default is backend-local; it is not a claim about negotiated output.
+    const std::string codec = config.codec_id.empty() ? "avc1.4d001f" : config.codec_id;
+    if (!codec.starts_with("avc1.") || !config.width || !config.height)
         throw std::invalid_argument("WebCodecs encoder requires valid H.264 dimensions");
     const auto bitrate = config.bitrate.value_or(1'000'000);
-    const auto rate = config.framerate.value_or(30);
-    if (!bitrate || bitrate > UINT32_MAX || !std::isfinite(rate) || rate <= 0)
+    if (!bitrate || bitrate > UINT32_MAX ||
+        (config.framerate && (!std::isfinite(*config.framerate) || *config.framerate <= 0)))
         throw std::invalid_argument("unsupported WebCodecs bitrate/framerate");
-    return {config.width, config.height, static_cast<std::uint32_t>(bitrate), rate,
-            options.key_frame_interval, config.codec};
+    return {config.width,
+            config.height,
+            static_cast<std::uint32_t>(bitrate),
+            config.framerate,
+            options.key_frame_interval,
+            codec,
+            config.codec_id};
 }
 
-struct FlushTicket {
+class FlushTicket {
+  public:
     std::shared_ptr<utils::AsyncEvent> event = std::make_shared<utils::AsyncEvent>();
     bool done = false;
     std::exception_ptr error;
@@ -693,7 +694,9 @@ utils::Task<void> wait_ticket(std::shared_ptr<FlushTicket> ticket, utils::Schedu
 // The browser owns decoding and callback scheduling. Submissions are placed
 // on the supplied serial dispatcher (not another codec worker) so native
 // errors surface asynchronously and configure/packet/flush stay ordered.
-struct DecoderState {
+class DecoderState {
+  public:
+    PixelFormat output_pixel_format = PixelFormat::RGB;
     std::shared_ptr<DecoderSession> session;
     std::shared_ptr<utils::AsyncEvent> changed = std::make_shared<utils::AsyncEvent>();
     std::exception_ptr error;
@@ -715,14 +718,23 @@ struct DecoderState {
 
 class BrowserVideoDecoder final : public VideoDecoder {
   public:
-    explicit BrowserVideoDecoder(utils::Schedule init)
+    explicit BrowserVideoDecoder(utils::Schedule init, WebCodecsDecoderOptions)
         : schedule_(std::move(init)), state_(std::make_shared<DecoderState>()) {
         if (!schedule_)
             throw std::invalid_argument("WebCodecs decoder requires a serial schedule");
     }
-    ~BrowserVideoDecoder() override { close(); }
-    CodecState state() const noexcept override { return state_->state; }
-    std::size_t decode_queue_size() const noexcept override { return state_->queued; }
+
+    ~BrowserVideoDecoder() override {
+        close();
+    }
+
+    CodecState state() const noexcept override {
+        return state_->state;
+    }
+
+    std::size_t decode_queue_size() const noexcept override {
+        return state_->queued;
+    }
 
     void decode(VideoSample sample) override {
         auto s = state_;
@@ -734,7 +746,7 @@ class BrowserVideoDecoder final : public VideoDecoder {
             throw std::invalid_argument("empty video sample");
         if (sample.config) {
             if (!s->session) {
-                s->session = make_browser_decoder_session();
+                s->session = make_browser_decoder_session(s->output_pixel_format);
                 s->session->set_activity(s->changed);
             }
             s->state = CodecState::Configured;
@@ -765,8 +777,8 @@ class BrowserVideoDecoder final : public VideoDecoder {
                     --s->queued;
                 }
             } catch (const std::exception& e) {
-                s->fail(std::make_exception_ptr(std::runtime_error(
-                    std::string("WebCodecs: ") + e.what())));
+                s->fail(std::make_exception_ptr(
+                    std::runtime_error(std::string("WebCodecs: ") + e.what())));
             } catch (...) {
                 s->fail(std::current_exception());
             }
@@ -822,15 +834,14 @@ class BrowserVideoDecoder final : public VideoDecoder {
             try {
                 session->finish();
             } catch (const std::exception& e) {
-                s->fail(std::make_exception_ptr(std::runtime_error(
-                    std::string("WebCodecs: ") + e.what())));
+                s->fail(std::make_exception_ptr(
+                    std::runtime_error(std::string("WebCodecs: ") + e.what())));
             } catch (...) {
                 s->fail(std::current_exception());
             }
             s->changed->signal();
         });
-        return finish_session(std::move(s), std::move(session),
-                              std::move(schedule), generation);
+        return finish_session(std::move(s), std::move(session), std::move(schedule), generation);
     }
 
     void reset() override {
@@ -849,6 +860,7 @@ class BrowserVideoDecoder final : public VideoDecoder {
         s->idle = false;
         s->changed->signal();
     }
+
     void close() noexcept override {
         auto s = state_;
         if (s->state == CodecState::Closed)
@@ -860,17 +872,25 @@ class BrowserVideoDecoder final : public VideoDecoder {
         s->state = CodecState::Closed;
         s->changed->signal();
     }
+
     void set_output_timestamp_threshold(std::optional<utils::Fraction> value) override {
         if (state_->state == CodecState::Closed)
             throw std::logic_error("decoder is closed");
         state_->threshold = value;
     }
 
+    void set_output_pixel_format(PixelFormat mode) override {
+        if (state_->state != CodecState::Unconfigured)
+            throw std::logic_error("decoder output pixel format must be selected before configure");
+        if (mode != PixelFormat::RGB24 && mode != PixelFormat::GRAY8)
+            throw std::invalid_argument("WebCodecs decoder only supports RGB24 or GRAY8 output");
+        state_->output_pixel_format = mode;
+    }
+
   private:
     static utils::Task<void> finish_session(std::shared_ptr<DecoderState> s,
                                             std::shared_ptr<DecoderSession> session,
-                                            utils::Schedule schedule,
-                                            std::uint64_t generation) {
+                                            utils::Schedule schedule, std::uint64_t generation) {
         while (s->generation == generation && !s->error && !session->finished()) {
             auto observed = session->activity_version();
             if (!session->finished())
@@ -884,6 +904,7 @@ class BrowserVideoDecoder final : public VideoDecoder {
         s->idle = true;
         s->changed->signal();
     }
+
     utils::Schedule schedule_;
     std::shared_ptr<DecoderState> state_;
 };
@@ -892,9 +913,9 @@ class BrowserVideoDecoder final : public VideoDecoder {
 // needed for the *boundary* between old and new VideoEncoder configurations:
 // wait for native flush before replacing the instance, then submit later frames.
 // The browser remains responsible for actual encode scheduling and B-frames.
-struct EncoderState {
-    using Command = std::variant<EncoderInput, VideoEncoderConfig,
-                                 std::shared_ptr<FlushTicket>>;
+class EncoderState {
+  public:
+    using Command = std::variant<EncoderInput, VideoEncoderConfig, std::shared_ptr<FlushTicket>>;
     utils::Schedule schedule;
     WebCodecsEncoderOptions options;
     std::shared_ptr<EncoderSession> session;
@@ -955,7 +976,8 @@ utils::Task<void> run_encoder(std::shared_ptr<EncoderState> s) {
                 if (s->session->finished()) {
                     s->drain();
                     if (s->change) {
-                        auto next = make_browser_encoder_session(browser_config(*s->change, s->options));
+                        auto next =
+                            make_browser_encoder_session(browser_config(*s->change, s->options));
                         next->set_activity(s->activity);
                         s->session = std::move(next);
                         s->new_epoch = true;
@@ -1005,9 +1027,18 @@ class BrowserVideoEncoder final : public VideoEncoder {
         if (!state_->schedule)
             throw std::invalid_argument("WebCodecs encoder requires a serial schedule");
     }
-    ~BrowserVideoEncoder() override { close(); }
-    CodecState state() const noexcept override { return state_->state; }
-    std::size_t encode_queue_size() const noexcept override { return state_->queued; }
+
+    ~BrowserVideoEncoder() override {
+        close();
+    }
+
+    CodecState state() const noexcept override {
+        return state_->state;
+    }
+
+    std::size_t encode_queue_size() const noexcept override {
+        return state_->queued;
+    }
 
     void configure(VideoEncoderConfig config) override {
         auto& s = *state_;
@@ -1033,7 +1064,9 @@ class BrowserVideoEncoder final : public VideoEncoder {
             std::rethrow_exception(s.error);
         if (s.state != CodecState::Configured)
             throw std::logic_error("encoder is not configured");
-        if (frame.width() != s.accepted.width || frame.height() != s.accepted.height)
+        if (!frame.image || frame.image->width() != s.accepted.width ||
+            frame.image->height() != s.accepted.height ||
+            frame.image->pixel_format() != s.accepted.input_pixel_format)
             throw std::invalid_argument("frame dimensions do not match encoder configuration");
         if (frame.duration && *frame.duration < utils::Fraction{})
             throw std::invalid_argument("negative frame duration");
@@ -1072,6 +1105,7 @@ class BrowserVideoEncoder final : public VideoEncoder {
         if (s->error)
             std::rethrow_exception(s->error);
     }
+
     utils::Task<void> flush() override {
         auto s = state_;
         if (s->error)
@@ -1083,6 +1117,7 @@ class BrowserVideoEncoder final : public VideoEncoder {
         s->activity->signal();
         return wait_ticket(ticket, s->schedule);
     }
+
     void reset() override {
         if (state_->state == CodecState::Closed)
             throw std::logic_error("encoder is closed");
@@ -1092,12 +1127,14 @@ class BrowserVideoEncoder final : public VideoEncoder {
         state_->schedule = schedule_;
         state_->options = options_;
     }
+
     void close() noexcept override {
         if (state_->state == CodecState::Closed)
             return;
         worker_.reset();
         state_->abort(std::make_exception_ptr(std::runtime_error("codec operation aborted")));
     }
+
   private:
     std::shared_ptr<EncoderState> state_;
     std::unique_ptr<utils::Task<void>> worker_;
@@ -1106,8 +1143,9 @@ class BrowserVideoEncoder final : public VideoEncoder {
 };
 } // namespace
 
-std::unique_ptr<VideoDecoder> make_webcodecs_decoder(utils::Schedule init) {
-    return std::make_unique<BrowserVideoDecoder>(std::move(init));
+std::unique_ptr<VideoDecoder> make_webcodecs_decoder(utils::Schedule init,
+                                                     WebCodecsDecoderOptions options) {
+    return std::make_unique<BrowserVideoDecoder>(std::move(init), options);
 }
 
 std::unique_ptr<VideoEncoder> make_webcodecs_encoder(utils::Schedule init,

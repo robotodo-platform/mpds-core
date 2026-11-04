@@ -11,7 +11,8 @@ class AsyncEvent : public std::enable_shared_from_this<AsyncEvent> {
         return version_;
     }
 
-    struct Waiter {
+    class Waiter {
+      public:
         std::shared_ptr<AsyncEvent> event;
         std::uint64_t observed;
         Schedule schedule;
@@ -75,7 +76,7 @@ class AsyncEvent : public std::enable_shared_from_this<AsyncEvent> {
     }
 
   private:
-    friend struct Waiter;
+    friend class Waiter;
     mutable std::mutex mutex_;
     std::uint64_t version_ = 0;
     std::shared_ptr<detail::Continuation> waiter_;

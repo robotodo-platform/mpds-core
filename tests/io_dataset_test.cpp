@@ -1,4 +1,4 @@
-#include "mpds/dataset.hpp"
+#include "dataset_test_support.hpp"
 #include "mpds/utils/io.hpp"
 
 #include <array>
@@ -9,26 +9,19 @@
 #include <string>
 #include <utility>
 
+using namespace mpds;
+using namespace mpds::test;
+
 namespace {
 
 template <typename Function> void rejects(Function&& action) {
     bool thrown = false;
-
     try {
         action();
     } catch (const std::exception&) {
         thrown = true;
     }
-
     assert(thrown);
-}
-
-mpds::Metadata schema() {
-    jsoncons::ojson document(jsoncons::json_object_arg);
-    document["features"]["message"]["type"] = "text/plain";
-    document["features"]["message"]["time_base"] = "1/1000";
-
-    return mpds::Metadata(std::move(document));
 }
 
 } // namespace
@@ -40,33 +33,37 @@ int main(int argc, char** argv) {
     const auto missing = output.parent_path() / "mpds-io-nonexistent.mp4";
     std::filesystem::remove(missing);
 
-    rejects([&] { (void)mpds::Dataset::open(missing); });
-    rejects([&] { (void)mpds::Dataset::open(std::shared_ptr<mpds::utils::FileIO>{}); });
-    rejects([&] { (void)mpds::Dataset::create(std::shared_ptr<mpds::utils::FileIO>{}, schema()); });
+    rejects([&] { Dataset::open(missing).get(); });
+    rejects([&] { Dataset::open(std::shared_ptr<utils::FileIO>{}).get(); });
+    rejects([&] {
+        Dataset::create(std::shared_ptr<utils::FileIO>{}, {.spec = video_schema({"video"})}).get();
+    });
 
     // User-provided FileIO is used unchanged, with no MP4Container exposure.
-    auto memory = std::make_shared<mpds::utils::MemoryFile>();
-    const mpds::Timestamp stamp(3, 1000);
-    const mpds::Bytes message{'H', 'e', 'l', 'l', 'o'};
+    auto memory = std::make_shared<utils::MemoryFile>();
+    const Timestamp stamp(3, 25);
 
     {
-        auto dataset = mpds::Dataset::create(memory, schema());
-        dataset->write(stamp, {{"message", message}}).get();
+        auto options = video_create_options();
+        options.columns["video"].timescale = 25;
+        options.spec = video_schema({"video"});
+        auto dataset = create_dataset(memory, std::move(options));
+        dataset->write(stamp, {{"video", video_frame(42)}}).get();
         dataset->close().get();
     }
 
     {
-        auto dataset = mpds::Dataset::open(memory);
-        assert(dataset->features().size() == 1);
-        assert(std::get<mpds::Bytes>(dataset->read(stamp).get().at("message")) == message);
-        assert(dataset->read(mpds::Timestamp(4, 1000)).get().empty());
+        auto dataset = open_dataset(memory);
+        assert(dataset->spec().columns.size() == 1);
+        assert(std::abs(int(pixel(dataset->read(stamp).get().at("video"))) - 42) <= 3);
+        assert(dataset->read(Timestamp(4, 25)).get().empty());
         dataset->close().get();
     }
 
     // Disk-backed FileIO supports random-offset access, size, truncation
     // and read-only reopening without truncating an existing file.
     {
-        mpds::utils::DiskFile file(output, mpds::utils::DiskFile::Mode::Create);
+        utils::DiskFile file(output, utils::DiskFile::Mode::Create);
         const std::array<std::uint8_t, 4> data{1, 2, 3, 4};
         file.write_at(0, data);
         file.write_at(2, std::span<const std::uint8_t>(data).first(2));
@@ -82,7 +79,7 @@ int main(int argc, char** argv) {
     }
 
     {
-        mpds::utils::DiskFile file(output);
+        utils::DiskFile file(output);
         assert(file.size() == 3);
 
         std::array<std::uint8_t, 8> read{};

@@ -1,6 +1,5 @@
 #include "../src/codecs/av_webcodecs/decode_order_clock.hpp"
 #include "mpds/codecs/av_codec.hpp"
-#include "mpds/codecs/utils.hpp"
 #include <cassert>
 #include <functional>
 #include <stdexcept>
@@ -10,48 +9,17 @@ static mpds::utils::Fraction N(std::int64_t v) {
 }
 
 int main() {
-    // Raw-video transport uses the existing owning Image/Tensor datatypes,
-    // not a second codec-specific shape/stride or pixel-format structure.
-    const mpds::av::Bytes odd_i420 = {
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 21, 22, 23, 24,
-    };
-    auto decoded = mpds::av::image_from_i420(3, 3, odd_i420);
-    assert(decoded.format() == mpds::PixelFormat::YUV420P);
+    // Image is a canonical logical representation; the codec owns all native
+    // pixel layouts. Shallow copies retain the original allocation.
+    auto pixels = mpds::Buffer::from_vector(mpds::av::Bytes(27, 42));
+    mpds::TensorImage decoded(3, 3, mpds::PixelFormat::RGB, pixels);
     assert(decoded.width() == 3 && decoded.height() == 3);
-    assert(mpds::av::pack_i420(decoded) == odd_i420);
+    assert(decoded.pixel_format() == mpds::PixelFormat::RGB);
     auto survivor = decoded;
-    decoded = mpds::av::image_from_i420(3, 3, odd_i420);
-    assert(mpds::av::pack_i420(survivor) == odd_i420);
-    const auto padding = mpds::Buffer::from_vector({
-        1,  2, 3, 0,  0,  4, 5, 6,  0,  0, 7, 8,  9,  0, 0, 11,
-        12, 0, 0, 13, 14, 0, 0, 21, 22, 0, 0, 23, 24, 0, 0,
-    });
-    auto y = mpds::Tensor(padding, "|u1", {3, 3}, {5, 1}, 0);
-    auto u = mpds::Tensor(padding, "|u1", {2, 2}, {4, 1}, 15);
-    auto v = mpds::Tensor(padding, "|u1", {2, 2}, {4, 1}, 23);
-    assert(mpds::av::pack_i420(mpds::Image(3, 3, mpds::PixelFormat::YUV420P, {y, u, v})) ==
-           odd_i420);
-    // Non-planar NV12 with padded UV rows must be converted without changing
-    // pixel identity or requiring tightly packed source planes.
-    auto uv_storage = mpds::Buffer::from_vector({11, 21, 12, 22, 0, 0, 13, 23, 14, 24, 0, 0});
-    auto nv12uv = mpds::Tensor(uv_storage, "|u1", {2, 2, 2}, {6, 2, 1});
-    assert(mpds::av::pack_i420(mpds::Image(3, 3, mpds::PixelFormat::NV12, {y, nv12uv})) ==
-           odd_i420);
-    bool raw_image_rejected = false;
-    try {
-        (void)mpds::av::pack_i420(mpds::Image(
-            3, 3, mpds::PixelFormat::RGB, {mpds::Tensor("|u1", {3, 3, 3}, mpds::av::Bytes(27))}));
-    } catch (const std::invalid_argument&) {
-        raw_image_rejected = true;
-    }
-    assert(raw_image_rejected);
-    raw_image_rejected = false;
-    try {
-        (void)mpds::av::image_from_i420(3, 3, {0, 1});
-    } catch (const std::invalid_argument&) {
-        raw_image_rejected = true;
-    }
-    assert(raw_image_rejected);
+    decoded = mpds::TensorImage(3, 3, mpds::PixelFormat::RGB,
+                          mpds::Buffer::from_vector(mpds::av::Bytes(27, 7)));
+    assert(survivor.buffer().owner() == pixels.owner());
+    assert(survivor.buffer().bytes().front() == 42);
     // The WebCodecs API exposes PTS only. Each access unit in decode-order
     // output receives the next presentation-order input timestamp as its
     // decoding timestamp. This preserves VFR intervals and produces the

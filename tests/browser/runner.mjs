@@ -43,6 +43,10 @@ function dump(d) {
   return [...Buffer.from(d.split("\n").filter(line => /^[a-f\d]{8}:/.test(line))
     .map(line => line.slice(10).split(/ {2,}/, 1)[0].replace(/\s/g, "")).join(""), "hex")];
 }
+function avcCodecString(description) {
+  return "avc1." + description.slice(1, 4)
+    .map(value => value.toString(16).padStart(2, "0")).join("");
+}
 function fixture(bframes, count, openGop = false, width = 64, height = 64) {
   const dir = mkdtempSync(join(tmpdir(), "mpds-native-browser-"));
   try {
@@ -84,7 +88,8 @@ function fixture(bframes, count, openGop = false, width = 64, height = 64) {
     assert.equal(bytes.length, count * imageSize);
     const reference = Array.from({ length: count }, (_, i) =>
       [...bytes.subarray(i * imageSize, (i + 1) * imageSize)]);
-    return { description, packets, reference, width, height };
+    return { description, packets, reference, width, height,
+      codec: avcCodecString(description), mp4: [...readFileSync(mp4)] };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -116,7 +121,7 @@ function av1Fixture(count = 24, width = 64, height = 64) {
     const data = readFileSync(raw);
     const size = width * height + 2 * Math.ceil(width / 2) * Math.ceil(height / 2);
     assert.equal(data.length, count * size);
-    return { description, packets, width, height,
+    return { description, packets, width, height, mp4: [...readFileSync(filename)],
       reference: Array.from({ length: count }, (_, i) =>
         [...data.subarray(i * size, (i + 1) * size)]) };
   } finally {
@@ -150,7 +155,7 @@ function hevcFixture(count = 24) {
       "-pix_fmt", "yuv420p", "-f", "rawvideo", raw]);
     const data = readFileSync(raw), size = 64 * 64 * 3 / 2;
     assert.equal(data.length, count * size);
-    return { description, packets,
+    return { description, packets, mp4: [...readFileSync(filename)],
       reference: Array.from({ length: count }, (_, i) =>
         [...data.subarray(i * size, (i + 1) * size)]) };
   } finally {
@@ -175,10 +180,18 @@ async function nativeTest({ mode, input }) {
       return wasm[name](ptr, arr.length, ...args);
     } finally { wasm._free(ptr); }
   }
+  function withCString(value, callback) {
+    const bytes = new TextEncoder().encode(value + "\0");
+    const ptr = wasm._malloc(bytes.length);
+    if (!ptr) throw new Error("WASM string allocation failed");
+    wasm.HEAPU8.set(bytes, ptr);
+    try { return callback(ptr); } finally { wasm._free(ptr); }
+  }
+  let codecString = mode === "dataset" ? input.codec :
+    wasm.UTF8ToString(transfer(input.mp4, "_mpds_wasm_mp4_codec_string"));
+  if (!codecString) throw new Error("MP4 did not provide a codec string");
   if (mode === "hevc") {
-    const address = transfer(input.description, "_mpds_wasm_hevc_codec_string");
-    if (!address) throw new Error("C++ rejected HEVC decoder configuration");
-    const codec = wasm.UTF8ToString(address);
+    const codec = codecString;
     // Probe the EXACT codec profile/level that C++ will configure.
     // Only an explicit supported:false is a skip; errors and timeouts fail.
     const support = await Promise.race([
@@ -212,12 +225,14 @@ async function nativeTest({ mode, input }) {
     }
   }
   if (mode === "dataset") {
-    ok(transfer(input.description, "_mpds_dataset_begin", 64, 64), "Dataset begin");
+    ok(withCString(codecString, codec =>
+      transfer(input.description, "_mpds_dataset_begin", codec, 64, 64)), "Dataset begin");
     try {
       for (const p of input.packets)
         ok(transfer(p.data, "_mpds_dataset_packet", p.pts, p.dts, Number(p.key)),
           "Dataset packet");
       ok(wasm._mpds_dataset_open(), "Dataset open");
+      await wait(() => wasm._mpds_dataset_open_poll(), "Dataset open");
       for (let i = 0; i < input.reference.length; ++i)
         ok(transfer(input.reference[i], "_mpds_dataset_expect", i * 40000), "reference");
       for (const i of [0, 7, 2, 11, 5, 23, 16, 38, 24, 47, 32, 40, 8, 41, 31, 24, 47]) {
@@ -228,12 +243,12 @@ async function nativeTest({ mode, input }) {
     } finally { wasm._mpds_dataset_close(); }
   }
   function openDecoderFromEncoded(description) {
-    ok(transfer(description,
-      mode === "av1" ? "_mpds_wasm_open_av1" :
+    const operation = mode === "av1" ? "_mpds_wasm_open_av1" :
       mode === "hevc" ? "_mpds_wasm_open_hevc" :
       mode === "decode_image" || mode === "encode_image" ?
-        "_mpds_wasm_open_image" : "_mpds_wasm_open",
-      input.width || 64, input.height || 64), "decoder open");
+        "_mpds_wasm_open_image" : "_mpds_wasm_open";
+    ok(withCString(codecString, codec => transfer(description, operation, codec,
+      input.width || 64, input.height || 64)), "decoder open");
   }
   function openDecoder() { openDecoderFromEncoded(input.description); }
   function references(source = input) {
@@ -273,6 +288,9 @@ async function nativeTest({ mode, input }) {
       if (size < 7) throw new Error("missing C++ encoder avcC");
       const ptr = wasm._mpds_wasm_encoder_avcc_ptr();
       const avcc = wasm.HEAPU8.slice(ptr, ptr + size);
+      const encodedCodec = wasm._mpds_wasm_encoder_codec_string();
+      if (!encodedCodec) throw new Error("missing C++ encoder codec string");
+      codecString = wasm.UTF8ToString(encodedCodec);
       const packets = Array.from({ length: input.reference.length }, (_, i) => {
         const size = wasm._mpds_wasm_encoder_packet_size(i);
         if (size < 1) throw new Error("encoded frame missing");
@@ -317,7 +335,10 @@ async function nativeTest({ mode, input }) {
       for (const p of input.packets) ok(submit(p), "original decoder packet");
       await finish(input.reference.length, 0);
       const updated = input.alternate;
-      ok(transfer(updated.description, "_mpds_wasm_reconfigure", 64, 64),
+      const updatedCodec = wasm.UTF8ToString(
+        transfer(updated.mp4, "_mpds_wasm_mp4_codec_string"));
+      ok(withCString(updatedCodec, codec =>
+        transfer(updated.description, "_mpds_wasm_reconfigure", codec, 64, 64)),
         "C++ reset and H.264 profile reconfiguration");
       references(updated);
       for (const p of updated.packets) ok(submit(p), "reconfigured decoder packet");
@@ -389,6 +410,10 @@ async function inBrowser(testInput) {
       options.executablePath = process.env.MPDS_CHROMIUM_EXECUTABLE;
     browser = await chromium.launch(options);
     const page = await browser.newPage();
+    page.on("console", message => {
+      if (message.type() === "error") console.error("Chromium:", message.text());
+    });
+    page.on("pageerror", error => console.error("Chromium page:", String(error)));
     await page.goto(url);
     return await page.evaluate(nativeTest, testInput);
   } finally {

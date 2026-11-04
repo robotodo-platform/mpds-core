@@ -1,4 +1,3 @@
-#include "mpds/codecs/utils.hpp"
 #include "mpds/container/mp4.hpp"
 #include "mpds/dataset.hpp"
 #include "test_executor.hpp"
@@ -77,7 +76,8 @@ int main() {
             assert(writer.track_configured(track));
             bool rejected = false;
             try {
-                writer.write_video_sample(track, {mpds::av::VideoDecoderConfig{"mjpeg", {}, 1, 1}, {}});
+                writer.write_video_sample(track,
+                                          {mpds::av::VideoDecoderConfig{"mp4v.6C", {}, 1, 1}, {}});
             } catch (const std::invalid_argument&) {
                 rejected = true;
             }
@@ -163,7 +163,7 @@ int main() {
     {
         mpds::av::MP4Container writer(file, mpds::av::MP4Container::Mode::Write);
         assert(writer.add_track({37, 0x6d657461, 0x6d657474, 1000}) == 0);
-        writer.set_metadata("mpds_metadata", "{\"version\":\"1.1.0\"}");
+        writer.set_metadata("mpds_metadata", "{\"test\":true}");
         writer.write_sample(0, {0, {1, 2, 3}});
         writer.write_sample(0, {10, {4, 5}});
         writer.finalize();
@@ -171,7 +171,7 @@ int main() {
     assert(file->size() > 0);
     mpds::av::MP4Container reader(file);
     assert(reader.metadata("mpds_metadata").has_value());
-    assert(reader.metadata("mpds_metadata").value() == "{\"version\":\"1.1.0\"}");
+    assert(reader.metadata("mpds_metadata").value() == "{\"test\":true}");
     assert(!reader.metadata("missing").has_value());
     // GPAC must support physical track creation and late sample-description
     // creation without moving existing track indices, even when another track
@@ -183,7 +183,7 @@ int main() {
         const std::vector<std::uint8_t> fixture_bytes(std::istreambuf_iterator<char>{fixture}, {});
         source_file->write_at(0, fixture_bytes);
         mpds::av::MP4Container source(source_file);
-        auto h264 = source.codec_parameters(1);
+        auto h264 = source.video_config(1);
         const auto timescale = source.tracks().at(1).timescale;
         const auto first_video = source.read_sample(1, 0);
         // The reference MP4 marks an open-GOP H.264 recovery picture as
@@ -216,8 +216,8 @@ int main() {
             assert(rejected);
             rejected = false;
             try {
-                writer.write_video_sample(
-                    video, {{}, mpds::av::Packet{{1}, mpds::utils::Fraction{}}});
+                writer.write_video_sample(video,
+                                          {{}, mpds::av::Packet{{1}, mpds::utils::Fraction{}}});
             } catch (const std::logic_error&) {
                 rejected = true;
             }
@@ -245,13 +245,13 @@ int main() {
                 rejected = true;
             }
             assert(rejected && !writer.track_configured(video));
-            writer.write_video_sample(video, {mpds::av::decoder_config(h264), {}});
+            writer.write_video_sample(video, {h264, {}});
             assert(writer.track_configured(video));
             // Repeating the current description is harmless.
-            writer.write_video_sample(video, {mpds::av::decoder_config(h264), {}});
+            writer.write_video_sample(video, {h264, {}});
             rejected = false;
             try {
-                auto changed = mpds::av::decoder_config(h264);
+                auto changed = h264;
                 ++changed.coded_width;
                 writer.write_video_sample(video, {std::move(changed), {}});
             } catch (const std::logic_error&) {
@@ -267,7 +267,7 @@ int main() {
         assert(check.tracks()[0].sample_entry == GF_4CC('a', 'v', 'c', '1'));
         assert(check.tracks()[1].sample_entry == GF_4CC('m', 'e', 't', 't'));
         assert(check.tracks()[0].id == 23 && check.tracks()[1].id == 44);
-        assert(check.codec_parameters(0).extradata == h264.extradata);
+        assert(check.video_config(0).codec_privdata == h264.codec_privdata);
         assert(check.read_sample(0, 0).payload == first_video.payload);
         assert(check.read_sample(1, 0).payload == mpds::av::Bytes{55});
         assert(check.read_sample(1, 0).timestamp == 2000);
@@ -354,8 +354,7 @@ int main() {
         {
             mpds::av::MP4Container writer(remux_file, mpds::av::MP4Container::Mode::Write);
             const auto video = writer.add_video_track(fixture.tracks()[1].timescale);
-            writer.write_video_sample(
-                video, {mpds::av::decoder_config(fixture.codec_parameters(1)), {}});
+            writer.write_video_sample(video, {fixture.video_config(1), {}});
             for (std::size_t n = 0; n < fixture.count(1); ++n)
                 writer.write_sample(video, fixture.read_sample(1, n));
             writer.finalize();
@@ -409,34 +408,29 @@ int main() {
         const auto info = mp4.tracks();
         assert(info.size() == 5);
         assert(info[0].sample_entry == GF_4CC('M', 'P', 'E', 'G'));
-        assert(mp4.codec_parameters(0).codec == mpds::av::CodecId::MJPEG);
+        assert(mp4.video_config(0).codec_id == "mp4v.6C");
         assert(info[1].sample_entry == GF_4CC('a', 'v', 'c', '1'));
         assert(info[2].sample_entry == GF_4CC('h', 'e', 'v', '1'));
         assert(info[3].sample_entry == GF_4CC('a', 'v', '0', '1'));
         assert(info[4].sample_entry == GF_4CC('m', 'e', 't', 't'));
         for (std::size_t i = 1; i < 4; ++i) {
-            assert(!info[i].codec_config.empty());
-            const auto codec = mp4.codec_parameters(i);
-            assert(codec.extradata == info[i].codec_config);
-            assert(codec.codec == (i == 1   ? mpds::av::CodecId::H264
-                                   : i == 2 ? mpds::av::CodecId::H265
-                                            : mpds::av::CodecId::AV1));
-            assert(codec.bitstream_format == (i == 3
-                                                  ? mpds::av::BitstreamFormat::AV1OBU
-                                                  : mpds::av::BitstreamFormat::LengthPrefixedNAL));
+            assert(!info[i].codec_privdata.empty());
+            const auto codec = mp4.video_config(i);
+            assert(codec.codec_privdata == info[i].codec_privdata);
+            assert(codec.codec_id.starts_with(i == 1 ? "avc1." : i == 2 ? "hev1." : "av01."));
         }
         bool rejected_data_codec = false;
         try {
-            (void)mp4.codec_parameters(4);
+            (void)mp4.video_config(4);
         } catch (const std::invalid_argument&) {
             rejected_data_codec = true;
         }
         assert(rejected_data_codec);
         // Encoded packets are preserved and unsupported configuration changes are rejected.
         {
-            auto source = mp4.codec_parameters(1);
+            auto source = mp4.video_config(1);
             auto typed = mp4.read_video_sample(1, 0);
-            assert(typed.config == mpds::av::decoder_config(source));
+            assert(typed.config == source);
             assert(typed.packet);
             auto next = mp4.read_video_sample(1, 1);
             assert(!next.config && next.packet);
@@ -453,11 +447,11 @@ int main() {
             auto output = std::make_shared<mpds::utils::MemoryFile>();
             mpds::av::MP4Container writer(output, mpds::av::MP4Container::Mode::Write);
             const auto index = writer.add_video_track(info[1].timescale);
-            writer.write_video_sample(index, {mpds::av::decoder_config(source), {}});
+            writer.write_video_sample(index, {source, {}});
             auto rejected = native;
             bool incompatible = false;
             try {
-                auto changed = mpds::av::decoder_config(source);
+                auto changed = source;
                 ++changed.coded_width;
                 writer.write_video_sample(index, {std::move(changed), rejected});
             } catch (const std::logic_error&) {
@@ -491,7 +485,7 @@ int main() {
         const auto remux_tracks = remux.tracks();
         assert(remux_tracks.size() == 3);
         for (std::size_t i = 0; i < 3; ++i) {
-            assert(!remux_tracks[i].codec_config.empty());
+            assert(!remux_tracks[i].codec_privdata.empty());
             assert(remux.count(i) == mp4.count(i + 1));
         }
         for (std::size_t i = 0; i < info.size(); ++i) {
@@ -640,7 +634,7 @@ int main() {
             mpds::av::MP4Container parent(file);
             survivor = parent.fork_reader();
         }
-        assert(survivor->metadata("mpds_metadata") == "{\"version\":\"1.1.0\"}");
+        assert(survivor->metadata("mpds_metadata") == "{\"test\":true}");
         assert(!survivor->metadata("missing"));
         assert((survivor->read_sample(0, 1).payload == mpds::av::Bytes{4, 5}));
     }
@@ -655,7 +649,7 @@ int main() {
         for (std::size_t track = 0; track < 5; ++track) {
             assert(tracks[track].sample_entry == clone->tracks()[track].sample_entry);
             if (tracks[track].media_type == GF_4CC('v', 'i', 'd', 'e'))
-                assert(base.codec_parameters(track).codec == clone->codec_parameters(track).codec);
+                assert(base.video_config(track).codec_id == clone->video_config(track).codec_id);
             assert(base.timestamps(track) == clone->timestamps(track));
             for (std::size_t i = 0; i < base.count(track); ++i) {
                 const auto a = base.read_sample(track, i);

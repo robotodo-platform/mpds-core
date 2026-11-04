@@ -8,15 +8,52 @@ replace the latest audit snapshot rather than accumulating a diary.
 
 ## Protocol for every change
 
-1. **Separate responsibilities.** Check which layer owns the behavior.
+1. **Complexity and maintainability gate.** Every change must reduce
+   complexity or improve maintainability. Prefer the simplest implementation
+   that satisfies the requirement. Avoid unnecessary abstractions, indirection,
+   duplicate paths, state, options, boilerplate and speculative extensibility.
+   Before implementation, assess whether the proposed change makes the code
+   simpler overall. If it cannot, stop: explain why the added complexity is
+   necessary, compare simpler alternatives and discuss the trade-off with the
+   user. Do not proceed until the approach is explicitly agreed. Do not
+   overengineer to solve hypothetical future requirements.
+2. **One canonical path; justify legacy support first.** Each operation has
+   one implementation and one supported API. Remove obsolete and legacy paths
+   rather than retaining compatibility dispatch, fallback implementations,
+   shims or silent migrations. When legacy support is proposed, first explain
+   the concrete requirement it serves, why removing it is not acceptable,
+   its scope and removal criteria, and the maintenance cost. Discuss it with
+   the user and obtain explicit approval before implementing or retaining it.
+   Historical existence, convenience or speculative compatibility is not
+   justification.
+3. **Consistent design patterns.** Inspect the surrounding code before
+   changing it. Keep naming, ownership, lifetimes, error handling, async
+   composition, factory contracts, control flow, testing and documentation
+   consistent across equivalent components. Address relevant inconsistencies
+   rather than introducing another local pattern. If resolving an inconsistency
+   requires a broader architectural decision, stop and discuss that decision
+   before proceeding.
+4. **Cleanup continuously.** Clean up early and in the same change that makes
+   code obsolete. Remove unused code, includes, methods, classes, abstractions,
+   dependencies, tests, build entries and documentation as soon as they are
+   no longer needed. Update or remove stale claims and references; do not let
+   known technical debt accumulate for a later cleanup phase. Keep cleanup
+   scoped to the affected design and preserve unrelated working-tree changes.
+5. **Breaking-change gate.** When a change causes or reveals a breaking API,
+   storage-format, build, or behavior change, stop at that point and report
+   what breaks, who or what is affected, and the reason. Do not silently
+   continue through additional dependent changes; discuss the migration or
+   removal boundary before proceeding.
+6. **Separate responsibilities.** Check which layer owns the behavior.
    If its existing API is insufficient, stop and review that API before
-   adding Dataset glue, an adapter layer or a workaround.
-2. **Correctness first.** Resolve compilation blockers, then target
+   adding Dataset glue, an adapter layer or a workaround. Do not introduce
+   non-standard behavior or a workaround without explicit user confirmation.
+7. **Correctness first.** Resolve compilation blockers, then target
    adversarial cases: independent multitrack seeking, keyframe
    boundaries, B-frame reorder, exact PTS/DTS, EOS, reset, async errors,
    memory ownership and lifetime. Prefer independent reference checks
    and test quality over test count.
-3. **Scale validation to the change.** Use short, focused checks for small
+8. **Scale validation to the change.** Use short, focused checks for small
    changes. Reserve time-consuming suites, browser/hardware runs and
    benchmarks for substantial changes, and obtain user confirmation before
    running them. For platform validation, exercise native C++ APIs,
@@ -24,37 +61,43 @@ replace the latest audit snapshot rather than accumulating a diary.
    hardware codecs. Explicitly distinguish passing, unsupported,
    skipped, failing and not-run tests. Never mask upstream codec
    picture/timestamp errors with invented samples.
-4. **Benchmark when relevant.** Performance-sensitive changes require
+9. **Benchmark when relevant.** Performance-sensitive changes require
    Dataset-level read/write, video encode/decode, sequential/random
-   seek and representative mixed-feature measurements. Disclose codec,
+   seek and representative mixed-column measurements. Disclose codec,
    backend, device, pixel format, transfer path and timing scope.
    Do not rerun performance benchmarks for docs-only or structural header
    cleanup. Request confirmation before time-consuming benchmark runs.
-5. **Report each change.** Report **Change / Reason / Validation /
-   Performance (if relevant) / Remaining / Next**, with blockers and
-   scope limits. Update affected docs; keep README high-level, R3
-   active-only, and detailed evidence under `docs/_internal/reports/`.
-6. **Do not commit without explicit instruction.** Preserve the
-   existing working tree and avoid unrelated edits.
+10. **Report progress and milestones.** Report progress regularly, not only
+    at task completion: after each meaningful change and at each milestone.
+    Use **Change / Reason / Validation / Performance (if relevant) /
+    Remaining / Next**. State blockers, breaking changes, unverified
+    platforms and scope limits explicitly. Update affected docs; keep README
+    high-level, R3 active-only, and detailed evidence under
+    `docs/_internal/reports/`.
+11. **Do not commit without explicit instruction.** Preserve the
+    existing working tree and avoid unrelated edits.
 
 ## Established conventions
 
 - **Layer ownership:** `codecs` owns AV codec sessions, backend/device
   decisions and negotiation, plus future typed data serialization;
   `container` owns MP4 samples, track IDs, timing/indexes and seeks;
-  `datatypes` owns Buffer/Image/Tensor memory; `Metadata` owns the
-  declarative schema; `Dataset` coordinates metadata-based async
-  feature operations. No GPAC/GStreamer details in Dataset.
+  `datatypes` owns Buffer/Image/Tensor memory; `DatasetSpec` owns the
+  declarative V2 schema; `Dataset` coordinates schema-based async column
+  operations. V2 is the only supported Dataset format. No V1 parser,
+  compatibility path or implicit migration. No GPAC/GStreamer details in
+  Dataset.
 - **Organization:** Keep backend code in `src/codecs/av_gstreamer/` and
-  `av_webcodecs/`. Codec lifecycle now belongs to each backend; `av_common` retains no execution runtime
-  pair; do not split it into transport/factory/session helper files. Bitstream
-  conversions live with MP4; CPU image-layout helpers live with Image. GPAC
-  internals stay directly in `mp4.cpp`. No Dataset test-access production layer.
-  Browser fixtures and runner live under `tests/browser/`.
-- **Examples:** Keep first-run C++ examples in `examples/`, buildable
-  with CMake and runnable independently of tests. Exercise the public
-  Dataset/metadata APIs and real MP4 round-trips; avoid test-only
-  executors, mock codecs, and deferred typed serialization.
+  `av_webcodecs/`. Codec lifecycle now belongs to each backend; `av_common`
+  retains no execution runtime pair; do not split it into transport/factory/session
+  helper files. Bitstream conversions live with MP4; CPU image-layout helpers
+  live with Image. GPAC internals stay directly in `mp4.cpp`. No Dataset
+  test-access production layer. Browser fixtures and runner live under
+  `tests/browser/`.
+- **Samples:** Keep small C++/Python demos and notebooks under the local
+  gitignored `workspaces/`; they must not be CMake dependencies. Keep
+  regression tests under `tests/`, independent of workspace files. Avoid
+  demo-only helpers, mocks and indirection.
 - **I/O ownership:** Dataset accepts `std::filesystem::path` for normal
   disk I/O or `std::shared_ptr<utils::FileIO>` for user-defined
   offset-addressed storage. It owns its MP4 container, with a default
@@ -68,17 +111,26 @@ replace the latest audit snapshot rather than accumulating a diary.
   meaningless blank lines. Review changed functions manually because
   clang-format does not enforce semantic whitespace. The provided
   JSON decode example is the baseline.
+- **Class implementation style:** Define stateful implementation-only types as
+  `class Name { ... };` in the owning `.cpp`, keeping methods alongside their
+  state rather than flattening behavior into unrelated free functions. Use
+  `struct` for plain aggregate data. Public class declarations still belong in
+  headers when callers construct those types; keep method implementations in
+  `.cpp` without adding PImpl layers solely to satisfy formatting. Use clear
+  spacing between methods, logical steps, and member groups; avoid dense
+  one-line method definitions.
 - **API design gate:** Do not force one-shot JSON/NPY/ArrayCodec
-  serialization into stateful async video codecs. Do not add
-  redundant FeatureHandler/Serializer abstractions. Design custom
+  serialization into stateful async video codecs. Do not add handler,
+  dispatcher or serializer abstraction layers. Design custom
   codec registration/precedence and typed ownership together with
   Dataset reader/writer runtime options before changing semantics.
   The remaining `mpds::av` namespace is not the final registry design.
   JSON/ArrayCodec payloads remain opaque `Bytes` until then.
 - **Public codec headers:** Keep backend configuration/factories in separate
   GStreamer/WebCodecs headers. The common AV header contains frame/chunk configuration and
-  typed decoder/encoder contracts only. Raw frames are owning `Image` values; do not add
-  a duplicate raw-input descriptor or capability getter. Backend-only
+  typed decoder/encoder contracts only. Raw frames hold
+  `std::shared_ptr<const BaseImage>`; do not add a duplicate raw-input
+  descriptor or capability getter. Backend-only
   helpers stay under `src/`.
 - **Native codec backend:** Do not introduce a direct libavcodec
   backend. Retain GStreamer for native software/hardware decoding and
@@ -93,16 +145,15 @@ replace the latest audit snapshot rather than accumulating a diary.
   Implement overlapping reads first, concurrent write submissions second,
   and parallel direct encoding only after both.
 - **Data model:** Dataset is an MP4-backed **MPDS** dataset; generic
-  MP4 inspection belongs to the container. Existing mpds-python
-  semantics define compatibility. Preserve MP4 **track IDs**, not
-  mistakenly treating physical track indices as IDs. Each feature
-  has its own exact `utils::Fraction` time base; avoid defaulting
-  structured metadata to strings.
-- **Configuration:** Per-feature clocks and types belong in schema.
-  Hardware/software preference, device, encoder/decoder selection
-  and advanced backend options belong in **runtime** configuration,
-  not persisted metadata. Reader/writer options and
-  `Dataset::create(schema, options)` remain a design proposal.
+  MP4 inspection belongs to the container. V2 `DatasetSpec` column names
+  resolve through native MP4 track titles. Physical track indexes and IDs
+  are container details, not schema identities. V1 is unsupported; do not
+  add a parser, compatibility branch or implicit migration. Dataset
+  timestamps are exact `utils::Fraction` values.
+- **Configuration:** Logical types belong in `DatasetSpec`; per-column MP4
+  timescale overrides belong in `CreateOptions`. Hardware/software
+  preference, device, encoder/decoder selection and advanced backend options
+  belong in **runtime** configuration, not persisted schema.
 - **Fraction construction:** Store components only; validate on numeric use,
   reduce components on demand, and compare rational values. Parsing rejects
   invalid external clocks immediately. Do not add mutable lazy caches without
@@ -111,43 +162,154 @@ replace the latest audit snapshot rather than accumulating a diary.
   headers and an explicit build option. Do not redeclare third-party ABI
   functions to bypass required SDK headers.
 - **Dependencies and portability:** Prefer fast established
-  libraries, currently simdjson/jsoncons for metadata. No custom
+  libraries; jsoncons is the sole schema JSON dependency. No custom
   generic JSON helper or hand-built JSON string writer. Future data
   codecs must not introduce dynamic linking. Browser/WASM and
-  Jetson/native have equal priority; JS/Python bindings remain
-  deferred. Browser host transport is not a binding.
+  Jetson/native have equal priority. The minimal Python binding proof of
+  concept exists; full `mpds-python` integration remains gated on correctness
+  and performance. Browser host transport is not a binding.
 - **Evidence standards:** A valid elementary stream is not proof
   of Dataset MP4 correctness. Verify frame-to-timestamp identity,
   reordering, independent seeking and full read/write round-trips.
   Treat provider/device/BSP support as tested-configuration-specific.
 
-## Latest audit — 30 October 2026
+## Latest audit — 3 November 2026, post-conversion cleanup
 
-- **Change:** Breaking typed VideoDecoder/VideoEncoder API, now async-pull output/errors,
-  reusable asynchronous flush, reset/close state, owning Image video rows and
-  typed Dataset factories. No installed legacy session aliases or mixed buffer.
-- **Public-only includes:** Audited all 16 current headers. GPAC state/callbacks
-  and AsyncEvent are implementation-only. Dataset constructor/track hooks,
-  friendship and metadata setters are gone; schema is supplied at create.
-- **Simplification:** Removed mp4_backend.hpp, dataset_access.hpp, separate
-  transport/factory headers and codecs/utils.cpp. GPAC callbacks live in MP4;
-  packet conversions and pixel helpers live with their owners. Only one shared
-  private codec lifecycle pair remains alongside the actual backend sources.
-- **Reason:** Follow WebCodecs naming and direction-specific contracts while
-  preserving exact clocks, container DTS and native Image ownership.
-- **Validation:** After the backend-owned VideoFrame refactor, x86-64 GCC 12
-  passes 15/15, x86-64 GStreamer/NVIDIA passes 21/21, and ASan/UBSan
-  passes 18/18 with leak detection disabled. Updated WASM builds pass real
-  Chromium and Firefox checks (19 passed + 1 unsupported HEVC skip each).
-  Thor now passes 25/25 tests including software H.264, NVIDIA/V4L2 B=0,
-  shared CUDA contexts, and Dataset decode smoke. Fixes were frame-ordered
-  GStreamer key requests and strict AVC independent-restart detection;
-  AVC sync verification reads only NAL headers, not full frame payloads.
-  A benchmark fixture use-after-free was fixed and independently rechecked.
-- **Performance:** Unmeasured. Reusable flush recreates private transports;
-  reference-test MP4-to-MPDS preparation is outside the production API. Do not
-  reuse historical benchmark numbers as evidence for this redesign.
-- **Remaining / Next:** Browser asynchronous create/open, device-native
-  frame ownership, verification of AVC roll/preroll beyond IDR starts,
-  performance measurement, data-codec registry and concurrent I/O.
-  No bindings or commits. The pre-existing GPAC submodule edit is preserved.
+**Scope:** Image, native GStreamer, WebCodecs/Python byte export, MP4 codec
+identity and tests. The original inspection was followed by a scoped
+conversion-path cleanup. Codec lifecycle and direct/queued transport remain
+unchanged.
+
+**Confirmed simplification:** `PixelFormat` is the only image format enum;
+`RGB`/`L` are aliases. `ImageSpec::shape` and `pixel_format` are
+independently optional. `VideoFrame` is an aggregate containing a
+`shared_ptr<const BaseImage>`; Dataset uses one V2 video-only create/open
+path. The generic codec factories construct existing encoder/decoder
+interfaces without a forwarding hierarchy or V1 compatibility path. Native
+GStreamer and WebCodecs retain separate backend-owned lifecycles. The
+private GStreamer pipeline factory is used by codec integration tests and
+benchmark fixtures, not a second public codec API.
+
+**Conversion cleanup:** Removed `BaseImage::tensor()` and the
+`Image(Tensor,...)` constructor. CPU `Image` owns `Buffer` storage;
+`to_bytes()` explicitly packs/copies pixels. Native `GStreamerImage` keeps
+a `GstSample`; passing it to a native encoder shallow-copies only its
+GstBuffer header, retaining shared pixel storage without an intermediate
+Tensor. `gst_codec_utils_caps_get_mime_codec()` replaces the manual
+AVC/HEVC/AV1 codec profile formatter. Sample-entry distinctions and JPEG's
+`mp4v.6C` identity remain explicit. Negotiated configuration is parsed
+only on caps changes; default encoder selection no longer fabricates
+profiles/levels. Native input GstCaps are built once per session and reused.
+Packed byte export now uses `gst_video_frame_copy()` instead of custom
+per-plane row loops, and CPU images use `gst_buffer_new_wrapped_full()`
+instead of separately allocating GstMemory and appending it. A small
+`GstVideoInfo` layout override remains necessary because GStreamer's
+default row alignment differs from MPDS's packed byte contract.
+
+**Deliberately retained:** The private `GStreamerCaps` descriptor is a
+*one-way* typed pipeline construction format, not an actual
+`GstCaps -> GStreamerCaps -> GstCaps` conversion loop. Replacing it in this
+pass would move lifetime/setter bookkeeping into tests without reducing
+the data-path transformations. Reassess it during graph/lifecycle cleanup.
+
+### Findings by priority
+
+1. **P0 — The GStreamer implementation has excessive structural complexity.**
+   `src/codecs/av_gstreamer/codec.cpp` (~1,500 lines) mixes codec-ID/caps
+   handling, dynamic GObject properties, pixel mapping, timestamp restoration,
+   GStreamer graph construction and destruction, direct/queued input,
+   encode/decode transport, and backend factories. Its `Backend<Encoding>`
+   combines two materially different directions behind `if constexpr`.
+   `session.cpp` (~600 lines) then layers a second generic
+   `Driver<Input, Output>` over `Backend`, with `Core`, `Reconfigure`,
+   a command variant, a coroutine pump, flush barriers, restart/spare
+   sessions, generation tracking and decoder-only state. A simple Dataset
+   write or decode has to cross this entire structure. These are
+   responsibility/ownership problems, not formatting defects.
+
+   **Refactor gate:** Preserve the existing `VideoEncoder`/`VideoDecoder`
+   interfaces; prefer concrete direction-specific internal implementations
+   with visibly owned state and a *small* shared GStreamer graph/lifetime
+   mechanism only where it genuinely eliminates duplication. Avoid a new
+   transport framework or a file split done merely to reduce line counts.
+   First resolve whether midstream reconfiguration remains in scope.
+   Retain direct/queued modes until measured evidence justifies removing
+   either, and preserve exact PTS/DTS, seek/rewind, B-frame, cancellation,
+   error propagation and CUDA ownership behavior.
+
+2. **P0 — Hardware frames still cross a CPU boundary.**
+   `src/codecs/av_gstreamer/codec.cpp`:
+   `decoder_pipeline()` explicitly inserts `nvvidconv` to host I420 or
+   `cudadownload` followed by `videoconvert`. A decoded GstSample can
+   now pass into a native encoder without converting to Tensor, but the
+   hardware output still explicitly crosses into system memory.
+   Device-native GPU-frame export is a separate codec/backend issue,
+   not a Dataset or DLPack requirement.
+
+3. **P0 correctness risk — Path creation truncates before preflight.**
+   `src/dataset.cpp` constructs `DiskFile(path, Create)` before
+   `create(FileIO,...)` validates the schema and codec options. Invalid
+   input can therefore overwrite an existing file. Fixing atomicity and
+   failure persistence needs an explicit I/O policy decision, not an
+   unreviewed Dataset workaround.
+
+4. **P1 — Reconfiguration machinery survives the proposed deferral.**
+   `src/codecs/av_gstreamer/session.cpp` implements ordered `Change`
+   commands, drain/reconfigure barriers and generation tracking;
+   `av_webcodecs/codec.cpp` independently supports runtime reconfiguration.
+   GStreamer and browser tests exercise it. Ordinary Dataset writes
+   configure once per column. Reassess whether externally exposed codec
+   reconfiguration is justified before removing this nontrivial machinery;
+   do not silently break existing tests or sample-description changes.
+
+5. **P1 portability — PixelFormat support is backend-dependent.**
+   GStreamer accepts I420/NV12 and packs planes on explicit `to_bytes()`.
+   WebCodecs currently rejects I420/NV12 encoder inputs and decoder
+   output requests (`av_webcodecs/codec.cpp`), using an RGBA browser
+   transport instead. Thus a native Dataset with a constrained planar
+   `ImageSpec` is not assured to decode in a browser. No real browser
+   verification was run in this audit.
+
+6. **P1 performance evidence — Benchmark setup is not a clean default-path
+   parity comparison.** `benchmarks/dataset_bench.cpp` and
+   `benchmarks/nvidia_dataset_bench.cpp` call the real Dataset through
+   `tests/dataset_fixture.hpp`, but use test-specific `CodecCollector`
+   and private GStreamer pipelines. Do not treat their output as proof
+   of normal `Dataset::create/open` performance against PyAV/TorchCodec.
+   Consolidate benchmark setup onto the normal API before the M2 gate;
+   preserve targeted direct/queued pipeline microbenchmarks separately if
+   they are still needed.
+
+7. **P2 cleanup — Some reports describe retired interfaces.**
+   `docs/_internal/reports/public-header-audit.md` still lists deleted
+   `codecs/utils.hpp` and describes old image ownership. Historical
+   reports need clear dating, or cleanup where they claim to be current.
+   Codec-ID/profile restrictions already have a separate proposal at
+   `docs/_internal/todos/codec-configuration-simplification.md`; avoid a
+   second overlapping TODO.
+
+**Additional audit:** Integer-width and duplicated validation sites are
+classified in [numeric validation audit](reports/numeric-validation-audit.md).
+It identifies impossible checks, a check performed after narrowing, and a
+potential `uint64_t` bitrate-rounding overflow; the real GPAC/GStreamer/JS
+ABI boundaries must still be enforced.
+
+**Explicitly deferred:** Empty video track persistence remains the
+codec/container issue tracked at
+`docs/_internal/todos/empty-video-track-persistence.md`. DLPack, generic
+data codecs and compressed still-image passthrough remain out of scope.
+
+**Validation:** Fresh native CMake build passed and CTest passed **20/20**,
+including GStreamer, Dataset schema, seeking, Python proof of concept and
+benchmark smoke. `git diff --check` passed. On this host GStreamer CUDA,
+NVIDIA and Jetson tests are disabled; Emscripten is unavailable. No
+real-browser, Jetson, ASAN rerun or comparative throughput benchmark was
+performed for this audit. Existing uncommitted work was preserved.
+
+**Next decision:** Set the GStreamer lifecycle scope (especially midstream
+reconfiguration), then simplify the current `Backend<Encoding>` /
+`Driver<Input, Output>` stack without adding replacement abstraction
+layers. Check correctness after each self-contained refactor and measure
+direct/queued and seek performance before removing existing paths.
+Separately prioritize backend-native memory, non-destructive file creation,
+browser/Jetson validation and representative Dataset-level benchmarks.

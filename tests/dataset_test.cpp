@@ -1,10 +1,14 @@
-#include "mpds/dataset.hpp"
-#include "test_executor.hpp"
+#include "dataset_test_support.hpp"
+
 #include <array>
 #include <cassert>
+#include <cmath>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 using namespace mpds;
+using namespace mpds::test;
 
 namespace {
 template <class F> void rejects(F fn) {
@@ -16,45 +20,95 @@ template <class F> void rejects(F fn) {
     }
     assert(failed);
 }
+
+void check_pixel(const std::shared_ptr<const Image>& image, std::uint8_t expected) {
+    assert(std::abs(int(pixel(image)) - int(expected)) <= 3);
+}
 } // namespace
 
 int main() {
     auto file = std::make_shared<utils::MemoryFile>();
-    auto writer = Dataset::create(file, Metadata::parse(R"({"features":{
-        "a":{"type":"application/json","time_base":"1/1000"},
-        "b":{"type":"application/octet-stream","time_base":"1001/30000"}}})"),
-                                  test_schedule());
-    rejects([&] { writer->write(Timestamp(1, 1), {{"missing", Bytes{9}}}).get(); });
-    rejects([&] {
-        writer->write(Timestamp(1, 1), {{"a", Bytes{9}}, {"b", Tensor("|u1", {1}, {8})}}).get();
-    });
-    writer->write(Timestamp(1, 1), {{"a", Bytes{1}}}).get();
-    writer->write(Timestamp(1001, 30000), {{"b", Bytes{2}}}).get();
-    writer->write(Timestamp(2, 1), {{"a", Bytes{3}}}).get();
-    rejects([&] { writer->write(Timestamp(1, 1), {{"a", Bytes{4}}}).get(); });
+    const auto spec = video_schema({"a", "b"});
+    auto options = video_create_options();
+    options.columns["a"].timescale = 25;
+    options.columns["b"].timescale = 25;
+    options.spec = spec;
+    auto writer = create_dataset(file, std::move(options));
+
+    rejects([&] { writer->write(Timestamp(0, 25), {{"missing", video_frame(9)}}).get(); });
+    writer->write(Timestamp(0, 25), {{"a", video_frame(16)}}).get();
+    writer->write(Timestamp(1, 25), {{"a", video_frame(48)}, {"b", video_frame(80)}}).get();
+    writer->write(Timestamp(2, 25), {{"b", video_frame(112)}}).get();
+    writer->write(Timestamp(3, 25), {{"a", video_frame(144)}}).get();
+    rejects([&] { writer->write(Timestamp(2, 25), {{"a", video_frame(4)}}).get(); });
     writer->close().get();
     writer->close().get();
-    rejects([&] { writer->write(Timestamp(3, 1), {{"a", Bytes{4}}}).get(); });
-    auto reader = Dataset::open(file, test_schedule());
-    assert(reader->features().size() == 2);
-    assert(reader->read(Timestamp(0, 1)).get().empty());
-    assert(std::get<Bytes>(reader->read(Timestamp(1, 1)).get().at("a")) == Bytes{1});
-    auto previous = reader->read(Timestamp(3, 2), ReadMode::Previous).get();
-    assert(std::get<Bytes>(previous.at("a")) == Bytes{1});
-    assert(std::get<Bytes>(previous.at("b")) == Bytes{2});
-    const std::array<Timestamp, 4> times{Timestamp(2, 1), Timestamp(1, 1), Timestamp(2, 1),
-                                         Timestamp(0, 1)};
+
+    auto reader = open_dataset(file);
+    assert(reader->spec().columns.size() == 2);
+    auto at_zero = reader->read(Timestamp(0, 25)).get();
+    assert(at_zero.size() == 1 && at_zero.contains("a"));
+    check_pixel(at_zero.at("a"), 16);
+    auto at_one = reader->read(Timestamp(1, 25)).get();
+    assert(at_one.size() == 2);
+    check_pixel(at_one.at("a"), 48);
+    check_pixel(at_one.at("b"), 80);
+    auto at_two = reader->read(Timestamp(2, 25)).get();
+    assert(at_two.size() == 1 && at_two.contains("b"));
+    check_pixel(at_two.at("b"), 112);
+    auto previous = reader->read(Timestamp(5, 50), std::nullopt, ReadMode::Previous).get();
+    check_pixel(previous.at("a"), 48);
+    check_pixel(previous.at("b"), 112);
+
+    const std::array<std::string, 1> only_a{"a"};
+    auto selected =
+        reader->read(Timestamp(5, 50), std::span<const std::string>(only_a), ReadMode::Previous)
+            .get();
+    assert(selected.size() == 1 && selected.contains("a"));
+
+    const std::array<Timestamp, 4> times{Timestamp(3, 25), Timestamp(1, 25), Timestamp(3, 25),
+                                         Timestamp(0, 25)};
     auto batch = reader->read_batch(times).get();
-    assert(batch[0] == batch[2] && batch[3].empty());
-    auto iter = reader->iterate();
-    std::vector<Timestamp> seen;
-    while (auto row = iter.next().get())
-        seen.push_back(row->first);
-    assert(
-        (seen == std::vector<Timestamp>{Timestamp(1001, 30000), Timestamp(1, 1), Timestamp(2, 1)}));
+    assert(batch[0] == batch[2] && batch[3].size() == 1);
+    auto selected_batch = reader->read_batch(times, std::span<const std::string>(only_a)).get();
+    assert(selected_batch[0].size() == 1 && selected_batch[0].contains("a"));
+
+    auto range = reader->read_range();
+    std::vector<DatasetSample> seen;
+    while (auto sample = range.next().get())
+        seen.push_back(std::move(*sample));
+    assert(seen.size() == 5);
+    assert(seen[0].timestamp == Timestamp(0, 25) && seen[0].column == "a");
+    assert(seen[1].timestamp == Timestamp(1, 25) && seen[1].column == "a");
+    assert(seen[2].timestamp == Timestamp(1, 25) && seen[2].column == "b");
+    assert(seen[3].timestamp == Timestamp(2, 25) && seen[3].column == "b");
+    assert(seen[4].timestamp == Timestamp(3, 25) && seen[4].column == "a");
+    check_pixel(seen[0].value, 16);
+    check_pixel(seen[1].value, 48);
+    check_pixel(seen[2].value, 80);
+    check_pixel(seen[3].value, 112);
+    check_pixel(seen[4].value, 144);
+
     std::array<std::string, 0> none;
-    assert(reader->read(Timestamp(1, 1), none).get().empty());
-    rejects([&] { (void)reader->read_range(Timestamp{}, Timestamp(2, 1), Timestamp{}); });
+    assert(reader->read(Timestamp(1, 25), std::span<const std::string>(none)).get().empty());
+    auto bounded = reader->read_range(Timestamp(1, 25), Timestamp(3, 25));
+    auto first_bounded = bounded.next().get();
+    auto second_bounded = bounded.next().get();
+    auto third_bounded = bounded.next().get();
+    assert(first_bounded && first_bounded->timestamp == Timestamp(1, 25) &&
+           first_bounded->column == "a");
+    assert(second_bounded && second_bounded->timestamp == Timestamp(1, 25) &&
+           second_bounded->column == "b");
+    assert(third_bounded && third_bounded->timestamp == Timestamp(2, 25) &&
+           third_bounded->column == "b");
+    assert(!bounded.next().get());
+    auto selected_range = reader->read_range({}, {}, std::span<const std::string>(only_a));
+    auto selected_sample = selected_range.next().get();
+    assert(selected_sample && selected_sample->column == "a" &&
+           selected_sample->timestamp == Timestamp(0, 25));
+    auto empty_columns = reader->read_range({}, {}, std::span<const std::string>(none));
+    assert(!empty_columns.next().get());
+
     reader->close().get();
-    rejects([&] { reader->read(Timestamp(1, 1)).get(); });
+    rejects([&] { reader->read(Timestamp(1, 25)).get(); });
 }

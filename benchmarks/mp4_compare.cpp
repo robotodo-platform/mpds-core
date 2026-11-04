@@ -1,7 +1,7 @@
 #include "../tests/codec_collector.hpp"
+#include "../tests/test_image.hpp"
 #include "mpds/codecs/av_codec.hpp"
 #include "mpds/codecs/gstreamer.hpp"
-#include "mpds/codecs/utils.hpp"
 #include "mpds/container/mp4.hpp"
 #include "mpds/utils/io.hpp"
 
@@ -29,18 +29,7 @@ std::uint32_t checksum(const mpds::av::Bytes& bytes) {
 }
 
 std::uint32_t checksum_image(const mpds::Image& image) {
-    if (image.format() != mpds::PixelFormat::YUV420P)
-        throw std::runtime_error("comparison requires native I420 output");
-
-    std::uint32_t result = 0;
-    for (const auto& plane : image.planes()) {
-        const auto& shape = plane.shape();
-        for (std::size_t row = 0; row < shape[0]; ++row) {
-            const auto* bytes = plane.data() + row * plane.strides()[0];
-            result = static_cast<std::uint32_t>(crc32(result, bytes, static_cast<uInt>(shape[1])));
-        }
-    }
-    return result;
+    return checksum(mpds::test::image_bytes(image));
 }
 
 std::uint32_t checksum_frame(const mpds::test::MediaBuffer& frame) {
@@ -70,17 +59,18 @@ std::unique_ptr<mpds::test::CodecCollector> decoder(bool cuda) {
     const bool extra_stages = std::getenv("MPDS_COMPARE_EXTRA_STAGES") != nullptr;
     mpds::test::Pipeline config{
         {"video/x-h264", {{"stream-format", "avc"}, {"alignment", "au"}}},
-        cuda ? std::vector<mpds::av::detail::GStreamerElement>{{"h264parse", {}},
-                                                       {"nvh264dec", {}},
-                                                       {"cudadownload", {}},
-                                                       {"videoconvert", {}}}
-        : extra_stages
-            ? std::vector<mpds::av::detail::GStreamerElement>{{"h264parse", {}},
-                                                      {"avdec_h264",
-                                                       {{"max-threads", 1}, {"thread-type", 2}}},
-                                                      {"videoconvert", {}}}
-            : std::vector<mpds::av::detail::GStreamerElement>{{"avdec_h264",
-                                                       {{"max-threads", 1}, {"thread-type", 2}}}},
+        cuda           ? std::vector<mpds::av::detail::GStreamerElement>{{"h264parse", {}},
+                                                                         {"nvh264dec", {}},
+                                                                         {"cudadownload", {}},
+                                                                         {"videoconvert", {}}}
+        : extra_stages ? std::vector<mpds::av::detail::GStreamerElement>{{"h264parse", {}},
+                                                                         {"avdec_h264",
+                                                                          {{"max-threads", 1},
+                                                                           {"thread-type", 2}}},
+                                                                         {"videoconvert", {}}}
+                       : std::vector<mpds::av::detail::GStreamerElement>{{"avdec_h264",
+                                                                          {{"max-threads", 1},
+                                                                           {"thread-type", 2}}}},
         mpds::av::detail::GStreamerCaps{"video/x-raw", {{"format", "I420"}}},
         mpds::av::detail::GStreamerInputMode::Direct};
     config.image_output = std::getenv("MPDS_COMPARE_NATIVE_IMAGE") != nullptr;
@@ -131,8 +121,8 @@ int main(int argc, char** argv) {
         const auto tracks = container.tracks();
         if (tracks.size() != 1)
             throw std::runtime_error("expected one MP4 track");
-        const auto source = container.codec_parameters(0);
-        if (source.codec != mpds::av::CodecId::H264)
+        const auto source = container.video_config(0);
+        if (!source.codec_id.starts_with("avc1.") && !source.codec_id.starts_with("avc3."))
             throw std::runtime_error("expected H.264 track");
         const auto count = container.count(0);
         const auto timescale = tracks[0].timescale;
@@ -147,17 +137,17 @@ int main(int argc, char** argv) {
         const auto demux_us = per_op_us(start, count);
 
         auto codec = decoder(cuda);
-        (void)codec->configure_input(source);
+        codec->configure(source);
         std::vector<std::uint32_t> references(count, 0);
         std::vector<bool> received(count, false);
         std::size_t decoded = 0;
         auto check_frame_size = [&](const mpds::test::MediaBuffer& frame) {
             if (frame.image) {
                 if (frame.image->width() != width || frame.image->height() != height ||
-                    frame.image->format() != mpds::PixelFormat::YUV420P || !frame.data.empty())
+                    frame.image->pixel_format() != mpds::PixelFormat::RGB || !frame.data.empty())
                     throw std::runtime_error("native decoded Image has unexpected layout");
-            } else if (frame.data.size() != static_cast<std::size_t>(width) * height * 3 / 2) {
-                throw std::runtime_error("decoded buffer is not packed I420");
+            } else if (frame.data.size() != static_cast<std::size_t>(width) * height * 3) {
+                throw std::runtime_error("decoded buffer is not packed RGB");
             }
         };
         auto accept = [&](const mpds::test::MediaBuffer& frame) {
@@ -231,7 +221,7 @@ int main(int argc, char** argv) {
                 std::chrono::duration<double, std::micro>(Clock::now() - phase).count();
             ++profile.resets;
             phase = Clock::now();
-            (void)codec->configure_input(source);
+            codec->configure(source);
             profile.configure_us +=
                 std::chrono::duration<double, std::micro>(Clock::now() - phase).count();
             bool found = false;

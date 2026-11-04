@@ -23,13 +23,12 @@ class SerialExecutor {
     Schedule schedule();
 
   private:
-    void post(std::function<void()> callback);
-    void run();
+    struct State;
 
-    std::mutex mutex_;
-    std::condition_variable ready_;
-    std::deque<std::function<void()>> callbacks_;
-    bool stopping_ = false;
+    static void post(const std::shared_ptr<State>& state, std::function<void()> callback);
+    static void run(std::shared_ptr<State> state);
+
+    std::shared_ptr<State> state_;
     std::thread worker_;
 };
 

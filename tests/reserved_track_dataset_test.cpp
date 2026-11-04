@@ -1,10 +1,11 @@
+#include "dataset_test_support.hpp"
 #include "mpds/container/mp4.hpp"
-#include "mpds/dataset.hpp"
-#include "test_executor.hpp"
-#include "typed_codec_fakes.hpp"
+
 #include <cassert>
+#include <cmath>
 
 using namespace mpds;
+using namespace mpds::test;
 
 template <class F> void rejects(F fn) {
     bool rejected = false;
@@ -16,52 +17,62 @@ template <class F> void rejects(F fn) {
     assert(rejected);
 }
 
+void check_pixel(const std::shared_ptr<const mpds::Image>& image, std::uint8_t expected) {
+    assert(std::abs(int(pixel(image)) - int(expected)) <= 4);
+}
+
 int main() {
-    const auto schema = Metadata::parse(R"({"features":{
-        "video":{"type":"video/mjpeg","index":0,"time_base":"1/1000"},
-        "label":{"type":"application/json","index":1,"time_base":"1/1000"}}})");
-    auto counts = std::make_shared<test::CodecCounts>();
-    auto factory = [counts](const FeatureInfo&, utils::Schedule init) {
-        auto encoder = std::make_unique<test::TestVideoEncoder>(std::move(init), counts);
-        encoder->configure({"mjpeg", 1, 1});
-        return encoder;
-    };
+    const auto schema = video_schema({"video", "rear"});
+    auto options = video_create_options();
     auto file = std::make_shared<utils::MemoryFile>();
-    auto writer = Dataset::create(file, schema, test_schedule(), factory);
-    rejects(
-        [&] { writer->write(Timestamp(1, 1), {{"video", Bytes{7}}, {"label", Bytes{8}}}).get(); });
-    assert(counts->inputs == 0);
-    writer->write(Timestamp(1, 1), {{"label", Bytes{8}}}).get();
-    writer->write(Timestamp(2, 1), {{"video", test::gray(17)}}).get();
+    options.spec = schema;
+    auto writer = create_dataset(file, std::move(options));
+
+    // Validate the complete row before either column's encoder receives input.
+    auto wrong = std::make_shared<TensorImage>(
+        32, 32, PixelFormat::L, Buffer::from_vector(Bytes(32 * 32, 128)));
+    rejects([&] {
+        writer->write(Timestamp(1, 25), {{"video", video_frame(32)}, {"rear", std::move(wrong)}})
+            .get();
+    });
+
+    // The initial zero timestamp is held until each track clock is resolved.
+    writer->write(Timestamp(0, 25), {{"rear", video_frame(64)}}).get();
+    writer->write(Timestamp(1, 25), {{"video", video_frame(96)}}).get();
+    writer->write(Timestamp(2, 25), {{"rear", video_frame(128)}}).get();
     writer->close().get();
+
     av::MP4Container stored(file);
-    assert(stored.tracks().at(0).id == 1 && stored.tracks().at(1).id == 2);
-    assert(stored.count(0) == 1 && stored.count(1) == 1);
-    assert(stored.read_sample(0, 0).payload == Bytes{17});
-    // Missing negotiated configuration must fail closed at finalization.
-    counts = std::make_shared<test::CodecCounts>();
-    counts->omit_metadata = true;
-    auto bad = Dataset::create(std::make_shared<utils::MemoryFile>(), schema, test_schedule(),
-                               [counts](const FeatureInfo&, utils::Schedule init) {
-                                   auto encoder = std::make_unique<test::TestVideoEncoder>(
-                                       std::move(init), counts);
-                                   encoder->configure({"mjpeg", 1, 1});
-                                   return encoder;
-                               });
-    bad->write(Timestamp{}, {{"video", test::gray(5)}}).get();
-    rejects([&] { bad->close().get(); });
-    rejects([&] { bad->write(Timestamp(1, 1), {{"label", Bytes{1}}}).get(); });
-    // Accepted asynchronous encoder failures also prevent finalization/retry.
-    counts = std::make_shared<test::CodecCounts>();
-    counts->fail_at = 1;
-    auto failed = Dataset::create(std::make_shared<utils::MemoryFile>(), schema, test_schedule(),
-                                  [counts](const FeatureInfo&, utils::Schedule init) {
-                                      auto encoder = std::make_unique<test::TestVideoEncoder>(
-                                          std::move(init), counts);
-                                      encoder->configure({"mjpeg", 1, 1});
-                                      return encoder;
-                                  });
-    failed->write(Timestamp{}, {{"video", test::gray(5)}}).get();
-    test_executor().sync();
-    rejects([&] { failed->close().get(); });
+    const auto video_track = *stored.track_for_title("video");
+    const auto rear_track = *stored.track_for_title("rear");
+    assert(video_track != rear_track);
+    assert(stored.track_kind(video_track) == av::MP4Container::TrackKind::Video);
+    assert(stored.track_kind(rear_track) == av::MP4Container::TrackKind::Video);
+    assert(stored.count(video_track) == 1 && stored.count(rear_track) == 2);
+
+    auto reader = open_dataset(file);
+    check_pixel(reader->read(Timestamp(1, 25)).get().at("video"), 96);
+    check_pixel(reader->read(Timestamp(2, 25)).get().at("rear"), 128);
+    reader->close().get();
+
+    // Codec construction is owned by the codec layer; with first-frame
+    // configuration, invalid encoder selections fail on the first write.
+    auto invalid_codec = video_create_options();
+    invalid_codec.columns["video"].encoder = "gstreamer:mpds-no-such-encoder";
+    invalid_codec.spec = video_schema({"video"});
+    auto invalid_writer =
+        create_dataset(std::make_shared<utils::MemoryFile>(), std::move(invalid_codec));
+    rejects([&] {
+        invalid_writer->write(Timestamp(0, 25), {{"video", video_frame(64)}}).get();
+    });
+
+    // A schema image column cannot silently bind to an MP4 metadata/data track.
+    {
+        auto data_track_file = std::make_shared<utils::MemoryFile>();
+        av::MP4Container container(data_track_file, av::MP4Container::Mode::Write);
+        container.add_data_track(1000, 0, "video");
+        container.set_metadata("mpds_metadata", video_schema({"video"}).serialize());
+        container.finalize();
+        rejects([&] { Dataset::open(data_track_file).get(); });
+    }
 }

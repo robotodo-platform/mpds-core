@@ -213,7 +213,7 @@ had asynchronously produced decoded pictures, but the queued pipeline's
 `FLUSH_START` followed by `FLUSH_STOP` downstream from the source pad, then
 wait for the NULL transition and restart. This discards delayed decoder
 pictures before destroying the old state; no changes to Dataset, MP4Container,
-feature handlers, or decoder factory configuration are needed. The existing
+or decoder factory configuration are needed. The existing
 direct-mode in-place flush remains unchanged.
 
 **Validation after fix:** The 320×180 smoke test, 720p B=0/B=2, and 1080p
@@ -315,7 +315,7 @@ The AV backend now exposes `av::make_gstreamer_cuda_context(device_id)` and
 an optional `GStreamerEncoderOptions::cuda_context` or `GStreamerDecoderOptions::cuda_context` shared pointer. Independent
 encoder/decoder sessions can use the *same* GStreamer CUDA device context;
 its lifetime is tied to reference-counted session/configuration ownership,
-not to Dataset or feature handlers. There is no automatic global cache.
+not to Dataset. There is no automatic global cache.
 The implementation uses GStreamer's supported `GstContext` propagation and
 is compiled only when its CUDA runtime library is found; the CUDA developer
 SDK is not required merely to use its opaque context API. The caller must
@@ -349,17 +349,63 @@ Example of sharing an AV-layer context without exposing pipelines:
 
 ```cpp
 auto cuda = mpds::av::make_gstreamer_cuda_context(0);
-mpds::av::GStreamerEncoderOptions encoder{.plugin = "nvh264enc", .cuda_context = cuda};
-mpds::av::GStreamerDecoderOptions decoder{.plugin = "nvh264dec", .cuda_context = cuda};
+mpds::av::GStreamerEncoderOptions encoder{.cuda_context = cuda};
+mpds::av::GStreamerDecoderOptions decoder{.cuda_context = cuda};
+auto writer = mpds::av::make_gstreamer_encoder("nvh264enc", encoder, schedule);
+auto reader = mpds::av::make_gstreamer_decoder("nvh264dec", decoder, schedule);
 ```
 
-The current `CodecSession`/Dataset output remains CPU bytes. Native
+The current Dataset Image output remains CPU-owned; GPU-resident output has
+not been validated. Native
 Jetson AGX Thor B=0 V4L2/NVMM encode/decode has subsequently been validated
 in [the Thor report](jetson-thor-hardware-validation.md). However, Thor
 V4L2 B-frame MP4 is affected by incorrect PTS/DTS despite actual B-slices;
 GPU-resident output and concurrent multi-device stress remain separate
-validation work. This feature does **not** create a new feature handler
-or Dataset codec-registration API.
+validation work. This feature does **not** change Dataset codec-factory
+contracts or add a backend cache.
+
+### Unified CPU/CUDA input caps — 4 November 2026
+
+The public NVENC encoder now forwards the actual input sample's caps via
+`gst_app_src_push_sample()`; the backend uses `cudaupload ! cudaconvert`
+and retains one configured encoder across changes between system memory
+and `memory:CUDAMemory`. RTX 4060 integration tests passed CPU/CUDA
+alternating RGB24 and NV12 frames with independently decoded image-content
+checks. No input-memory API or second pipeline-lifecycle path was added.
+
+Follow-up verification on the RTX 4060 ran `mpds_nvenc_rgb_gray_tests` and
+`mpds_nvenc_cuda_handoff_tests` with `G_DEBUG=fatal-criticals`. Both passed;
+the latter uses 12 alternating CPU/CUDA frames for **each** of RGB24 and NV12,
+checks every decoded frame, and retains the native CUDA samples after shutting
+down their producer. The backend no longer inspects `gst.cuda.memory` or
+rejects inputs based on a separate memory-domain rule; GStreamer receives
+the native sample caps and negotiates the input itself. Pixel-format and
+dimensions checks remain independent of memory negotiation.
+
+**NVDEC negotiation failure resolved (4 November 2026):** The Dataset fixture
+uses the selected `gstreamer:nvh264dec` backend, not the test's handwritten
+pipeline. Its actual decoder pipeline omitted `h264parse` and passed the
+MP4 `video/x-h264,stream-format=avc,codec_data=...` caps straight to NVDEC;
+`nvh264dec:sink` rejected them with `GST_FLOW_NOT_NEGOTIATED`. The backend
+now inserts the standard GStreamer H.264/H.265 parser ahead of the corresponding
+NVDEC decoder. The test's I420-sized decoded-frame expectation was also
+updated to match Dataset's RGB24 output. On RTX 4060, all five NVIDIA CTest
+cases pass, including queued/direct Dataset roundtrips and the NVIDIA Dataset
+benchmark smoke test. No MPDS-side bitstream conversion or special-case
+negotiation was added. Jetson/NVMM validation remains deferred.
+
+An **isolated GStreamer graph comparison** used 1280×720 RGB, 120 synthetic
+black frames and NVENC B=0. Seven runs alternated order; medians include
+pipeline setup and drain, not MPDS Dataset or appsrc overhead:
+
+| Graph | Median elapsed |
+| --- | ---: |
+| `videoconvert ! NV12 ! nvh264enc` | 0.527 s |
+| `cudaupload ! cudaconvert ! CUDA NV12 ! nvh264enc` | 0.294 s |
+
+The CUDA conversion graph was approximately 1.79× faster in this isolated
+case. These are not compression-quality-matched, real-image, or Dataset
+performance results; a Dataset-level comparison remains necessary.
 
 ## Reproduction
 
@@ -385,5 +431,5 @@ MPDS_BENCH_SHARE_CUDA_CONTEXT=1 G_DEBUG=fatal-criticals \
 the Thor B-frame presentation-timestamp issue, and test GPU-resident
 output and concurrent/multi-device context lifetime where supported.
 Explicit CUDA context sharing is opt-in and verified on RTX and Thor's
-CUDA codec path; it is not an NVMM/V4L2 sharing contract. Custom
-feature-handler and Dataset API design is a separate P1 gate.
+CUDA codec path; it is not an NVMM/V4L2 sharing contract. Typed data-codec
+registration remains a separate P1 design task.

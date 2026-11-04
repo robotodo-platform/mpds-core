@@ -10,40 +10,45 @@ WebCodecs for browser WebAssembly builds.
 
 ## Capabilities
 
-- Read and write MP4-backed MPDS datasets with typed feature declarations.
-- Exact rational timestamps, sparse features, independent track seeking,
+- Read and write MP4-backed MPDS **video** datasets with V2 schema declarations.
+- Exact rational timestamps, sparse video samples, independent track seeking,
   batch access, and asynchronous iteration.
-- Video encode/decode and opaque data-track access. JSON, NPY, and
-  ArrayCodec feature serialization are deferred until codec registration is designed.
+- Native GStreamer and browser WebCodecs video encode/decode. Dataset rejects
+  nonvideo columns; JSON, NPY and ArrayCodec encoding remain deferred.
 - Independent readers sharing immutable MP4 indexes.
 
-The C++ Dataset API is still under development. Feature metadata is supported,
-but typed data codecs and language bindings are not yet implemented.
+The C++ Dataset API is still under development. Typed nonvideo codecs remain
+deferred; the native Python Dataset/Image proof of concept is available.
+
+## Develop and run the notebooks
+
+```sh
+pixi install
+pixi run build
+```
+
+Create or open any number of notebooks under the ignored `workspaces/`
+directory in VS Code. Select a compatible **C++20** or **Python 3** kernel,
+then run the cells. Pixi installs MPDS and its native build dependencies,
+without requiring manual CMake or library-path setup. Notebook kernels are
+managed by the user's VS Code/Jupyter setup, not this Pixi environment. See
+[development](docs/development.md) for details. Notebook names, organization
+and contents are entirely up to the user; Git does not track them.
 
 ## C++ Hello World
 
-The first example calls `Dataset::create(path, schema)` and
-`Dataset::open(path)` to write an MPDS message to an MP4 file and read it
-back. It uses an opaque text payload, so no GStreamer encoder or
-JSON/ArrayCodec support is needed. Dataset owns its container and, for
+The first example calls `Dataset::create(path, CreateOptions{.spec = schema})`
+and `Dataset::open(path)` to write and read an MPDS video dataset backed by MP4.
+Dataset owns its video codec backend and container and, for
 native builds, a serial executor. Custom storage can be supplied through
 the MPDS `FileIO` interface instead of a filesystem path.
 
-```sh
-pixi run configure
-cmake --build build/pixi --target mpds_hello_world
-./build/pixi/mpds_hello_world build/hello_world.mp4
-```
-
-See [examples/hello_world.cpp](examples/hello_world.cpp) for the C++ source.
+Local C++ and Python samples live under the gitignored `workspaces/` directory;
+they are not build dependencies.
 
 ## Build and test
 
-```sh
-git submodule update --init --recursive
-pixi install
-pixi run test
-```
+Run `pixi run test` for native correctness checks after building.
 
 For build and test instructions, see [development](docs/development.md).
 Architecture, the active [R3 development plan](docs/_internal/dev-plan-r3.md),

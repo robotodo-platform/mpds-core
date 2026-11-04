@@ -1,13 +1,17 @@
+#include "dataset_test_support.hpp"
 #include "mpds/container/mp4.hpp"
-#include "mpds/dataset.hpp"
 #include "mpds/utils/fraction.hpp"
-#include "test_executor.hpp"
+
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <type_traits>
+#include <vector>
 
 using mpds::utils::Fraction;
+using namespace mpds::test;
+
 static_assert(!std::is_convertible_v<std::int64_t, Fraction>);
 static_assert(!std::is_convertible_v<double, Fraction>);
 static_assert(!std::is_convertible_v<std::chrono::system_clock::time_point, Fraction>);
@@ -15,15 +19,6 @@ static_assert(std::is_same_v<mpds::Timestamp, Fraction>);
 static_assert(std::is_same_v<decltype(mpds::av::Packet::timestamp), Fraction>);
 
 namespace {
-mpds::Bytes opaque(std::string_view text) {
-    return {text.begin(), text.end()};
-}
-
-std::int64_t number(const mpds::Row& row, const char* feature) {
-    const auto& bytes = std::get<mpds::Bytes>(row.at(feature));
-    return std::stoll(std::string(bytes.begin(), bytes.end()));
-}
-
 template <class F> void rejects(F&& fn) {
     bool failed = false;
     try {
@@ -32,6 +27,10 @@ template <class F> void rejects(F&& fn) {
         failed = true;
     }
     assert(failed);
+}
+
+void check_pixel(const std::shared_ptr<const mpds::Image>& image, std::uint8_t expected) {
+    assert(std::abs(int(pixel(image)) - int(expected)) <= 4);
 }
 } // namespace
 
@@ -83,107 +82,96 @@ int main() {
     rejects([] { (void)(Fraction(INT64_MAX, 1) + Fraction(1, 1)); });
     rejects([] { (void)(Fraction(INT64_MIN, 1) - Fraction(1, 1)); });
 
-    // MPDS metadata 1001/30000 can be represented without rounding by an MP4
-    // timescale of 30000. A nanosecond approximation must be rejected.
+    // The encoder's 30000/1001 frame clock and MP4's 30000 timescale preserve
+    // these rational frame timestamps exactly. Nanosecond rounding is rejected.
     auto file = std::make_shared<mpds::utils::MemoryFile>();
     {
-        auto writer = mpds::Dataset::create(
-            file,
-            mpds::Metadata::parse(
-                R"({"features":{"frames":{"type":"application/json","time_base":"1001/30000"}}})"),
-            test_schedule());
-
+        auto options = video_create_options();
+        options.columns["frames"].timescale = 30000;
+        options.columns["frames"].framerate = 30000.0 / 1001.0;
+        options.spec = video_schema({"frames"});
+        auto writer = create_dataset(file, std::move(options));
         rejects([&] {
-            writer->write(Fraction::nanoseconds(33'366'667), {{"frames", opaque("99")}}).get();
+            writer->write(Fraction::nanoseconds(33'366'667), {{"frames", video_frame(200)}}).get();
         });
-        writer->write(Fraction(1001, 30000), {{"frames", opaque("1")}}).get();
-        writer->write(Fraction(2002, 30000), {{"frames", opaque("2")}}).get();
-        rejects([&] { writer->write(Fraction(2002, 30000), {{"frames", opaque("3")}}).get(); });
+        writer->write(Fraction(1001, 30000), {{"frames", video_frame(32)}}).get();
+        writer->write(Fraction(2002, 30000), {{"frames", video_frame(96)}}).get();
+        rejects(
+            [&] { writer->write(Fraction(2002, 30000), {{"frames", video_frame(160)}}).get(); });
         writer->close().get();
     }
     {
-        auto storage = std::make_shared<mpds::av::MP4Container>(file);
-        auto reader = mpds::Dataset::open(file, test_schedule());
-        assert(number(reader->read(Fraction(1001, 30000)).get(), "frames") == 1);
-        assert(number(reader->read(Fraction(2002, 30000)).get(), "frames") == 2);
+        auto reader = open_dataset(file);
+        check_pixel(reader->read(Fraction(1001, 30000)).get().at("frames"), 32);
+        check_pixel(reader->read(Fraction(2002, 30000)).get().at("frames"), 96);
         assert(reader->read(Fraction::nanoseconds(33'366'667)).get().empty());
-        assert(number(reader->read(Fraction(1001, 30000), mpds::ReadMode::Previous).get(),
-                      "frames") == 1);
-        auto timeline = reader->iterate();
+        check_pixel(reader->read(Fraction(1001, 30000), std::nullopt, mpds::ReadMode::Previous)
+                        .get()
+                        .at("frames"),
+                    32);
+        auto timeline = reader->read_range();
         auto first = timeline.next().get(), second = timeline.next().get();
-        assert(first && first->first == Fraction(1001, 30000));
-        assert(second && second->first == Fraction(2002, 30000));
+        assert(first && first->timestamp == Fraction(1001, 30000) && first->column == "frames");
+        assert(second && second->timestamp == Fraction(2002, 30000) && second->column == "frames");
         assert(!timeline.next().get());
         reader->close().get();
     }
 
-    // MP4 can represent two samples closer together than one nanosecond.
-    // Dataset must not merge them when enumerating or querying timestamps.
+    // MP4 itself retains sub-nanosecond timestamps; GStreamer Dataset clocks
+    // are nanosecond-based, so this precision is verified at the container layer.
     file = std::make_shared<mpds::utils::MemoryFile>();
     {
-        auto writer = mpds::Dataset::create(
-            file,
-            mpds::Metadata::parse(
-                R"({"features":{"x":{"type":"application/json","time_base":"1/2000000000"}}})"),
-            test_schedule());
-        writer->write(Fraction(1, 2000000000), {{"x", opaque("1")}}).get();
-        writer->write(Fraction(1, 1000000000), {{"x", opaque("2")}}).get();
-        writer->close().get();
+        mpds::av::MP4Container writer(file, mpds::av::MP4Container::Mode::Write);
+        const auto track = writer.add_data_track(2'000'000'000, 0, "fraction");
+        writer.write_data_sample(track, Fraction(1, 2'000'000'000), mpds::Bytes{1});
+        writer.write_data_sample(track, Fraction(1, 1'000'000'000), mpds::Bytes{2});
+        writer.finalize();
     }
     {
-        auto storage = std::make_shared<mpds::av::MP4Container>(file);
-        auto reader = mpds::Dataset::open(file, test_schedule());
-        auto it = reader->iterate();
-        auto first = it.next().get(), second = it.next().get();
-        assert(first && first->first == Fraction(1, 2000000000));
-        assert(second && second->first == Fraction(1, 1000000000));
-        assert(!it.next().get());
-        assert(reader->read(Fraction::nanoseconds(0)).get().empty());
-        assert(number(reader->read(Fraction(1, 2000000000)).get(), "x") == 1);
-        assert(reader->read(Fraction(INT64_MAX, 1)).get().empty());
-        assert(reader->read(Fraction(INT64_MIN, 1), mpds::ReadMode::Previous).get().empty());
-        assert(number(reader->read(Fraction(INT64_MAX, 1), mpds::ReadMode::Previous).get(), "x") ==
-               2);
-        reader->close().get();
+        mpds::av::MP4Container reader(file);
+        assert(reader.timestamps(0) == (std::vector<mpds::av::Timestamp>{1, 2}));
+        assert(reader.presentation_time_at(0, 0) == Fraction(1, 2'000'000'000));
+        assert(reader.presentation_time_at(0, 1) == Fraction(1, 1'000'000'000));
     }
 
-    // MPDS feature clocks are independent: the first sample is not
-    // implicitly rebased to zero when the file is reopened.
+    // Dataset columns have independent clocks and preserve their nonzero origins.
     file = std::make_shared<mpds::utils::MemoryFile>();
     {
-        auto writer = mpds::Dataset::create(
-            file,
-            mpds::Metadata::parse(
-                R"({"features":{"a":{"type":"application/json","time_base":"1/1000"},"b":{"type":"application/json","time_base":"1001/30000"}}})"),
-            test_schedule());
-        writer->write(Fraction(7, 2), {{"a", opaque("11")}}).get();
-        writer->write(Fraction(10, 1), {{"b", opaque("22")}}).get();
-        writer->write(Fraction(11, 1), {{"a", opaque("33")}}).get();
+        auto options = video_create_options();
+        options.columns["a"].timescale = 1000;
+        options.columns["b"].timescale = 30000;
+        options.spec = video_schema({"a", "b"});
+        auto writer = create_dataset(file, std::move(options));
+        writer->write(Fraction(1, 25), {{"a", video_frame(32)}}).get();
+        writer->write(Fraction(2, 25), {{"b", video_frame(80)}}).get();
+        writer->write(Fraction(2, 25), {{"a", video_frame(128)}}).get();
         writer->close().get();
     }
     {
         auto storage = std::make_shared<mpds::av::MP4Container>(file);
-        auto reader = mpds::Dataset::open(file, test_schedule());
-        assert(storage->timestamps(0) == (std::vector<mpds::av::Timestamp>{3500, 11000}));
-        assert(storage->timestamps(1) == (std::vector<mpds::av::Timestamp>{300000}));
-        assert(reader->read(Fraction(3, 1)).get().empty());
-        assert(reader->read(Fraction(3, 1), mpds::ReadMode::Previous).get().empty());
-        assert(number(reader->read(Fraction(7, 2)).get(), "a") == 11);
-        assert(!reader->read(Fraction(7, 2)).get().contains("b"));
-        assert(reader->read(Fraction(9, 1)).get().empty());
-        const auto at_ten = reader->read(Fraction(10, 1)).get();
-        assert(at_ten.size() == 1 && at_ten.contains("b"));
-        assert(number(at_ten, "b") == 22);
-        const auto previous = reader->read(Fraction(21, 2), mpds::ReadMode::Previous).get();
+        auto reader = open_dataset(file);
+        assert(storage->timestamps(0) == (std::vector<mpds::av::Timestamp>{40, 80}));
+        assert(storage->timestamps(1) == (std::vector<mpds::av::Timestamp>{2400}));
+        assert(reader->read(Fraction(0, 1)).get().empty());
+        assert(reader->read(Fraction(0, 1), std::nullopt, mpds::ReadMode::Previous).get().empty());
+        check_pixel(reader->read(Fraction(1, 25)).get().at("a"), 32);
+        assert(!reader->read(Fraction(1, 25)).get().contains("b"));
+        assert(reader->read(Fraction(3, 50)).get().empty());
+        const auto at_two = reader->read(Fraction(2, 25)).get();
+        assert(at_two.size() == 2);
+        check_pixel(at_two.at("a"), 128);
+        check_pixel(at_two.at("b"), 80);
+        const auto previous =
+            reader->read(Fraction(3, 25), std::nullopt, mpds::ReadMode::Previous).get();
         assert(previous.size() == 2);
-        assert(number(previous, "a") == 11);
-        assert(number(previous, "b") == 22);
-        const std::vector<mpds::Timestamp> expected{Fraction(7, 2), Fraction(10, 1),
-                                                    Fraction(11, 1)};
-        auto iterator = reader->iterate();
-        for (auto t : expected) {
+        check_pixel(previous.at("a"), 128);
+        check_pixel(previous.at("b"), 80);
+        const std::vector<std::pair<mpds::Timestamp, std::string>> expected{
+            {Fraction(1, 25), "a"}, {Fraction(2, 25), "a"}, {Fraction(2, 25), "b"}};
+        auto iterator = reader->read_range();
+        for (const auto& [timestamp, column] : expected) {
             auto item = iterator.next().get();
-            assert(item && item->first == t && item->second.size() == 1);
+            assert(item && item->timestamp == timestamp && item->column == column);
         }
         assert(!iterator.next().get());
         reader->close().get();

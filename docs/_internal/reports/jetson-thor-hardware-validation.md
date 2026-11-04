@@ -33,7 +33,10 @@ The optional CUDA `GStreamerCudaContext` sharing API was also exercised on Thor 
 - Optional GPAC static link dependencies (`avdevice`, `avfilter`, `vorbis`, `nghttp2`, `lzma`, `GL`, and `GLU`) are discovered conditionally. Thor lacked several optional development links, while its compiled GPAC needed `lzma`/`GL`/`GLU`.
 - Jetson B=0 V4L2 Dataset integration has separate opt-in queued/direct CTests. B=2 uses Main profile to prevent the Baseline+B hang, but the timestamp correctness test remains gated by `MPDS_TEST_JETSON_BFRAMES=ON`: the encoder's wrong presentation timestamp mapping makes MP4 seek/decode incorrect. A passing standalone encoder EOS is insufficient.
 
-None of these changes require modifying feature-handler, Dataset, or MP4Container APIs. The native and external device builds still use statically integrated GPAC, simdjson and msgpack-cxx as intended.
+These changes stay within the AV backend; they do not require Dataset or
+MP4Container API changes. The current build statically integrates GPAC and
+uses jsoncons for DatasetSpec serialization. simdjson and msgpack-cxx are not
+MPDS-core dependencies.
 
 ## Thor V4L2 B-frame diagnosis (29 October 2026)
 
@@ -128,4 +131,4 @@ MPDS_BENCH_SHARE_CUDA_CONTEXT=1 G_DEBUG=fatal-criticals \
   ./build/mpds_nvidia_dataset_bench 1280 720 72 32 2
 ```
 
-**Next:** Resolve the queued V4L2 segment-event warning, investigate or obtain a fix for the V4L2 B-frame timestamp bug (or use CUDA `nvh264enc` where B-frames are needed), and profile GPU-resident image ownership and batched seeks. Orin requires its own validation. Keep this work in the AV layer; custom feature-handler and Dataset API design remains a separate P1 decision gate.
+**Next:** Resolve the queued V4L2 segment-event warning, investigate or obtain a fix for the V4L2 B-frame timestamp bug (or use CUDA `nvh264enc` where B-frames are needed), and profile GPU-resident image ownership and batched seeks. Orin requires its own validation. Keep this work in the AV layer; typed data-codec registration remains a separate P1 design task.

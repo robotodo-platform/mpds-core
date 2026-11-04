@@ -22,17 +22,24 @@ int main() {
 
     DatasetSpec spec{
         .index = DataType::Fraction,
-        .columns = {
-            {"camera", ImageSpec{.shape = {224, 224, 3}, .pixel_format = PixelFormat::RGB}},
-            {"imu", ArraySpec{.shape = {3}, .dtype = DataType::Float32}},
-            {"temperature", DataType::Float32},
-            {"frame_id", DataType::Int64},
-            {"label", DataType::String},
-            {"blob", DataType::Bytes},
-        },
+        .columns =
+            {
+                {"camera", ImageSpec{.shape = std::vector<std::size_t>{224, 224, 3},
+                                     .pixel_format = PixelFormat::RGB}},
+                {"camera_yuv420p", ImageSpec{std::vector<std::size_t>{224, 224}, PixelFormat::YUV420P}},
+                {"camera_nv12", ImageSpec{std::vector<std::size_t>{224, 224}, PixelFormat::NV12}},
+                {"imu", ArraySpec{.shape = {3}, .dtype = DataType::Float32}},
+                {"temperature", DataType::Float32},
+                {"frame_id", DataType::Int64},
+                {"label", DataType::String},
+                {"blob", DataType::Bytes},
+            },
     };
     const auto json = spec.serialize();
     assert(json.find("\"version\":\"2.0.0\"") != std::string::npos);
+    assert(json.find("\"pixel_format\":\"rgb24\"") != std::string::npos);
+    assert(json.find("\"pixel_format\":\"yuv420p\"") != std::string::npos);
+    assert(json.find("\"pixel_format\":\"nv12\"") != std::string::npos);
     assert(json.find("\"type\":{\"name\":\"float32\"}") != std::string::npos);
     const auto parsed = DatasetSpec::parse(json);
     assert(parsed.index == DataType::Fraction);
@@ -43,14 +50,68 @@ int main() {
     }
     assert(parsed.serialize() == json);
 
-    rejects([&] { DatasetSpec::parse(R"({"version":"2.0.0","index":{"type":{"name":"datetime"}},"columns":[]})"); });
-    rejects([&] { DatasetSpec::parse(R"({"version":"2.0.0","index":{"type":{"name":"int64"}},"columns":[]})"); });
-    rejects([&] { DatasetSpec::parse(R"({"version":"1.0.0","index":{"type":{"name":"fraction"}},"columns":[]})"); });
-    rejects([&] { DatasetSpec::parse(R"({"version":"2.0.0","index":{"type":{"name":"fraction"}},"columns":[{"name":"x","type":{"name":"oops"}}]})"); });
-    rejects([&] { DatasetSpec::parse(R"({"version":"2.0.0","index":{"type":{"name":"fraction"}},"columns":[{"name":"x","type":{"name":"int64"}},{"name":"x","type":{"name":"int64"}}]})"); });
-    rejects([&] { DatasetSpec::parse(R"({"version":"2.0.0","index":{"type":{"name":"fraction"}},"columns":[{"name":"x","type":{"name":"image","shape":[3,0,3],"pixel_format":"RGB"}}]})"); });
-    rejects([&] { DatasetSpec::parse(R"({"version":"2.0.0","index":{"type":{"name":"fraction"}},"columns":[{"name":"x","type":{"name":"image","shape":[4,5,3],"pixel_format":"unknown"}}]})"); });
-    rejects([&] { DatasetSpec::parse(R"({"version":"2.0.0","index":{"type":{"name":"fraction"}},"columns":[{"name":"x","type":{"name":"float32","extra":1}}]})"); });
+    // Image schema fields are independently optional, with no inferred defaults.
+    DatasetSpec partial{
+        .columns = {
+            {"none", ImageSpec{}},
+            {"shape_only", ImageSpec{.shape = std::vector<std::size_t>{32, 48, 3}}},
+            {"format_only", ImageSpec{.pixel_format = PixelFormat::L}},
+        },
+    };
+    const auto partial_json = partial.serialize();
+    assert(partial_json.find(R"("type":{"name":"image"})") != std::string::npos);
+    assert(partial_json.find(R"("type":{"name":"image","shape":[32,48,3]})") !=
+           std::string::npos);
+    assert(partial_json.find(R"("type":{"name":"image","pixel_format":"gray"})") !=
+           std::string::npos);
+    assert(DatasetSpec::parse(partial_json).columns == partial.columns);
+    assert(DatasetSpec::parse(partial_json).serialize() == partial_json);
+    assert(PixelFormat::RGB == PixelFormat::RGB24);
+    assert(PixelFormat::L == PixelFormat::GRAY8);
+    // V2 format strings follow FFmpeg naming; no legacy-name parse path.
+    for (const auto name : {"Gray8", "RGB24", "I420", "NV12"}) {
+        auto legacy = partial_json;
+        const auto start = legacy.find("\"gray\"");
+        assert(start != std::string::npos);
+        legacy.replace(start, 6, std::string("\"") + name + "\"");
+        rejects([&] { (void)DatasetSpec::parse(legacy); });
+    }
+    rejects([&] {
+        DatasetSpec::parse(
+            R"({"version":"2.0.0","index":{"type":{"name":"fraction"}},"columns":[{"name":"x","type":{"name":"image","unexpected":1}}]})");
+    });
+
+    rejects([&] {
+        DatasetSpec::parse(
+            R"({"version":"2.0.0","index":{"type":{"name":"datetime"}},"columns":[]})");
+    });
+    rejects([&] {
+        DatasetSpec::parse(R"({"version":"2.0.0","index":{"type":{"name":"int64"}},"columns":[]})");
+    });
+    rejects([&] {
+        DatasetSpec::parse(
+            R"({"version":"1.0.0","index":{"type":{"name":"fraction"}},"columns":[]})");
+    });
+    rejects([&] {
+        DatasetSpec::parse(
+            R"({"version":"2.0.0","index":{"type":{"name":"fraction"}},"columns":[{"name":"x","type":{"name":"oops"}}]})");
+    });
+    rejects([&] {
+        DatasetSpec::parse(
+            R"({"version":"2.0.0","index":{"type":{"name":"fraction"}},"columns":[{"name":"x","type":{"name":"int64"}},{"name":"x","type":{"name":"int64"}}]})");
+    });
+    rejects([&] {
+        DatasetSpec::parse(
+            R"({"version":"2.0.0","index":{"type":{"name":"fraction"}},"columns":[{"name":"x","type":{"name":"image","shape":[3,0,3],"pixel_format":"RGB24"}}]})");
+    });
+    rejects([&] {
+        DatasetSpec::parse(
+            R"({"version":"2.0.0","index":{"type":{"name":"fraction"}},"columns":[{"name":"x","type":{"name":"image","shape":[4,5,3],"pixel_format":"unknown"}}]})");
+    });
+    rejects([&] {
+        DatasetSpec::parse(
+            R"({"version":"2.0.0","index":{"type":{"name":"fraction"}},"columns":[{"name":"x","type":{"name":"float32","extra":1}}]})");
+    });
     rejects([&] {
         auto bad = spec;
         bad.columns.emplace_back("camera", DataType::Bool);

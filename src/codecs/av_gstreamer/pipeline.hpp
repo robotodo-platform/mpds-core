@@ -19,7 +19,7 @@ struct GStreamerCaps {
 
 struct GStreamerElement {
     std::string factory;
-    std::vector<std::pair<std::string, int>> properties;
+    GStreamerProperties properties;
     std::optional<GStreamerCaps> output_caps;
 };
 
@@ -34,9 +34,9 @@ struct GStreamerPipeline {
 };
 
 // Private graph injection retained for backend integration/stress tests only.
-std::unique_ptr<VideoDecoder> make_gstreamer_decoder(
-    GStreamerPipeline pipeline, utils::Schedule init);
-std::unique_ptr<VideoEncoder> make_gstreamer_encoder(
-    GStreamerPipeline pipeline, utils::Schedule init);
+std::unique_ptr<VideoDecoder> make_gstreamer_decoder(GStreamerPipeline pipeline,
+                                                     utils::Schedule init);
+std::unique_ptr<VideoEncoder> make_gstreamer_encoder(GStreamerPipeline pipeline,
+                                                     utils::Schedule init);
 
 } // namespace mpds::av::detail

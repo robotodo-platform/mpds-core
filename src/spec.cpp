@@ -20,10 +20,11 @@ constexpr std::array scalar_names{
     std::pair{DataType::Float64, "float64"}, std::pair{DataType::Fraction, "fraction"},
     std::pair{DataType::String, "string"},   std::pair{DataType::Bytes, "bytes"},
 };
-constexpr std::array pixel_names{
-    std::pair{PixelFormat::Gray, "Gray"},      std::pair{PixelFormat::RGB, "RGB"},
-    std::pair{PixelFormat::RGBA, "RGBA"},      std::pair{PixelFormat::YUV420P, "YUV420P"},
-    std::pair{PixelFormat::NV12, "NV12"},
+constexpr std::array pixel_formats{
+    std::pair{PixelFormat::GRAY8, "gray"},
+    std::pair{PixelFormat::RGB24, "rgb24"},
+    std::pair{PixelFormat::YUV420P, "yuv420p"},
+    std::pair{PixelFormat::NV12, "nv12"},
 };
 
 template <class E, std::size_t N>
@@ -104,8 +105,10 @@ Json encode_dtype(const DType& dtype) {
                 result["dtype"] = name_of(type.dtype, scalar_names);
             } else {
                 result["name"] = "image";
-                result["shape"] = encode_shape(type.shape);
-                result["pixel_format"] = name_of(type.pixel_format, pixel_names);
+                if (type.shape)
+                    result["shape"] = encode_shape(*type.shape);
+                if (type.pixel_format)
+                    result["pixel_format"] = name_of(*type.pixel_format, pixel_formats);
             }
         },
         dtype);
@@ -115,9 +118,16 @@ Json encode_dtype(const DType& dtype) {
 DType decode_dtype(const Json& value) {
     const auto name = string_field(value, "name");
     if (name == "image") {
-        size_is(value, 3);
-        return ImageSpec{decode_shape(field(value, "shape")),
-                         from_name(string_field(value, "pixel_format"), pixel_names)};
+        const auto expected_fields =
+            1u + static_cast<unsigned>(value.contains("shape")) +
+            static_cast<unsigned>(value.contains("pixel_format"));
+        size_is(value, expected_fields);
+        ImageSpec image;
+        if (value.contains("shape"))
+            image.shape = decode_shape(field(value, "shape"));
+        if (value.contains("pixel_format"))
+            image.pixel_format = from_name(string_field(value, "pixel_format"), pixel_formats);
+        return image;
     }
     if (name == "array") {
         size_is(value, 3);

@@ -2,46 +2,55 @@ cmake_minimum_required(VERSION 3.20)
 project(mpds_core VERSION 0.1.0 LANGUAGES C CXX)
 
 include(FetchContent)
-# Metadata dependencies are statically integrated: simdjson parses,
-# jsoncons serializes. Feature data codecs are deferred.
+include(GNUInstallDirs)
+# Dataset schema serialization uses jsoncons. Feature data codecs are deferred.
 set(BUILD_SHARED_LIBS OFF)
-set(SIMDJSON_INSTALL OFF CACHE BOOL "" FORCE)
-set(SIMDJSON_DEVELOPER_MODE OFF CACHE BOOL "" FORCE)
-FetchContent_Declare(simdjson
-  GIT_REPOSITORY https://github.com/simdjson/simdjson.git
-  GIT_TAG f5de14f09256982933af2849beb43778bd421ca7
-)
-# simdjson DOM is immutable and its high-level writer needs C++26 reflection.
-# jsoncons provides structured metadata and scalar serialization; neither
-# JSON engine is wrapped in a project-owned JSON helper API.
+# jsoncons provides structured schema serialization; it is not wrapped in a
+# project-owned JSON helper API.
 FetchContent_Declare(jsoncons
   GIT_REPOSITORY https://github.com/danielaparker/jsoncons.git
   GIT_TAG d35782026b6208d7c0ed80f5a8165a7a3b868e2f
   SOURCE_SUBDIR __mpds_header_only_no_cmake
 )
-FetchContent_MakeAvailable(simdjson jsoncons)
+FetchContent_MakeAvailable(jsoncons)
 
-add_library(mpds_core
+if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/dlpack/include/dlpack/dlpack.h")
+  message(FATAL_ERROR "DLPack submodule missing; run git submodule update --init --recursive")
+endif()
+
+option(MPDS_CORE_SHARED "Build the core as a shared library for native C++ kernels" OFF)
+set(MPDS_CORE_LIBRARY_TYPE STATIC)
+if(MPDS_CORE_SHARED)
+  set(MPDS_CORE_LIBRARY_TYPE SHARED)
+endif()
+
+add_library(mpds_core ${MPDS_CORE_LIBRARY_TYPE}
+  src/codecs/av_codec.cpp
   src/dataset.cpp
-  src/metadata.cpp
   src/spec.cpp
   src/datatypes/buffer.cpp
   src/datatypes/image.cpp
   src/datatypes/tensor.cpp
-  src/codecs/av_common/bitstream.cpp
   src/utils/fraction.cpp
   src/utils/io.cpp)
 if(NOT EMSCRIPTEN)
   target_sources(mpds_core PRIVATE src/utils/executor.cpp)
 endif()
-target_link_libraries(mpds_core PUBLIC simdjson::simdjson)
 target_include_directories(mpds_core PUBLIC $<BUILD_INTERFACE:${jsoncons_SOURCE_DIR}/include>)
+target_include_directories(mpds_core PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/dlpack/include>)
 add_library(mpds::core ALIAS mpds_core)
 target_compile_features(mpds_core PUBLIC cxx_std_20)
 target_include_directories(mpds_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
 target_compile_options(mpds_core PRIVATE -Wall -Wextra -Wpedantic)
+if(NOT EMSCRIPTEN)
+  install(TARGETS mpds_core LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+  install(DIRECTORY include/mpds DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+  install(FILES thirdparty/dlpack/include/dlpack/dlpack.h
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/dlpack")
+endif()
 
 option(MPDS_WITH_GSTREAMER "Build GStreamer codec" OFF)
 if(MPDS_WITH_GSTREAMER)
@@ -111,7 +120,8 @@ endif()
   add_dependencies(mpds_core gpac_build)
 if(MPDS_WITH_GSTREAMER)
   pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET
-    gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0)
+    gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 gstreamer-pbutils-1.0)
+  target_compile_definitions(mpds_core PRIVATE MPDS_WITH_GSTREAMER=1)
   target_sources(mpds_core PRIVATE src/codecs/av_gstreamer/codec.cpp src/codecs/av_gstreamer/session.cpp)
   target_link_libraries(mpds_core PRIVATE PkgConfig::GSTREAMER)
   option(MPDS_WITH_GSTREAMER_CUDA "Build shared CUDA context support (requires CUDA headers)" OFF)
@@ -125,7 +135,7 @@ endif()
 
 if(EMSCRIPTEN)
   target_sources(mpds_core PRIVATE src/codecs/av_webcodecs/codec.cpp)
-  # Dataset, CodecSession, and coroutine promises propagate exceptions
+  # Dataset, typed codec APIs, and coroutine promises propagate exceptions
   # across asynchronous callbacks. Emscripten does not necessarily enable
   # exception catches for static-library objects by default. Enabling
   # exceptions only in the final fixture executable leaves Task promises
@@ -162,24 +172,11 @@ endif()
 
 include(CTest)
 if(NOT EMSCRIPTEN)
-  option(MPDS_BUILD_EXAMPLES "Build native C++ usage examples" ON)
-  if(MPDS_BUILD_EXAMPLES)
-    if(MPDS_WITH_GSTREAMER)
-      add_executable(mpds_video_codec_example examples/video_codec.cpp)
-      target_link_libraries(mpds_video_codec_example PRIVATE mpds::core)
-    endif()
-    add_executable(mpds_hello_world examples/hello_world.cpp)
-    target_link_libraries(mpds_hello_world PRIVATE mpds::core)
-
-    if(BUILD_TESTING)
-      add_test(NAME mpds_hello_world_example
-        COMMAND mpds_hello_world "${CMAKE_CURRENT_BINARY_DIR}/hello_world-example.mp4")
-
-      add_executable(mpds_io_dataset_tests tests/io_dataset_test.cpp)
-      target_link_libraries(mpds_io_dataset_tests PRIVATE mpds::core)
-      add_test(NAME mpds_io_dataset_tests
-        COMMAND mpds_io_dataset_tests "${CMAKE_CURRENT_BINARY_DIR}/io-dataset-test.bin")
-    endif()
+  if(BUILD_TESTING)
+    add_executable(mpds_io_dataset_tests tests/io_dataset_test.cpp)
+    target_link_libraries(mpds_io_dataset_tests PRIVATE mpds::core)
+    add_test(NAME mpds_io_dataset_tests
+      COMMAND mpds_io_dataset_tests "${CMAKE_CURRENT_BINARY_DIR}/io-dataset-test.bin")
   endif()
 endif()
 
@@ -210,6 +207,7 @@ if(BUILD_TESTING)
     add_executable(mpds_gstreamer_tests tests/gstreamer_test.cpp)
     target_link_libraries(mpds_gstreamer_tests PRIVATE
       mpds::core PkgConfig::GSTREAMER)
+    target_compile_definitions(mpds_gstreamer_tests PRIVATE MPDS_TEST_GSTREAMER_IMAGE=1)
     target_compile_definitions(mpds_gstreamer_tests PRIVATE MPDS_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
     find_program(MPDS_TEST_FFMPEG ffmpeg)
     if(MPDS_TEST_FFMPEG)
@@ -221,6 +219,8 @@ if(BUILD_TESTING)
     option(MPDS_TEST_NVIDIA "Enable NVIDIA NVENC/NVDEC hardware integration tests" OFF)
     option(MPDS_TEST_JETSON_V4L2 "Enable Jetson V4L2/NVMM hardware integration tests" OFF)
     if(MPDS_TEST_NVIDIA)
+      add_test(NAME mpds_nvenc_rgb_gray_tests COMMAND mpds_gstreamer_tests --nvenc-rgb-gray)
+      add_test(NAME mpds_nvenc_cuda_handoff_tests COMMAND mpds_gstreamer_tests --nvenc-cuda-handoff)
       add_test(NAME mpds_nvidia_codec_tests COMMAND mpds_gstreamer_tests --nvidia)
       add_test(NAME mpds_nvidia_direct_tests COMMAND mpds_gstreamer_tests --nvidia-direct)
       if(MPDS_WITH_GSTREAMER_CUDA)
@@ -279,6 +279,12 @@ if(BUILD_TESTING)
   add_executable(mpds_executor_tests tests/executor_test.cpp)
   target_link_libraries(mpds_executor_tests PRIVATE mpds::core)
   add_test(NAME mpds_executor_tests COMMAND mpds_executor_tests)
+
+  if(MPDS_WITH_GSTREAMER)
+    add_executable(mpds_async_dataset_factory_tests tests/async_dataset_factory_test.cpp)
+    target_link_libraries(mpds_async_dataset_factory_tests PRIVATE mpds::core)
+    add_test(NAME mpds_async_dataset_factory_tests COMMAND mpds_async_dataset_factory_tests)
+  endif()
 endif()
 
 if(BUILD_TESTING)
@@ -289,18 +295,19 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
-  add_executable(mpds_metadata_tests tests/mpds_metadata_test.cpp)
-  target_link_libraries(mpds_metadata_tests PRIVATE mpds::core)
-  target_compile_definitions(mpds_metadata_tests PRIVATE
-    MPDS_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
-    MPDS_TEST_OUTPUT_DIR="${CMAKE_CURRENT_BINARY_DIR}")
-  add_test(NAME mpds_metadata_tests COMMAND mpds_metadata_tests)
-endif()
-
-if(BUILD_TESTING)
   add_executable(mpds_spec_tests tests/spec_test.cpp)
   target_link_libraries(mpds_spec_tests PRIVATE mpds::core)
   add_test(NAME mpds_spec_tests COMMAND mpds_spec_tests)
+endif()
+
+if(BUILD_TESTING)
+  add_executable(mpds_dataset_schema_tests tests/dataset_schema_test.cpp)
+  target_link_libraries(mpds_dataset_schema_tests PRIVATE mpds::core)
+  if(MPDS_WITH_GSTREAMER)
+    target_link_libraries(mpds_dataset_schema_tests PRIVATE PkgConfig::GSTREAMER)
+    target_compile_definitions(mpds_dataset_schema_tests PRIVATE MPDS_TEST_GSTREAMER_IMAGE=1)
+  endif()
+  add_test(NAME mpds_dataset_schema_tests COMMAND mpds_dataset_schema_tests)
 endif()
 
 if(BUILD_TESTING)
@@ -330,6 +337,47 @@ if(BUILD_TESTING)
 endif()
 
 option(MPDS_BUILD_BENCHMARKS "Build MPDS performance benchmarks" OFF)
+option(MPDS_BUILD_PYTHON "Build minimal Python Dataset bindings" OFF)
+if(MPDS_BUILD_PYTHON)
+  if(EMSCRIPTEN OR NOT MPDS_WITH_GSTREAMER)
+    message(FATAL_ERROR "Python Dataset bindings require native GStreamer")
+  endif()
+  find_package(Python 3.10 COMPONENTS Interpreter Development.Module REQUIRED)
+  execute_process(COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir
+    OUTPUT_VARIABLE nanobind_ROOT OUTPUT_STRIP_TRAILING_WHITESPACE
+    COMMAND_ERROR_IS_FATAL ANY)
+  find_package(nanobind 2.15 CONFIG REQUIRED)
+  set_target_properties(mpds_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  nanobind_add_module(mpds_python bindings/python/module.cpp)
+  set_target_properties(mpds_python PROPERTIES OUTPUT_NAME mpds_core)
+  target_link_libraries(mpds_python PRIVATE mpds::core)
+  nanobind_add_stub(mpds_python_stubs MODULE mpds_core
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/mpds_core.pyi"
+    DEPENDS mpds_python)
+  # Ask the selected Python for its platform-specific site-packages layout.
+  # An absolute Python3_SITEARCH would bypass CMAKE_INSTALL_PREFIX.
+  execute_process(
+    COMMAND "${Python_EXECUTABLE}" -c
+      "import sysconfig; print(sysconfig.get_path('platlib', vars={'base': '.', 'platbase': '.'}))"
+    OUTPUT_VARIABLE MPDS_PYTHON_SITEARCH
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    COMMAND_ERROR_IS_FATAL ANY)
+  file(RELATIVE_PATH MPDS_PYTHON_TO_LIB
+    "${CMAKE_INSTALL_PREFIX}/${MPDS_PYTHON_SITEARCH}"
+    "${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR}")
+  set_target_properties(mpds_python PROPERTIES
+    INSTALL_RPATH "$ORIGIN/${MPDS_PYTHON_TO_LIB}")
+  install(TARGETS mpds_python LIBRARY DESTINATION "${MPDS_PYTHON_SITEARCH}")
+  install(FILES "${CMAKE_CURRENT_BINARY_DIR}/mpds_core.pyi"
+          DESTINATION "${MPDS_PYTHON_SITEARCH}")
+  if(BUILD_TESTING)
+    add_test(NAME mpds_python_dataset_demo
+      COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python_dataset_test.py"
+              "${CMAKE_CURRENT_BINARY_DIR}/python-dataset-demo.mp4")
+    set_tests_properties(mpds_python_dataset_demo PROPERTIES
+      ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:mpds_python>")
+  endif()
+endif()
 if(MPDS_BUILD_BENCHMARKS AND MPDS_WITH_GSTREAMER)
   add_executable(mpds_mp4_compare benchmarks/mp4_compare.cpp)
   target_link_libraries(mpds_mp4_compare PRIVATE mpds::core PkgConfig::GSTREAMER)

@@ -43,8 +43,8 @@ For WebCodecs H.264 **encoding**, there is no B-frame-count or
 reordering switch. The browser chooses a valid pattern. Where the
 WebCodecs backend emits one access unit per submitted frame in decode
 order but no DTS, the codec-domain decode-rank clock infers DTS while
-preserving exact PTS. This is backend-specific, **not a universal
-CodecSession requirement**. Signed PTS are supported within WebCodecs'
+preserving exact PTS. This is backend-specific, **not a universal codec API
+requirement**. Signed PTS are supported within WebCodecs'
 safe microsecond range; distinct rational timestamps that collide at
 microsecond precision are rejected.
 

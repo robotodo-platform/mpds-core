@@ -71,63 +71,18 @@ export function installMPDSWebCodecs(module, {
               throw new Error("WebCodecs output timestamp is not a safe integer");
             if (width <= 0 || height <= 0 || width > 65536 || height > 65536)
               throw new Error("invalid decoded frame dimensions");
-            // Copy the browser's native layout only. Color conversion and
-            // NV12 plane splitting belong to the C++ codec adapter.
-            const cw = Math.ceil(width / 2);
-            const ch = Math.ceil(height / 2);
-            const ySize = width * height;
-            const uSize = cw * ch;
-            let bytes, format;
-            if (frame.format === "I420") {
-              format = 0;
-              bytes = new Uint8Array(ySize + 2 * uSize);
-              await frame.copyTo(bytes, {
-                rect,
-                layout: [
-                  { offset: 0, stride: width },
-                  { offset: ySize, stride: cw },
-                  { offset: ySize + uSize, stride: cw },
-                ],
-              });
-            } else if (frame.format === "NV12") {
-              format = 1;
-              bytes = new Uint8Array(ySize + 2 * uSize);
-              await frame.copyTo(bytes, {
-                rect,
-                layout: [
-                  { offset: 0, stride: width },
-                  { offset: ySize, stride: 2 * cw },
-                ],
-              });
-            } else if (frame.format === "BGRX") {
-              format = 2;
-              bytes = new Uint8Array(width * height * 4);
-              await frame.copyTo(bytes, {
-                rect, layout: [{ offset: 0, stride: width * 4 }],
-              });
-            } else {
-              throw new Error(`unsupported WebCodecs pixel format: ${frame.format}`);
-            }
+            // WebCodecs owns colorspace conversion; MPDS carries RGBA bytes
+            // without interpreting native YUV planes or guessing matrices.
+            const bytes = new Uint8Array(width * height * 4);
+            await frame.copyTo(bytes, {
+              rect,
+              format: "RGBA",
+              layout: [{ offset: 0, stride: width * 4 }],
+            });
             if (session.generation !== generation || !sessions.has(id)) return;
-            const color = frame.colorSpace;
-            // Numeric tags are private to the C++ WebCodecs adapter. Unknown
-            // browser values stay unspecified rather than being guessed.
-            const primaries = ({
-              bt709: 2, bt470bg: 1, smpte170m: 1, bt2020: 3,
-            })[color?.primaries] || 0;
-            const transfer = ({
-              linear: 1, "iec61966-2-1": 2, bt709: 3, smpte2084: 4,
-              "arib-std-b67": 5,
-            })[color?.transfer] || 0;
-            const matrix = ({
-              rgb: 1, bt709: 3, smpte170m: 2, bt470bg: 2,
-              bt2020nc: 4, bt2020c: 4,
-            })[color?.matrix] || 0;
-            const range = color?.fullRange === true ? 1 :
-              color?.fullRange === false ? 2 : 0;
             bytesIntoWasm(bytes, ptr =>
-              module._mpds_wc_decoded(id, ptr, bytes.length, frame.timestamp, width, height,
-                format, primaries, transfer, matrix, range));
+              module._mpds_wc_decoded(id, ptr, bytes.length,
+                frame.timestamp, width, height));
           } catch (error) {
             if (session.generation === generation) reportError(id, error);
           } finally {
@@ -140,15 +95,16 @@ export function installMPDSWebCodecs(module, {
     });
   }
 
-  function createEncoder(id, width, height, bitrate, framerate,
+  function createEncoder(id, width, height, bitrate, framerate, hasFramerate,
                          keyframeInterval = 30, codec = "avc1.4d001f") {
     if (!VideoEncoderClass || !VideoFrameClass)
       throw new Error("WebCodecs VideoEncoder/VideoFrame unavailable");
     if (sessions.has(id)) throw new Error("duplicate WebCodecs session");
     const config = { codec,
-      width, height, bitrate, framerate,
+      width, height, bitrate,
       latencyMode: "quality",
       avc: { format: "avc" } };
+    if (hasFramerate) config.framerate = framerate;
     const session = { kind: "encoder", encoder: null, config, keyframeInterval,
       generation: 0, failed: false, outputConfig: null };
     sessions.set(id, session);
@@ -202,7 +158,7 @@ export function installMPDSWebCodecs(module, {
       throw new RangeError("invalid WebCodecs encoder timestamp");
     const { width, height } = session.config;
     const frame = new VideoFrameClass(new Uint8Array(data), {
-      format: "I420", codedWidth: width, codedHeight: height, timestamp,
+      format: "RGBA", codedWidth: width, codedHeight: height, timestamp,
     });
     try {
       session.encoder.encode(frame, { keyFrame: keyframe });

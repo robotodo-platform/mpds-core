@@ -1,5 +1,4 @@
 #include "mpds/container/mp4.hpp"
-#include "mpds/codecs/utils.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -11,6 +10,7 @@
 #endif
 #include <gpac/constants.h>
 #include <gpac/isomedia.h>
+#include <gpac/media_tools.h>
 #include <gpac/mpeg4_odf.h>
 #include <gpac/tools.h>
 #include <limits>
@@ -18,7 +18,8 @@
 #include <stdexcept>
 
 namespace mpds::av::detail {
-struct IOContext {
+class IOContext {
+  public:
     std::shared_ptr<utils::FileIO> file;
     std::uint64_t pos = 0;
     bool writable;
@@ -29,144 +30,135 @@ struct IOContext {
             std::rethrow_exception(io_failure);
     }
 
-    static IOContext* ctx(GF_FileIO*);
-    static GF_FileIO* open(GF_FileIO*, const char*, const char*, GF_Err*);
-    static GF_Err seek(GF_FileIO*, u64, s32);
-    static u32 read(GF_FileIO*, u8*, u32);
-    static GF_Err block_out(void*, u8*, u32, void*, u32);
-    static GF_Err block_patch(void*, u8*, u32, u64, Bool);
-    static s64 tell(GF_FileIO*);
-    static Bool eof(GF_FileIO*);
-};
-
-IOContext* IOContext::ctx(GF_FileIO* io) {
-    return static_cast<IOContext*>(gf_fileio_get_udta(io));
-}
-
-GF_FileIO* IOContext::open(GF_FileIO* io, const char*, const char* mode, GF_Err* err) {
-    auto* self = ctx(io);
-    *err = GF_OK;
-    if (!std::strcmp(mode, "probe"))
-        return nullptr;
-    if (!std::strcmp(mode, "close") || !std::strcmp(mode, "ref") || !std::strcmp(mode, "unref"))
-        return io;
-    if ((std::strchr(mode, 'w') || std::strchr(mode, 'a')) && !self->writable) {
-        *err = GF_NOT_SUPPORTED;
-        return nullptr;
+    static IOContext* ctx(GF_FileIO* io) {
+        return static_cast<IOContext*>(gf_fileio_get_udta(io));
     }
-    self->pos = 0;
-    return io;
-}
 
-GF_Err IOContext::seek(GF_FileIO* io, u64 off, s32 whence) {
-    auto* self = ctx(io);
-    if (whence != SEEK_SET && whence != SEEK_CUR && whence != SEEK_END)
-        return GF_BAD_PARAM;
-
-    try {
-        const std::uint64_t base = whence == SEEK_SET   ? 0
-                                   : whence == SEEK_CUR ? self->pos
-                                                        : self->file->size();
-        std::uint64_t target;
-        if (whence != SEEK_SET && static_cast<s64>(off) < 0) {
-            const auto delta = static_cast<u64>(-(static_cast<s64>(off) + 1)) + 1;
-            if (delta > base)
-                return GF_BAD_PARAM;
-
-            target = base - delta;
-        } else {
-            if (off > UINT64_MAX - base)
-                return GF_BAD_PARAM;
-
-            target = base + off;
+    static GF_FileIO* open(GF_FileIO* io, const char*, const char* mode, GF_Err* err) {
+        auto* self = ctx(io);
+        *err = GF_OK;
+        if (!std::strcmp(mode, "probe"))
+            return nullptr;
+        if (!std::strcmp(mode, "close") || !std::strcmp(mode, "ref") || !std::strcmp(mode, "unref"))
+            return io;
+        if ((std::strchr(mode, 'w') || std::strchr(mode, 'a')) && !self->writable) {
+            *err = GF_NOT_SUPPORTED;
+            return nullptr;
         }
+        self->pos = 0;
+        return io;
+    }
 
-        // GF_FileIO::tell returns signed 64-bit offsets. Reject positions
-        // outside that domain rather than wrapping them into negative
-        // offsets on the next GPAC seek.
-        if (target > static_cast<u64>(INT64_MAX))
+    static GF_Err seek(GF_FileIO* io, u64 off, s32 whence) {
+        auto* self = ctx(io);
+        if (whence != SEEK_SET && whence != SEEK_CUR && whence != SEEK_END)
             return GF_BAD_PARAM;
 
-        self->pos = target;
-    } catch (...) {
-        self->io_failure = std::current_exception();
-        // GPAC's callback ABI is C. Never unwind a user FileIO exception
-        // through it; return the explicit I/O error instead.
-        return GF_IO_ERR;
-    }
+        try {
+            const std::uint64_t base = whence == SEEK_SET   ? 0
+                                       : whence == SEEK_CUR ? self->pos
+                                                            : self->file->size();
+            std::uint64_t target;
+            if (whence != SEEK_SET && static_cast<s64>(off) < 0) {
+                const auto delta = static_cast<u64>(-(static_cast<s64>(off) + 1)) + 1;
+                if (delta > base)
+                    return GF_BAD_PARAM;
 
-    return GF_OK;
-}
+                target = base - delta;
+            } else {
+                if (off > UINT64_MAX - base)
+                    return GF_BAD_PARAM;
 
-u32 IOContext::read(GF_FileIO* io, u8* data, u32 len) {
-    auto* self = ctx(io);
-    try {
-        auto n = self->file->read_at(self->pos, {data, len});
-        self->pos += n;
-        return static_cast<u32>(n);
-    } catch (...) {
-        self->io_failure = std::current_exception();
-        return 0;
-    }
-}
-
-GF_Err IOContext::block_out(void* data, u8* buffer, u32 length, void*, u32) {
-    auto* self = static_cast<IOContext*>(data);
-    try {
-        self->file->write_at(self->pos, {buffer, length});
-        self->pos += length;
-        return GF_OK;
-    } catch (...) {
-        self->io_failure = std::current_exception();
-        return GF_IO_ERR;
-    }
-}
-
-GF_Err IOContext::block_patch(void* data, u8* buffer, u32 length, u64 offset, Bool insert) {
-    auto* self = static_cast<IOContext*>(data);
-    try {
-        if (insert) {
-            // Move the tail backwards in bounded chunks before inserting.
-            std::vector<u8> scratch(64 * 1024);
-            auto end = self->file->size();
-            if (offset > end)
-                return GF_BAD_PARAM;
-            while (end > offset) {
-                const auto n =
-                    static_cast<std::size_t>(std::min<u64>(scratch.size(), end - offset));
-                if (self->file->read_at(end - n, {scratch.data(), n}) != n) {
-                    self->io_failure = std::make_exception_ptr(
-                        std::runtime_error("short FileIO read while patching MP4"));
-                    return GF_IO_ERR;
-                }
-                self->file->write_at(end - n + length, {scratch.data(), n});
-                end -= n;
+                target = base + off;
             }
-            self->pos += length;
+
+            // GF_FileIO::tell returns signed 64-bit offsets. Reject positions
+            // outside that domain rather than wrapping them into negative
+            // offsets on the next GPAC seek.
+            if (target > static_cast<u64>(INT64_MAX))
+                return GF_BAD_PARAM;
+
+            self->pos = target;
+        } catch (...) {
+            self->io_failure = std::current_exception();
+            // GPAC's callback ABI is C. Never unwind a user FileIO exception
+            // through it; return the explicit I/O error instead.
+            return GF_IO_ERR;
         }
-        self->file->write_at(offset, {buffer, length});
+
         return GF_OK;
-    } catch (...) {
-        self->io_failure = std::current_exception();
-        return GF_IO_ERR;
     }
-}
 
-s64 IOContext::tell(GF_FileIO* io) {
-    return static_cast<s64>(ctx(io)->pos);
-}
-
-Bool IOContext::eof(GF_FileIO* io) {
-    auto* s = ctx(io);
-    try {
-        return s->pos >= s->file->size() ? GF_TRUE : GF_FALSE;
-    } catch (...) {
-        s->io_failure = std::current_exception();
-        // EOF is boolean in GPAC's FileIO contract; an underlying error
-        // cannot be reported here, but must never escape the C callback.
-        return GF_TRUE;
+    static u32 read(GF_FileIO* io, u8* data, u32 len) {
+        auto* self = ctx(io);
+        try {
+            auto n = self->file->read_at(self->pos, {data, len});
+            self->pos += n;
+            return static_cast<u32>(n);
+        } catch (...) {
+            self->io_failure = std::current_exception();
+            return 0;
+        }
     }
-}
+
+    static GF_Err block_out(void* data, u8* buffer, u32 length, void*, u32) {
+        auto* self = static_cast<IOContext*>(data);
+        try {
+            self->file->write_at(self->pos, {buffer, length});
+            self->pos += length;
+            return GF_OK;
+        } catch (...) {
+            self->io_failure = std::current_exception();
+            return GF_IO_ERR;
+        }
+    }
+
+    static GF_Err block_patch(void* data, u8* buffer, u32 length, u64 offset, Bool insert) {
+        auto* self = static_cast<IOContext*>(data);
+        try {
+            if (insert) {
+                // Move the tail backwards in bounded chunks before inserting.
+                std::vector<u8> scratch(64 * 1024);
+                auto end = self->file->size();
+                if (offset > end)
+                    return GF_BAD_PARAM;
+                while (end > offset) {
+                    const auto n =
+                        static_cast<std::size_t>(std::min<u64>(scratch.size(), end - offset));
+                    if (self->file->read_at(end - n, {scratch.data(), n}) != n) {
+                        self->io_failure = std::make_exception_ptr(
+                            std::runtime_error("short FileIO read while patching MP4"));
+                        return GF_IO_ERR;
+                    }
+                    self->file->write_at(end - n + length, {scratch.data(), n});
+                    end -= n;
+                }
+                self->pos += length;
+            }
+            self->file->write_at(offset, {buffer, length});
+            return GF_OK;
+        } catch (...) {
+            self->io_failure = std::current_exception();
+            return GF_IO_ERR;
+        }
+    }
+
+    static s64 tell(GF_FileIO* io) {
+        return static_cast<s64>(ctx(io)->pos);
+    }
+
+    static Bool eof(GF_FileIO* io) {
+        auto* s = ctx(io);
+        try {
+            return s->pos >= s->file->size() ? GF_TRUE : GF_FALSE;
+        } catch (...) {
+            s->io_failure = std::current_exception();
+            // EOF is boolean in GPAC's FileIO contract; an underlying error
+            // cannot be reported here, but must never escape the C callback.
+            return GF_TRUE;
+        }
+    }
+};
 
 } // namespace mpds::av::detail
 
@@ -203,40 +195,57 @@ void read_mp4_codec_info(GF_ISOFile* file, u32 track, TrackInfo& info) {
         throw std::runtime_error("MP4 codec configuration serialization failed");
     }
     if (bytes != nullptr) {
-        info.codec_config.assign(bytes, bytes + size);
+        info.codec_privdata.assign(bytes, bytes + size);
         gf_free(bytes);
     }
     gf_isom_get_visual_info(file, track, 1, &info.width, &info.height);
 }
 
+std::string rfc6381_codec_name(GF_ISOFile* file, u32 track, u32 sample_description) {
+    std::array<char, RFC6381_CODEC_NAME_SIZE_MAX> codec{};
+    const auto error = gf_media_get_rfc_6381_codec_name(file, track, sample_description,
+                                                        codec.data(), GF_FALSE, GF_FALSE);
+    if (error != GF_OK || codec.front() == '\0')
+        throw std::runtime_error("cannot determine MP4 RFC 6381 codec string");
+    return codec.data();
+}
+
 u32 create_mp4_sample_description(GF_ISOFile* file, u32 track, const TrackInfo& info) {
     u32 description = 0;
     GF_Err err = GF_OK;
-    if (info.sample_entry == GF_4CC('a', 'v', 'c', '1') ||
-        info.sample_entry == GF_4CC('a', 'v', 'c', '3')) {
-        auto* cfg = info.codec_config.empty()
+    if (info.sample_entry == GF_ISOM_SUBTYPE_MPEG4 && info.object_type == GF_CODECID_JPEG) {
+        auto* esd = gf_odf_desc_esd_new(SLPredef_MP4);
+        if (!esd)
+            throw std::bad_alloc();
+        esd->decoderConfig->streamType = GF_STREAM_VISUAL;
+        esd->decoderConfig->objectTypeIndication = GF_CODECID_JPEG;
+        err = gf_isom_new_mpeg4_description(file, track, esd, nullptr, nullptr, &description);
+        gf_odf_desc_del(reinterpret_cast<GF_Descriptor*>(esd));
+    } else if (info.sample_entry == GF_4CC('a', 'v', 'c', '1') ||
+               info.sample_entry == GF_4CC('a', 'v', 'c', '3')) {
+        auto* cfg = info.codec_privdata.empty()
                         ? nullptr
-                        : gf_odf_avc_cfg_read(const_cast<u8*>(info.codec_config.data()),
-                                              info.codec_config.size());
+                        : gf_odf_avc_cfg_read(const_cast<u8*>(info.codec_privdata.data()),
+                                              info.codec_privdata.size());
         if (cfg == nullptr)
             throw std::invalid_argument("valid avcC required");
         err = gf_isom_avc_config_new(file, track, cfg, nullptr, nullptr, &description);
         gf_odf_avc_cfg_del(cfg);
     } else if (info.sample_entry == GF_4CC('h', 'v', 'c', '1') ||
                info.sample_entry == GF_4CC('h', 'e', 'v', '1')) {
-        auto* cfg = info.codec_config.empty()
+        auto* cfg = info.codec_privdata.empty()
                         ? nullptr
-                        : gf_odf_hevc_cfg_read(const_cast<u8*>(info.codec_config.data()),
-                                               info.codec_config.size(), GF_FALSE);
+                        : gf_odf_hevc_cfg_read(const_cast<u8*>(info.codec_privdata.data()),
+                                               info.codec_privdata.size(), GF_FALSE);
         if (cfg == nullptr)
             throw std::invalid_argument("valid hvcC required");
         err = gf_isom_hevc_config_new(file, track, cfg, nullptr, nullptr, &description);
         gf_odf_hevc_cfg_del(cfg);
     } else if (info.sample_entry == GF_4CC('a', 'v', '0', '1')) {
-        auto* cfg = info.codec_config.empty()
+        auto* cfg = info.codec_privdata.empty()
                         ? nullptr
-                        : gf_odf_av1_cfg_read(const_cast<u8*>(info.codec_config.data()),
-                                              info.codec_config.size());
+                        : gf_odf_av1_cfg_read(const_cast<u8*>(info.codec_privdata.data()),
+                                              info.codec_privdata.size());
         if (cfg == nullptr)
             throw std::invalid_argument("valid av1C required");
         err = gf_isom_av1_config_new(file, track, cfg, nullptr, nullptr, &description);
@@ -305,7 +314,8 @@ bool independently_decodable_avc(utils::FileIO& file, std::uint64_t sample_offse
     return idr;
 }
 
-struct GpacRuntime {
+class GpacRuntime {
+  public:
     GpacRuntime() {
         if (const auto err = gf_sys_init(GF_MemTrackerNone, nullptr); err != GF_OK)
             throw std::runtime_error(std::string("GPAC initialization failed: ") +
@@ -360,80 +370,60 @@ void write_track_title(GF_ISOFile* file, u32 track, std::string_view title) {
     std::vector<u8> payload(4 + title.size());
     std::copy(title.begin(), title.end(), payload.begin() + 4);
     if (gf_isom_add_user_data(file, track, track_name_box, nullptr, payload.data(),
-                             static_cast<u32>(payload.size())) != GF_OK)
+                              static_cast<u32>(payload.size())) != GF_OK)
         throw std::runtime_error("cannot write MP4 track title");
 }
 
-CodecParameters mp4_codec_description(const TrackInfo& info) {
-    CodecParameters desc;
-    desc.extradata = info.codec_config;
-    desc.width = info.width;
-    desc.height = info.height;
-    if (info.sample_entry == GF_4CC('a', 'v', 'c', '1') ||
-        info.sample_entry == GF_4CC('a', 'v', 'c', '3')) {
-        desc.codec = CodecId::H264;
-        desc.bitstream_format = BitstreamFormat::LengthPrefixedNAL;
-    } else if (info.sample_entry == GF_4CC('h', 'v', 'c', '1') ||
-               info.sample_entry == GF_4CC('h', 'e', 'v', '1')) {
-        desc.codec = CodecId::H265;
-        desc.bitstream_format = BitstreamFormat::LengthPrefixedNAL;
-    } else if (info.sample_entry == GF_4CC('a', 'v', '0', '1')) {
-        desc.codec = CodecId::AV1;
-        desc.bitstream_format = BitstreamFormat::AV1OBU;
-    } else if (info.sample_entry == GF_4CC('j', 'p', 'e', 'g') ||
-               info.sample_entry == GF_4CC('m', 'j', 'p', 'g') ||
-               (info.sample_entry == GF_4CC('M', 'P', 'E', 'G') &&
-                info.object_type == GF_CODECID_JPEG)) {
-        desc.codec = CodecId::MJPEG;
-        desc.bitstream_format = BitstreamFormat::JPEG;
-    }
-    return desc;
+std::uint32_t sample_entry_for_codec(std::string_view codec) {
+    if (codec.starts_with("avc1."))
+        return GF_4CC('a', 'v', 'c', '1');
+    if (codec.starts_with("avc3."))
+        return GF_4CC('a', 'v', 'c', '3');
+    if (codec.starts_with("hvc1."))
+        return GF_4CC('h', 'v', 'c', '1');
+    if (codec.starts_with("hev1."))
+        return GF_4CC('h', 'e', 'v', '1');
+    if (codec.starts_with("av01."))
+        return GF_4CC('a', 'v', '0', '1');
+    if (codec == "mp4v.6C")
+        return GF_ISOM_SUBTYPE_MPEG4;
+    throw std::invalid_argument("unsupported MP4 video codec string: " + std::string(codec));
 }
 
-TrackInfo mp4_track_info(TrackInfo requested, const CodecParameters& negotiated) {
-    if (requested.sample_entry == 0) {
-        switch (negotiated.codec) {
-        case CodecId::H264:
-            requested.sample_entry = GF_4CC('a', 'v', 'c', '1');
-            break;
-        case CodecId::H265:
-            requested.sample_entry = GF_4CC('h', 'v', 'c', '1');
-            break;
-        case CodecId::AV1:
-            requested.sample_entry = GF_4CC('a', 'v', '0', '1');
-            break;
-        case CodecId::MJPEG:
-            requested.sample_entry = GF_4CC('m', 'j', 'p', 'g');
-            break;
-        default:
-            throw std::invalid_argument("unsupported negotiated MP4 codec");
-        }
+TrackInfo mp4_track_info(TrackInfo requested, const VideoDecoderConfig& config) {
+    const auto sample_entry = sample_entry_for_codec(config.codec_id);
+    if (requested.sample_entry != 0 && requested.sample_entry != sample_entry)
+        throw std::invalid_argument("video codec string does not match MP4 sample entry");
+    requested.sample_entry = sample_entry;
+    if (sample_entry == GF_ISOM_SUBTYPE_MPEG4) {
+        if (requested.object_type != 0 && requested.object_type != GF_CODECID_JPEG)
+            throw std::invalid_argument("MP4 MPEG-4 object type does not match JPEG codec");
+        requested.object_type = GF_CODECID_JPEG;
     }
     if (requested.media_type == 0)
         requested.media_type = GF_4CC('v', 'i', 'd', 'e');
     if (requested.media_type != GF_4CC('v', 'i', 'd', 'e'))
-        throw std::invalid_argument("codec parameters apply only to video tracks");
-    if (mp4_codec_description(requested).codec != negotiated.codec)
-        throw std::invalid_argument("negotiated codec does not match MP4 sample entry");
-    if (requested.width && negotiated.width && requested.width != negotiated.width)
+        throw std::invalid_argument("video configuration applies only to video tracks");
+    if (requested.width && config.coded_width && requested.width != config.coded_width)
         throw std::invalid_argument("negotiated video width mismatch");
-    if (requested.height && negotiated.height && requested.height != negotiated.height)
+    if (requested.height && config.coded_height && requested.height != config.coded_height)
         throw std::invalid_argument("negotiated video height mismatch");
     if (!requested.width)
-        requested.width = negotiated.width;
+        requested.width = config.coded_width;
     if (!requested.height)
-        requested.height = negotiated.height;
-    if (!requested.codec_config.empty() && !negotiated.extradata.empty() &&
-        requested.codec_config != negotiated.extradata)
+        requested.height = config.coded_height;
+    if (!requested.codec_privdata.empty() && !config.codec_privdata.empty() &&
+        requested.codec_privdata != config.codec_privdata)
         throw std::invalid_argument("codec extradata mismatch");
-    if (requested.codec_config.empty())
-        requested.codec_config = negotiated.extradata;
+    if (requested.codec_privdata.empty())
+        requested.codec_privdata = config.codec_privdata;
     return requested;
 }
 
 } // namespace
 
-struct MP4Container::Backend {
+class MP4Container::Backend {
+  public:
     explicit Backend(std::shared_ptr<utils::FileIO> file, bool writable)
         : io{std::move(file), 0, writable, {}} {}
 
@@ -529,6 +519,7 @@ MP4Container::MP4Container(std::shared_ptr<utils::FileIO> file, Mode mode,
                 infos_.push_back(t);
             }
         description_ids_.resize(infos_.size(), 1);
+        codec_strings_.resize(infos_.size());
         next_video_sample_.resize(infos_.size());
         indices_.resize(infos_.size());
         last_dts_.resize(infos_.size());
@@ -635,6 +626,7 @@ TrackIndex MP4Container::reserve_track_info(const TrackInfo& info) {
     actual.id = gf_isom_get_track_id(backend_->file, track);
     infos_.push_back(actual);
     description_ids_.push_back(0);
+    codec_strings_.emplace_back();
     next_video_sample_.emplace_back();
     indices_.emplace_back();
     last_dts_.emplace_back();
@@ -684,15 +676,16 @@ void MP4Container::configure_video_track(TrackIndex index, const VideoDecoderCon
         throw std::invalid_argument("codec parameters apply only to video tracks");
     if (track_configured(index))
         throw std::logic_error("track already configured");
-    const auto negotiated = mpds::av::codec_parameters(config);
-    if ((negotiated.codec == CodecId::H264 || negotiated.codec == CodecId::H265) &&
-        negotiated.bitstream_format != BitstreamFormat::LengthPrefixedNAL)
+    const bool nal_codec = config.codec_id.starts_with("avc1.") || config.codec_id.starts_with("avc3.") ||
+                           config.codec_id.starts_with("hvc1.") || config.codec_id.starts_with("hev1.");
+    if (nal_codec && config.codec_privdata.empty())
         throw std::invalid_argument("MP4 AVC/HEVC samples require a decoder description");
-    const auto info = mp4_track_info(infos_[index], negotiated);
+    const auto info = mp4_track_info(infos_[index], config);
     const auto description =
         detail::create_mp4_sample_description(backend_->file, static_cast<u32>(index + 1), info);
     infos_[index] = info;
     description_ids_[index] = description;
+    codec_strings_[index] = config.codec_id;
 }
 
 void MP4Container::validate_timescales(std::span<const std::uint32_t> scales) {
@@ -754,24 +747,17 @@ void MP4Container::write_video_sample(TrackIndex index, VideoSample sample) {
     if (sample.config) {
         if (!track_configured(index)) {
             configure_video_track(index, *sample.config);
-        } else {
-            const auto incoming = mpds::av::codec_parameters(*sample.config);
-            const auto current = mp4_codec_description(infos_[index]);
-            if (incoming.codec != current.codec ||
-                incoming.bitstream_format != current.bitstream_format ||
-                incoming.extradata != current.extradata || incoming.width != current.width ||
-                incoming.height != current.height)
-                throw std::logic_error("midstream video configuration change is unsupported");
-        }
+        } else if (video_config(index) != *sample.config)
+            throw std::logic_error("midstream video configuration change is unsupported");
     }
     if (!sample.packet)
         return;
     auto& packet = *sample.packet;
-    write_sample(
-        index, Sample{pts, std::move(packet.data), packet.type == PacketType::Key, dts});
+    write_sample(index, Sample{pts, std::move(packet.data), packet.type == PacketType::Key, dts});
 }
 
-VideoSample MP4Container::read_video_sample(TrackIndex index, std::size_t sample_index) {
+VideoSample MP4Container::read_video_sample(TrackIndex index, std::size_t sample_index,
+                                            bool include_configuration) {
     if (index >= infos_.size())
         throw std::out_of_range("unknown track index");
     if (infos_[index].media_type != GF_4CC('v', 'i', 'd', 'e'))
@@ -779,26 +765,46 @@ VideoSample MP4Container::read_video_sample(TrackIndex index, std::size_t sample
     auto sample = read_sample(index, sample_index);
     const auto scale = infos_.at(index).timescale;
     VideoSample result;
-    if (!next_video_sample_[index] || *next_video_sample_[index] != sample_index)
-        result.config = mpds::av::decoder_config(codec_parameters(index));
-    result.packet = Packet{
-        std::move(sample.payload), utils::Fraction::from_ticks(sample.timestamp, scale),
-        std::nullopt, sample.keyframe ? PacketType::Key : PacketType::Delta,
-        utils::Fraction::from_ticks(sample.dts.value_or(sample.timestamp), scale)};
+    if (include_configuration || !next_video_sample_[index] ||
+        *next_video_sample_[index] != sample_index)
+        result.config = video_config(index);
+    result.packet =
+        Packet{std::move(sample.payload), utils::Fraction::from_ticks(sample.timestamp, scale),
+               std::nullopt, sample.keyframe ? PacketType::Key : PacketType::Delta,
+               utils::Fraction::from_ticks(sample.dts.value_or(sample.timestamp), scale)};
     next_video_sample_[index] = sample_index + 1;
     return result;
 }
 
-CodecParameters MP4Container::codec_parameters(TrackIndex track) const {
+VideoDecoderConfig MP4Container::video_config(TrackIndex track) const {
     if (track >= infos_.size())
         throw std::out_of_range("unknown track index");
     if (infos_[track].media_type != GF_4CC('v', 'i', 'd', 'e'))
-        throw std::invalid_argument("codec parameters apply only to video tracks");
-    return mp4_codec_description(infos_[track]);
+        throw std::invalid_argument("video configuration applies only to video tracks");
+    if (!description_ids_[track])
+        throw std::logic_error("video track has no sample description");
+    if (!codec_strings_[track])
+        codec_strings_[track] = detail::rfc6381_codec_name(
+            backend_->file, static_cast<u32>(track + 1), description_ids_[track]);
+    const auto& info = infos_[track];
+    return {*codec_strings_[track], info.codec_privdata, info.width, info.height};
 }
 
 std::vector<TrackInfo> MP4Container::tracks() const {
     return infos_;
+}
+
+MP4Container::TrackKind MP4Container::track_kind(TrackIndex track) const {
+    if (track >= infos_.size())
+        throw std::out_of_range("unknown track index");
+    switch (infos_[track].media_type) {
+    case GF_4CC('v', 'i', 'd', 'e'):
+        return TrackKind::Video;
+    case GF_4CC('m', 'e', 't', 'a'):
+        return TrackKind::Data;
+    default:
+        return TrackKind::Other;
+    }
 }
 
 std::optional<TrackIndex> MP4Container::track_for_title(std::string_view title) const {
@@ -977,6 +983,15 @@ utils::Fraction MP4Container::presentation_time(TrackIndex track, std::size_t sa
                                        infos_[track].timescale);
 }
 
+utils::Fraction MP4Container::presentation_time_at(TrackIndex track,
+                                                   std::size_t presentation_index) {
+    ensure_pts_index(track);
+    const auto& entries = shared_index_ ? shared_index_->pts[track] : indices_[track];
+    if (presentation_index >= entries.size())
+        throw std::out_of_range("MP4 presentation-order index");
+    return utils::Fraction::from_ticks(entries[presentation_index].first, infos_[track].timescale);
+}
+
 std::vector<utils::Fraction> MP4Container::presentation_times(TrackIndex track) {
     const auto ticks = timestamps(track);
     std::vector<utils::Fraction> result;
@@ -1057,7 +1072,7 @@ void MP4Container::ensure_sync_index(TrackIndex track_index) {
                                                 &info))
                     throw std::runtime_error("AVC sync sample info failed");
                 if (!independently_decodable_avc(*backend_->io.file, sample_offset, info.dataLength,
-                                                 infos_[track_index].codec_config))
+                                                 infos_[track_index].codec_privdata))
                     continue;
             }
             built.push_back(i);
@@ -1074,7 +1089,6 @@ std::optional<std::size_t> MP4Container::find_sync_sample_index(TrackIndex track
         throw std::out_of_range("unknown track index");
     if (sample_index >= count(track_index))
         throw std::out_of_range("sample index");
-
     if (!shared_index_)
         const_cast<MP4Container*>(this)->ensure_sync_index(track_index);
     const auto& indices =

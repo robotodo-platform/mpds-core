@@ -2,11 +2,14 @@
 
 **Status:** The AV API defines separate typed VideoDecoder and VideoEncoder
 interfaces, async-pull output and ordered configuration/flush. Dataset uses
-owning Images for video and opaque Bytes for data. Codec registration and typed
-data serialization remain deferred. No Python/JavaScript bindings are being
-introduced. The configured x86-64 native suite passes 18/18 tests. Real Chromium and
-Firefox browser runs pass the supported cases and skip explicitly unsupported
-HEVC. GPU hardware platforms require separate verification.
+the V2-only DatasetSpec and owning Images for **video-only** columns.
+V1 metadata parsing, Dataset overloads and compatibility dispatch have been
+removed; V1 files are rejected. Typed data-codec registration remains deferred.
+A minimal native Python Dataset/Image binding is implemented; see the
+[Dataset API review](reports/dataset-api-review.md) and
+[Python binding evaluation](reports/python-dataset-bindings.md).
+Native and real-browser validation results are recorded in the current
+development reports. GPU hardware platforms require separate verification.
 
 ## Source organization
 
@@ -19,14 +22,13 @@ mpds-core/
 │   └── utils/
 ├── src/
 │   ├── codecs/
-│   │   ├── av_common/        # Codec/bitstream utilities only
-│   │   │   └── bitstream.cpp
+│   │   ├── av_codec.cpp      # Backend-selection factories only
 │   │   ├── av_gstreamer/     # Native GStreamer session and pipeline internals
 │   │   │   ├── codec.cpp
 │   │   │   ├── backend.hpp
 │   │   │   ├── session.cpp
 │   │   │   └── pipeline.hpp
-│   │   └── av_webcodecs/      # WebAssembly-only WebCodecs backend
+│   │   └── av_webcodecs/    # WebAssembly-only WebCodecs backend
 │   │       ├── codec.cpp
 │   │       └── webcodecs.mjs  # Browser transport, not a binding
 │   ├── container/
@@ -36,24 +38,25 @@ mpds-core/
 │   │   ├── tensor.cpp
 │   │   └── image.cpp
 │   ├── utils/                # Fraction, IO, async primitives
-│   ├── metadata.cpp
+│   ├── spec.cpp
 │   └── dataset.cpp
 ├── tests/
 │   └── browser/              # Real browser runner + C++ WASM fixtures
 ├── bindings/
-│   ├── js/                   # Deferred
-│   └── python/               # Deferred
+│   ├── README.md
+│   └── python/               # Minimal native pybind Dataset/Image proof of concept
 ├── benchmarks/
 ├── thirdparty/
 └── docs/
     └── _internal/           # Engineering protocol and audit
 ```
 
-`av_common` contains no codec session, dispatcher or command pump. GStreamer
+`av_codec.cpp` selects the backend without a resolver registry. GStreamer
 owns its serial session and internally assembled pipeline; WebCodecs uses
 browser-owned execution and callback delivery, with a local queue only for
-ordered encoder reconfiguration. Neither backend's internal types are installed. Packet representation conversions live in
-`container/mp4.cpp`; explicit CPU I420 packing lives in `datatypes/image.cpp`.
+ordered encoder reconfiguration. Neither backend's internal types are installed.
+Packet representation conversions live in `container/mp4.cpp`; native I420/NV12
+plane packing is confined to `av_gstreamer/codec.cpp`.
 There are no separate transport, factory or MP4 backend headers.
 
 `include/mpds` contains supported public APIs only. GPAC callback declarations
@@ -61,7 +64,7 @@ and handles live directly in `mp4.cpp`. Dataset has no container constructor,
 track-registration hooks, test friendship or DatasetAccess layer. Tests use
 public create/open factories. Reference-test convenience code belongs in
 `tests/`; plain MP4 reference inputs are explicitly remuxed with an MPDS schema
-before Dataset reads. Deferred binding drafts are not an active consumer.
+before Dataset reads. The Python binding lives in `bindings/python/`.
 
 ## Responsibilities
 
@@ -69,42 +72,59 @@ before Dataset reads. Deferred binding drafts are not an active consumer.
 | --- | --- | --- |
 | `codecs` | Media encode/decode, backend/device selection, raw frame negotiation, asynchronous codec lifecycle; future data codecs | MP4 sample indexing and Dataset selection |
 | `container` | MP4 track IDs, samples, sample descriptions, timing/indexing, seeking, persistence | Feature serialization and codec policies |
-| `datatypes` | `Buffer`, `Tensor`, `Image`, device/plane/stride and value ownership | Format- or backend-specific behavior |
-| `DatasetSpec` / `DType` (v2 model) | Ordered named columns, scalar/image/array type descriptions and JSON serialization | Runtime buffers, MP4 track IDs, codec choice |
-| `Metadata` | Declarative MPDS schema and feature properties | Runtime encoder/device choice |
-| `Dataset` | MPDS metadata-driven feature resolution, asynchronous reads/writes, sparse coordinates, independent seeks, lifetime and errors | GStreamer, GPAC and codec-specific internals |
+| `datatypes` | `Buffer`, `Tensor`, virtual `Image`, `TensorImage`, pixel format, ownership | Codec- or backend-specific behavior |
+| `DatasetSpec` / `DType` | The sole ordered named-column schema, scalar/image/array type descriptions and V2 JSON serialization | Runtime buffers, MP4 track IDs, codec choice |
+| `Dataset` | V2 schema-driven column resolution, asynchronous reads/writes, sparse coordinates, independent seeks, lifetime and errors | GStreamer, GPAC and codec-specific internals |
 
-**Native video frame layout:** A single VideoFrame type retains backend-owned
-frame storage until pixel access is requested. GStreamer retains GstSample and
-maps I420/NV12 planes on demand; WebCodecs retains transferred browser bytes and
-normalizes their layout on demand. Image describes pixel storage and strides,
-not color metadata. Color interpretation remains in the codecs. Native
-hardware-frame zero-copy and cross-backend interop are not yet implemented.
+**Native video frame layout:** `Image` is the four-method virtual interface:
+`pixel_format()`, `width()`, `height()` and `tensor()`. `TensorImage` is the
+concrete tensor/CPU-buffer-backed implementation; `GStreamerImage` and
+`WebCodecsImage` remain backend-private. `tensor()` returns one tensor:
+RGB24 (`[H,W,3]`) and GRAY8 (`[H,W]`) share compatible storage, while
+YUV420P/NV12 materialize RGB24 as needed. No implicit device transfer is allowed.
+YUV420P/NV12 use their conventional chroma-plane order. The `PixelFormat` enum uses
+`GRAY8`, `RGB24`, `YUV420P`, and `NV12`, with `L` and `RGB` aliases. The V2
+schema serializes these using FFmpeg-style strings `gray`, `rgb24`, `yuv420p`,
+and `nv12`; pre-rename strings are intentionally unsupported. Dataset
+specs use logical shape (RGB HWC, others HW).
+GStreamer retains `GstSample` natively; a compatible native source and encoder
+input can share the same `GstMemory` through a shallow `GstBuffer` header copy.
+The GStreamer encoder source forwards each frame with its actual `GstCaps`
+using `gst_app_src_push_sample()` (or a caps event for direct input).
+GStreamer renegotiates memory features; MPDS has no input-memory setting
+and does not select GPUs based on incoming frames. For NVENC, `cudaupload`
+accepts CPU/CUDA frames and `cudaconvert` handles format conversion on
+CUDA. The same configured high-level encoder passed alternating CPU/CUDA
+RGB24 and NV12 frames on RTX 4060, including decoded pixel-content checks.
+Native sample caps carry memory features without a separate MPDS memory-mode
+setting. Jetson NVMM, multi-GPU memory ownership, and
+wrapping external CUDA tensors (including stream synchronization) remain
+unverified. WebCodecs currently exposes RGB24/GRAY8 and materializes their
+tensor from its native RGBA buffer.
 
 A Dataset is an **MPDS dataset backed by MP4**. Generic MP4 inspection belongs
-to MP4Container. Dataset::open rejects files without MPDS metadata.
-The typed v2 `DatasetSpec` is currently a standalone schema model; Dataset
-I/O still uses the existing `Metadata` / `FeatureInfo` path. Connecting v2
-schema to track-title matching and Dataset create/open remains separate work.
+to MP4Container. Dataset::open parses the persisted V2 DatasetSpec directly
+and rejects files without that schema or with the removed V1 format. There is
+no Metadata / FeatureInfo model, V1 fallback, or automatic migration.
 
-For v2, use native MP4 `trak/udta/name` as the column identity.
+Use native MP4 `trak/udta/name` as the column identity.
 `MP4Container::track_for_title()` resolves names and rejects ambiguity;
 physical indexes and track IDs are not schema identities. Reserve a track
 only after the Dataset knows its timescale (first nonzero timestamp, or
 an explicit runtime override); the container already reserves video tracks
 before decoder parameters are known. No scalar/array encoding is implemented
-at this stage. Empty MP4 writers without any media sample currently do not
-produce readable files; do not synthesize samples to hide this.
+at this stage. The persistence semantics for zero-sample datasets and
+zero-sample tracks have not yet been decided.
 
 ## Codec and Dataset API
 
 `codecs/av_codec.hpp` contains VideoDecoder, VideoEncoder, their configuration,
-init callbacks, VideoFrame, Packet and output metadata. It contains
+backend-selection factories, VideoFrame, Packet and output metadata. It contains
 no mixed raw/encoded buffer, polling session, backend configuration, raw-input
 descriptor or capability query. Packet uses Key/Delta and exact
 Fraction timestamps; optional decode_timestamp is an explicit native/container
-extension because WebCodecs does not expose DTS. MJPEG uses the native codec
-string `mjpeg`; H.264/HEVC/AV1 use RFC 6381 strings.
+extension because WebCodecs does not expose DTS. JPEG-in-MP4 uses GPAC's codec
+string `mp4v.6C`; H.264/HEVC/AV1 use their RFC 6381 codec strings.
 
 Configure before decode/encode. Outputs and errors run on the caller-owned,
 asynchronous serial schedule. flush queues immediately and resolves after prior
@@ -122,41 +142,88 @@ Hardware resource/state transitions still require fresh validation.
 
 GStreamer caps/elements/CUDA contexts and typed factories are in
 `codecs/gstreamer.hpp`; browser factories are in `codecs/webcodecs.hpp`.
-GStreamer generic bitrate is rejected: pipeline property units differ by
-encoder, so use explicit typed backend properties. Browser encoding currently
+The shared `Device { DeviceType, index }` type lives in `mpds/device.hpp`,
+not in datatypes. GStreamer encoder/decoder options take an optional explicit
+`Device`: CPU selects software, CUDA selects NVIDIA hardware on the required
+index, and unsupported combinations fail. Omitted device preserves the
+backend's default. Per-GPU nvcodec factories select CUDA indices other than
+zero; the encoder's read-only `cuda-device-id` property is never written.
+Device selection is independent of the device holding incoming frame storage;
+there is no frame-driven GPU selection. Browser WebCodecs does not expose a
+specific device identity; its options omit `Device` rather than treating
+`hardwareAcceleration` preferences as enforceable selection.
+GStreamer generic bitrate is mapped only for known encoder property conventions;
+other plugins reject it rather than guess units. Use explicitly typed backend
+properties for advanced control. Browser encoding currently
 supports H.264, configured bitrate and floating-point framerate; other encoder
 families remain unsupported. MP4 persists native encoded access units without
 packet conversion. Decoder configuration supplies avcC/hvcC/av1C; native
 backends must accept that packet format or reject it at configuration time.
 
-Dataset::create(path/FileIO, schema, schedule, encoder_factory) accepts a factory
-returning a configured VideoEncoder per video feature. Dataset::open accepts a
-VideoDecoder factory; Dataset configures decoders from persisted descriptions.
-Video rows carry Image, opaque data rows carry Bytes. No public packed-video
-byte compatibility path remains. Runtime backend choices do not enter metadata.
+Dataset::create(path/FileIO, CreateOptions) and
+Dataset::open(path/FileIO, OpenOptions) return
+`Task<std::unique_ptr<Dataset>>`. The caller awaits them; no user-supplied
+codec factories or separate synchronous Dataset construction path remain.
+Dataset creates and owns codecs through `make_video_encoder()` and
+`make_video_decoder()`, which return the existing `VideoEncoder` and
+`VideoDecoder` interfaces without a forwarding façade. An empty selector
+chooses the platform default; `gstreamer:<plugin>` selects an explicit native
+plugin. Codec-family aliases are not backend selectors. Factories forward
+typed backend options and never modify stream configuration or call
+`configure()`. GStreamer validates properties and negotiates codec data;
+WebCodecs applies its default H.264 configuration within its own backend.
+`CreateOptions` holds `DatasetSpec`, per-column encoder choices,
+bitrate/framerate preferences, timescales and a `Schedule`.
+`OpenOptions` holds per-column decoder choices and a `Schedule`. Both remain
+aggregates supporting designated field initialization. Concrete stream
+configuration travels separately via `VideoEncoderConfig` and
+`VideoDecoderConfig`; `VideoSample::config` supplies negotiated encoder output
+to MP4. Both codec configurations use `codec_id` for the RFC 6381 identifier;
+`VideoDecoderConfig::codec_privdata` carries opaque initialization bytes
+(avcC/hvcC/av1C), also named `codec_privdata` in `TrackInfo`. The
+WebCodecs JavaScript API's `description` property remains unchanged.
+Video `Row` values carry `Image`. Scalar and array
+data codecs remain deferred; no generic handler or legacy V1 path is retained.
+`read_range` yields individual stored samples, not synchronized rows or a
+resampled time grid. Runtime backend choices do not enter persisted metadata.
 Encoder output metadata supplies the decoder description; missing initial
 metadata or changed descriptions fail closed because MP4 renegotiation is not
 implemented. Dataset caches descriptions across chunks that omit metadata.
 
 Dataset constructs its container internally. Native callers can omit the serial
-schedule; WASM callers must supply one. Creation still blocks on initialization
-and must become asynchronous before browser event-loop creation is supported.
-Do not call the synchronous create factory on its own dispatcher thread.
+schedule; WASM callers must supply one. Creation and opening are awaitable on
+that executor and perform no internal blocking Task `.get()`. GPAC/FileIO
+operations remain synchronous once dispatched: a coroutine does not make MP4
+parsing or filesystem access intrinsically nonblocking. Callers should not
+invoke the synchronous `.get()` adapter from their own serial executor thread.
 
-Each feature has its own exact Fraction clock. Construction only stores the
+Each column has its own exact Fraction clock. Construction only stores the
 components; numeric use validates, and component access reduces without mutable
 caches. Parsing validates external clocks immediately. Whole-row keys/types and
 clock representability are checked before submission; downstream failures after
 side effects make a writer unusable. Dimension/layout checks remain codec-owned.
-Concurrent reads/writes and a custom data-codec registry are future work.
+Concurrent reads/writes remain future work; a custom data-codec registry is
+deferred outside the active video-only milestone path.
+
+**3 November 2026 — source-breaking changes:** The combined `VideoCodecOptions`
+and the generic factory signature mixing selector, stream configuration and
+integer-only properties were removed. Dataset creation now accepts one
+`CreateOptions` holding `spec` and `executor`; opening accepts one `OpenOptions`
+holding `executor`. GCC 12's invalid free with an aggregate `OpenOptions`
+containing `std::unordered_map` was reproduced under ASAN independently of
+MPDS `Task`, using an ordinary C++20 coroutine. Using `std::map` for the
+small per-column configuration maps preserves designated initialization and
+passes the same test. No special public constructor is needed, and the
+former `open_impl()`/shared-options-copy workaround has been removed.
 
 ## Correctness gates for API changes
 
-- Preserve existing Python-created MPDS media, feature types, and
-  metadata semantics, but do not mechanically port PyAV stream hooks.
+- Preserve useful Python-facing Dataset semantics while migrating its
+  schema/storage implementation to V2 DatasetSpec. Do not add V1 metadata
+  compatibility or mechanically port PyAV stream hooks.
 - When typed data codecs are reintroduced, validate JSON, NPY and
   ArrayCodec against independent fixtures; reject pickled/object NPY
-  arrays by default. Until then, retain their encoded bytes exactly.
+  arrays by default. Until then, Dataset rejects nonvideo columns.
 - Preflight a whole row's keys, values and timestamp representability
   before submitting to codecs; fail closed after partial side effects.
 - Make sparse/multitrack seeking correct with independent keyframe

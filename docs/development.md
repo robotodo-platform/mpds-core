@@ -7,16 +7,36 @@ without requiring a separate build script or system-wide installation.
 ## Setup
 
 ```sh
-git submodule update --init --recursive
 pixi install
-pixi run test
+pixi run build
 ```
 
-`pixi run test` configures CMake, builds GPAC and mpds-core, and runs CTest.
-Build products, including the GPAC installation prefix, stay under `build/pixi`.
+`pixi install` creates the development environment with the native GStreamer
+toolchain, Python, NumPy and nanobind. Jupyter kernel packages are not project
+dependencies. `pixi run build` initializes the GPAC submodule, configures
+CMake, builds and installs the shared `mpds_core` and Python
+extension into the environment.
+All build products stay under `build/pixi`.
+
+The three local samples are `workspaces/python_dataset.ipynb`,
+`workspaces/python_cuda_dataset.ipynb` (NVIDIA hardware), and
+`workspaces/cpp_dataset.ipynb`. Each demonstrates two differently named image
+columns. In VS Code, select a compatible **C++20**
+kernel for C++ notebooks or the project's Python environment for Python
+notebooks, then run the cells. Kernel installation/registration belongs to
+the notebook environment, not Pixi's MPDS dependency manifest. All notebooks
+can use the same installed native core without manual library-path setup.
+The entire `workspaces/` directory is gitignored and user-owned: the build
+never creates, copies, overwrites or limits samples. A fresh checkout does
+not contain anyone else's workspace.
+
+The optional shared-library build is for interactive C++ kernel loading; it
+uses the existing core implementation, not another engine. The default CMake
+library type remains static when `MPDS_CORE_SHARED` is disabled.
+
+`pixi run test` builds and runs CTest after setup.
 
 ```sh
-pixi run build
 pixi run format
 pixi run format-check
 ```
@@ -31,6 +51,30 @@ CMake exports `compile_commands.json` under `build/pixi`.
 
 GPAC reads seekable file-like objects through `gfio://`; its output-block
 callbacks write into the same `FileIO` abstraction.
+
+## Development guidelines
+
+The [engineering protocol](_internal/engineering-audit.md#protocol-for-every-change)
+and [architecture](_internal/architecture.md) are the working rules for changes.
+In particular:
+
+- Maintain one canonical implementation for each operation. Do not retain
+  parallel legacy, compatibility, fallback or workaround paths merely because
+  they already exist. An additional path needs a concrete, material reason and
+  explicit approval.
+- Do not introduce non-standard behavior or workarounds without explicit
+  confirmation. If a lower-level API is insufficient, stop and review that
+  API's contract instead of routing around it in Dataset or another layer.
+- Keep codec, container, datatype and Dataset responsibilities separate.
+- Prefer adversarial correctness tests over a large count of shallow tests.
+  Use real backends for integration validation; test doubles are not evidence
+  of backend correctness.
+- Report progress after each change, including its reason, validation,
+  relevant benchmark results, remaining work and next step. Benchmark
+  performance-sensitive changes; do not benchmark unrelated structural or
+  documentation-only changes.
+- Keep documentation current and concise. README stays high-level; detailed
+  implementation decisions and evidence belong under `docs/_internal/`.
 
 ## GStreamer provider selection (deferred)
 
@@ -89,7 +133,7 @@ and serial executor.
 `pixi run test` runs a correctness-only benchmark smoke test.
 For performance, measure the actual **Dataset API** in a separate
 optimized build: video encoding/decoding (B=0/B=2), sequential and
-random seeks, sparse JSON/Tensor features and mixed tracks. Compare
+random seeks, sparse JSON/Tensor columns and mixed tracks. Compare
 matched streams, decoded formats, startup costs, worker counts and
 transfer boundaries.
 
@@ -112,26 +156,23 @@ See [random-seek profiling](_internal/reports/video-random-seek-profile.md) and
 [NVIDIA Dataset benchmarks](_internal/reports/nvidia-hardware-benchmarks.md) for
 measurements, methods and platform limitations.
 
-## Metadata (distinct from data-codec serialization)
+## Dataset schema
 
-`Metadata` validates MPDS feature declarations and owns their parsed document.
-Creation accepts a native ordered JSON document, not a serialized JSON string;
-`Metadata::parse()` is for reading persisted metadata. The writer normalizes
-missing version, track index, and time-base fields before persistence while
-retaining unknown fields and feature order.
+`DatasetSpec` is the sole Dataset schema model and the only persisted MPDS
+schema format. It serializes the ordered V2 `2.0.0` column declaration.
+`Dataset::create` and `Dataset::open` use this model directly; opening a V1
+file is rejected. There is no V1 parser, compatibility dispatch, implicit
+migration or parallel Dataset API.
 
-Per-feature `time_base` is represented internally as `utils::Fraction`,
-following mpds-python: strings may represent integers, decimal values, or
-rationals, and JSON integers and floating-point numbers are accepted. A
-missing value is the exact fraction 1/1000000. Floating-point values are
-converted from their binary representation, so not every value is representable
-in an MP4 timescale.
-
-Metadata parsing uses simdjson and native structured metadata construction
-uses jsoncons; both are statically integrated. There is no project-specific
-JSON helper or hand-written JSON builder. JSON/ArrayCodec feature values
-currently remain encoded bytes. Their typed serialization is deferred until
-codec registration is designed; see [R3](_internal/dev-plan-r3.md).
+MP4 track titles identify V2 columns. Track IDs and physical track indexes are
+container details, not schema identities. Video codec/device options and
+per-column MP4 timescale options are runtime configuration, not schema fields;
+Dataset callers do not supply codec factories. Create/open return awaitable
+Tasks, and synchronous `.get()` is for the outer CLI/test boundary only.
+Schema JSON uses statically integrated jsoncons directly; there is no
+project-specific JSON helper or hand-written JSON builder. Typed scalar/array
+serialization beyond opaque Bytes remains deferred until data-codec
+registration is designed; see [R3](_internal/dev-plan-r3.md).
 
 ## Optional NVIDIA hardware tests
 

@@ -1,4 +1,5 @@
 #include "../tests/codec_collector.hpp"
+#include "../tests/test_image.hpp"
 #include "../tests/dataset_fixture.hpp"
 #include "mpds/codecs/gstreamer.hpp"
 #include "mpds/dataset.hpp"
@@ -39,19 +40,19 @@ std::shared_ptr<mpds::test::CodecCollector>
 encoder(bool gpu, int w, int h, int bf,
         const std::shared_ptr<mpds::av::GStreamerCudaContext>& shared_context, bool v4l2) {
     const GStreamerCaps in{"video/x-raw",
-                           {{"format", gpu ? "NV12" : "I420"}},
+                           {{"format", "RGB"}},
                            {{"width", w}, {"height", h}},
                            std::pair{fps, 1}};
     Pipeline pipeline{
         in,
         gpu ? std::vector<mpds::av::detail::GStreamerElement>{{"nvh264enc",
-                                                       {{"bframes", bf}, {"gop-size", 16}}},
-                                                      {"h264parse", {}}}
+                                                               {{"bframes", bf}, {"gop-size", 16}}},
+                                                              {"h264parse", {}}}
             : std::vector<mpds::av::detail::GStreamerElement>{{"x264enc",
-                                                       {{"bframes", bf},
-                                                        {"key-int-max", 16},
-                                                        {"speed-preset", 1}}},
-                                                      {"h264parse", {}}},
+                                                               {{"bframes", bf},
+                                                                {"key-int-max", 16},
+                                                                {"speed-preset", 1}}},
+                                                              {"h264parse", {}}},
         avc_caps()};
     if (gpu && v4l2) {
         pipeline.elements = {
@@ -73,12 +74,12 @@ decoder(bool gpu, bool queued,
     Pipeline pipeline{
         avc_caps(),
         gpu ? std::vector<mpds::av::detail::GStreamerElement>{{"h264parse", {}},
-                                                      {"nvh264dec", {}},
-                                                      {"cudadownload", {}},
-                                                      {"videoconvert", {}}}
+                                                              {"nvh264dec", {}},
+                                                              {"cudadownload", {}},
+                                                              {"videoconvert", {}}}
             : std::vector<mpds::av::detail::GStreamerElement>{{"h264parse", {}},
-                                                      {"avdec_h264", {{"max-threads", 4}}},
-                                                      {"videoconvert", {}}},
+                                                              {"avdec_h264", {{"max-threads", 4}}},
+                                                              {"videoconvert", {}}},
         GStreamerCaps{"video/x-raw", {{"format", "I420"}}},
         queued ? GStreamerInputMode::Queued : GStreamerInputMode::Direct};
     if (gpu && v4l2) {
@@ -132,9 +133,11 @@ write_mp4(const std::vector<mpds::Bytes>& frames, int w, int h, int bframes, boo
     dataset.add_track("video", track, encoder(gpu, w, h, bframes, shared_context, v4l2)).get();
     setup = ms(setup_begin, Clock::now());
     const auto begin = Clock::now();
-    for (std::size_t i = 0; i < frames.size(); ++i) {
-        dataset.write(Timestamp(static_cast<std::int64_t>(i), fps), {{"video", frames[i]}}).get();
-    }
+    for (std::size_t i = 0; i < frames.size(); ++i)
+        dataset
+            .write(Timestamp(static_cast<std::int64_t>(i), fps),
+                   {{"video", mpds::test::image_from_luma(w, h, frames[i])}})
+            .get();
     dataset.close().get();
     elapsed = ms(begin, Clock::now());
     auto check = std::make_shared<mpds::av::MP4Container>(file);
@@ -155,8 +158,8 @@ Case measure_decode(std::shared_ptr<mpds::utils::MemoryFile> file,
             std::make_shared<mpds::av::MP4Container>(file), test_schedule());
     };
     auto check = [&](const mpds::Row& row, int f) {
-        const auto& pixels = std::get<mpds::Bytes>(row.at("video"));
-        if (pixels.size() != originals.at(f).size())
+        const auto pixels = mpds::test::image_bytes(row.at("video"));
+        if (pixels.size() != static_cast<std::size_t>(w) * h * 3)
             throw std::runtime_error("incorrect decoded I420 dimensions");
         // A tolerant pixel check catches stale or grossly wrong decoded frames.
         // H264 encoders are lossy; do not demand exact bytes.
@@ -175,7 +178,7 @@ Case measure_decode(std::shared_ptr<mpds::utils::MemoryFile> file,
         const auto setup_begin = Clock::now();
         auto ds = make_reader();
         ds->attach_codec("video", 0, decoder(gpu, queued, shared_context, v4l2)).get();
-        ds->prepare();
+        ds->prepare().get();
         result.setup_ms += ms(setup_begin, Clock::now()) / 3;
         auto start = Clock::now();
         check(ds->read(Timestamp(0, fps)).get(), 0);
@@ -196,7 +199,7 @@ Case measure_decode(std::shared_ptr<mpds::utils::MemoryFile> file,
         const auto setup_begin = Clock::now();
         auto ds = make_reader();
         ds->attach_codec("video", 0, decoder(gpu, queued, shared_context, v4l2)).get();
-        ds->prepare();
+        ds->prepare().get();
         result.setup_ms += ms(setup_begin, Clock::now()) / 3;
         const auto start = Clock::now();
         for (int i : indices)
@@ -208,7 +211,7 @@ Case measure_decode(std::shared_ptr<mpds::utils::MemoryFile> file,
         const auto setup_begin = Clock::now();
         auto ds = make_reader();
         ds->attach_codec("video", 0, decoder(gpu, queued, shared_context, v4l2)).get();
-        ds->prepare();
+        ds->prepare().get();
         result.setup_ms += ms(setup_begin, Clock::now()) / 3;
         std::vector<Timestamp> request;
         request.reserve(queries);

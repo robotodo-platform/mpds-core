@@ -1,8 +1,8 @@
 """Compare Dataset and TorchCodec CPU decoding on identical H.264 MP4s.
 
 Usage: build/torchcodec-venv/bin/python benchmarks/torchcodec_compare.py build/bench/mpds_dataset_bench
-Requires torch and torchcodec. Encode, mixed metadata, and JSON/Tensor workloads
-have no directly comparable TorchCodec VideoDecoder operation.
+Requires torch and torchcodec. Compares sequential decoding, random seeking,
+and batch reads on the same H.264 streams; MPDS also reports encoding.
 """
 
 import argparse
@@ -58,16 +58,14 @@ def main():
     parser.add_argument("benchmark", type=Path, help="Release mpds_dataset_bench executable")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--threads", type=int, default=1,
-                        help="TorchCodec FFmpeg worker threads (default 1; 0=auto)")
-    parser.add_argument("--mpds-threads", type=int, default=4,
-                        help="MPDS avdec_h264 workers (default 4; 0=auto)")
+                        help="FFmpeg decoder workers for BOTH libraries (default 1; 0=auto)")
     parser.add_argument("--profile", action="store_true",
                         help="Measure individual request CPU/wall time and context switches")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
-    if args.threads < 0 or args.mpds_threads < 0:
-        parser.error("decoder thread counts must be nonnegative")
+    if args.threads < 0:
+        parser.error("--threads must be nonnegative")
     executable = args.benchmark.resolve()
     results = {b: {"dataset_seq": [], "dataset_first": [], "dataset_steady": [],
                    "dataset_random": [], "dataset_batch": [],
@@ -77,7 +75,7 @@ def main():
     samples = {b: {"MPDS": [], "TorchCodec": []} for b in (0, 2)}
     with tempfile.TemporaryDirectory(prefix="mpds-torchcodec-") as tmp:
         env = {**os.environ, "MPDS_BENCH_EXPORT_DIR": tmp,
-               "MPDS_BENCH_DECODER_THREADS": str(args.mpds_threads)}
+               "MPDS_BENCH_DECODER_THREADS": str(args.threads)}
         if args.profile:
             env["MPDS_PROFILE_RANDOM"] = "1"
         for _ in range(args.runs):
@@ -127,10 +125,11 @@ def main():
     import torch
     import torchcodec
     print(f"Release, same H.264 MP4s/indices, {args.runs} runs; torch={torch.__version__}, "
-          f"torchcodec={torchcodec.__version__}; FFmpeg threads: "
-          f"MPDS={args.mpds_threads}, TorchCodec={args.threads}")
-    print("Dataset: I420 bytes; TorchCodec: RGB uint8 tensor (output conversion differs).")
-    print("All values are median microseconds per frame, decoder construction excluded.")
+          f"torchcodec={torchcodec.__version__}; requested FFmpeg workers per decoder: "
+          f"MPDS={args.threads}, TorchCodec={args.threads}")
+    print("Both request RGB24/NHWC output; materialization overhead can differ.")
+    print("All values are median microseconds per frame. Decoder objects are created "
+          "before timing; their internal initialization may occur at different stages.")
     print("B-frames   Workload               Dataset       TorchCodec      Dataset/TorchCodec")
     for b in (0, 2):
         for name, a, c in (("sequential", "dataset_seq", "torchcodec_seq"),

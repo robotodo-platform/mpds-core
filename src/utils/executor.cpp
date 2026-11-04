@@ -4,48 +4,58 @@
 #include <utility>
 
 namespace mpds::utils {
+struct SerialExecutor::State {
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::deque<std::function<void()>> callbacks;
+    bool stopping = false;
+};
 
-SerialExecutor::SerialExecutor() : worker_([this] { run(); }) {}
+SerialExecutor::SerialExecutor()
+    : state_(std::make_shared<State>()), worker_([state = state_] { run(state); }) {}
 
 SerialExecutor::~SerialExecutor() {
     {
-        std::lock_guard lock(mutex_);
-        stopping_ = true;
+        std::lock_guard lock(state_->mutex);
+        state_->stopping = true;
     }
 
-    ready_.notify_one();
-    worker_.join();
+    state_->ready.notify_one();
+    if (worker_.get_id() == std::this_thread::get_id())
+        worker_.detach();
+    else
+        worker_.join();
 }
 
 Schedule SerialExecutor::schedule() {
-    return [this](std::function<void()> callback) { post(std::move(callback)); };
+    return [state = state_](std::function<void()> callback) { post(state, std::move(callback)); };
 }
 
-void SerialExecutor::post(std::function<void()> callback) {
+void SerialExecutor::post(const std::shared_ptr<State>& state, std::function<void()> callback) {
     {
-        std::lock_guard lock(mutex_);
-        if (stopping_)
+        std::lock_guard lock(state->mutex);
+        if (state->stopping)
             throw std::logic_error("serial executor is stopped");
 
-        callbacks_.push_back(std::move(callback));
+        state->callbacks.push_back(std::move(callback));
     }
 
-    ready_.notify_one();
+    state->ready.notify_one();
 }
 
-void SerialExecutor::run() {
+void SerialExecutor::run(std::shared_ptr<State> state) {
     while (true) {
         std::function<void()> callback;
 
         {
-            std::unique_lock lock(mutex_);
-            ready_.wait(lock, [this] { return stopping_ || !callbacks_.empty(); });
+            std::unique_lock lock(state->mutex);
+            state->ready.wait(lock, [&] { return state->stopping || !state->callbacks.empty(); });
 
-            if (callbacks_.empty() && stopping_)
+            if (state->callbacks.empty() && state->stopping)
                 return;
 
-            callback = std::move(callbacks_.front());
-            callbacks_.pop_front();
+            callback = std::move(state->callbacks.front());
+            state->callbacks.pop_front();
         }
 
         callback();

@@ -1,11 +1,10 @@
-#include "mpds/codecs/utils.hpp"
-#include "mpds/codecs/webcodecs.hpp"
-#include "mpds/container/mp4.hpp"
-// Real single-threaded MPDS Dataset + GPAC + WebCodecs integration fixture.
-// Generates MPDS MP4 from real FFmpeg H.264 packets, reopens using the
+// Browser-side MP4 Dataset fixture. The runner drives a real WebCodecs decoder through the
 // production Dataset API and asynchronously decodes/looks up samples.
 // No native threads and no mock codec sessions.
+#include "../test_image.hpp"
 #include "mpds/codecs/av_codec.hpp"
+#include "mpds/codecs/webcodecs.hpp"
+#include "mpds/container/mp4.hpp"
 #include "mpds/dataset.hpp"
 #include "mpds/utils/io.hpp"
 #include <cstdint>
@@ -25,12 +24,11 @@ namespace {
 std::shared_ptr<mpds::utils::MemoryFile> file;
 std::shared_ptr<mpds::av::MP4Container> writer;
 std::unique_ptr<mpds::Dataset> reader;
+std::unique_ptr<mpds::utils::Task<std::unique_ptr<mpds::Dataset>>> pending_open;
 std::unique_ptr<mpds::utils::Task<mpds::Row>> pending;
 std::uint32_t video_track = 0;
-std::uint32_t annotation_track = 0;
 int result_size = 0;
 std::uint64_t result_checksum = 0;
-int result_annotation_id = -1;
 mpds::Bytes result_frame;
 std::unordered_map<int, mpds::Bytes> expected_frames;
 int requested_pts = -1;
@@ -56,10 +54,11 @@ int failure(const char* action, const std::exception& error) {
 
 extern "C" {
 
-EMSCRIPTEN_KEEPALIVE int mpds_dataset_begin(const std::uint8_t* config, int config_size, int width,
-                                            int height) {
+EMSCRIPTEN_KEEPALIVE int mpds_dataset_begin(const std::uint8_t* config, int config_size,
+                                            const char* codec, int width, int height) {
     try {
         reader.reset();
+        pending_open.reset();
         pending.reset();
         writer.reset();
         result_frame.clear();
@@ -67,19 +66,20 @@ EMSCRIPTEN_KEEPALIVE int mpds_dataset_begin(const std::uint8_t* config, int conf
         file = std::make_shared<mpds::utils::MemoryFile>();
         writer =
             std::make_shared<mpds::av::MP4Container>(file, mpds::av::MP4Container::Mode::Write);
-        if (!config || config_size < 7)
+        if (!config || config_size < 7 || !codec || !*codec)
             throw std::invalid_argument("missing H.264 avcC");
-        mpds::av::CodecParameters parameters{mpds::av::CodecId::H264,
-                                             {config, config + config_size},
-                                             mpds::av::BitstreamFormat::LengthPrefixedNAL,
-                                             static_cast<std::uint32_t>(width),
-                                             static_cast<std::uint32_t>(height)};
-        video_track = static_cast<std::uint32_t>(writer->add_video_track(1'000'000));
-        writer->write_video_sample(video_track, {mpds::av::decoder_config(parameters), {}});
-        annotation_track = static_cast<std::uint32_t>(writer->add_data_track(1'000'000));
-        writer->set_metadata(
-            "mpds_metadata",
-            R"({"version":"1.1.0","features":{"video":{"type":"video/h264","index":0,"time_base":"1/1000000"},"annotation":{"type":"application/json","index":1,"time_base":"1/1000000"}}})");
+        const mpds::av::VideoDecoderConfig parameters{codec,
+                                                      {config, config + config_size},
+                                                      static_cast<std::uint32_t>(width),
+                                                      static_cast<std::uint32_t>(height)};
+        video_track = static_cast<std::uint32_t>(writer->add_video_track(1'000'000, 0, "video"));
+        writer->write_video_sample(video_track, {parameters, {}});
+        const mpds::DatasetSpec spec{
+            .columns = {{"video", mpds::ImageSpec{std::vector<std::size_t>{
+                                                   static_cast<std::size_t>(height),
+                                                   static_cast<std::size_t>(width), 3},
+                                                  mpds::PixelFormat::RGB}}}};
+        writer->set_metadata("mpds_metadata", spec.serialize());
         return 0;
     } catch (const std::exception& error) {
         return failure("begin", error);
@@ -100,25 +100,32 @@ EMSCRIPTEN_KEEPALIVE int mpds_dataset_packet(const std::uint8_t* data, int size,
 
 EMSCRIPTEN_KEEPALIVE int mpds_dataset_open() {
     try {
-        // Independent, sparse JSON feature on a separate MP4 data track.
-        // The browser Dataset must not alter these coordinates when seeking
-        // around reordered video pictures.
-        for (const auto [pts, text] : {std::pair{0, std::string_view(R"({"id":1})")},
-                                       std::pair{280'000, std::string_view(R"({"id":2})")}}) {
-            writer->write_sample(annotation_track,
-                                 {pts, mpds::Bytes(text.begin(), text.end()), true, pts});
-        }
         writer->finalize();
         writer.reset();
-        reader = mpds::Dataset::open(file, browser_schedule(),
-                                     [](const mpds::FeatureInfo&, mpds::utils::Schedule init) {
-                                         return mpds::av::make_webcodecs_decoder(std::move(init));
-                                     });
-        if (reader->features().size() != 2)
-            throw std::runtime_error("MPDS video/JSON metadata not round-tripped");
-        return static_cast<int>(file->size());
+        pending_open = std::make_unique<mpds::utils::Task<std::unique_ptr<mpds::Dataset>>>(
+            mpds::Dataset::open(file, {.executor = browser_schedule()}));
+        pending_open->start();
+        return 0;
     } catch (const std::exception& error) {
         return failure("open", error);
+    }
+}
+
+// 0 = asynchronously pending, 1 = Dataset ready, -1 = exception.
+EMSCRIPTEN_KEEPALIVE int mpds_dataset_open_poll() {
+    try {
+        if (!pending_open)
+            throw std::logic_error("no MPDS Dataset open pending");
+        if (!pending_open->ready())
+            return 0;
+        reader = pending_open->await_resume();
+        pending_open.reset();
+        if (reader->spec().columns.size() != 1)
+            throw std::runtime_error("MPDS video metadata not round-tripped");
+        return 1;
+    } catch (const std::exception& error) {
+        pending_open.reset();
+        return failure("open poll", error);
     }
 }
 
@@ -144,34 +151,25 @@ EMSCRIPTEN_KEEPALIVE int mpds_dataset_poll() {
         if (!pending->ready())
             return 0;
         auto row = pending->await_resume();
-        auto bytes = mpds::av::pack_i420(std::get<mpds::Image>(row.at("video")));
-        result_frame = std::move(bytes);
+        result_frame = mpds::test::image_bytes(row.at("video"));
         auto it = expected_frames.find(requested_pts);
-        if (it == expected_frames.end() || result_frame.size() != it->second.size())
+        const std::size_t count = 64 * 64;
+        if (it == expected_frames.end() || it->second.size() != count * 3 / 2 ||
+            result_frame.size() != count * 3)
             throw std::runtime_error("Dataset frame reference missing or size mismatch");
         std::uint64_t difference = 0;
-        for (std::size_t i = 0; i < result_frame.size(); ++i)
-            difference += std::abs(int(result_frame[i]) - int(it->second[i]));
-        if (difference > 15 * result_frame.size())
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto* rgb = result_frame.data() + 3 * i;
+            const int full_luma = (54 * rgb[0] + 183 * rgb[1] + 19 * rgb[2] + 128) >> 8;
+            const int limited_luma = 16 + (219 * full_luma + 127) / 255;
+            difference += std::abs(limited_luma - int(it->second[i]));
+        }
+        if (difference > 20 * count)
             throw std::runtime_error("Dataset seek returned incorrect decoded pixels");
         result_size = static_cast<int>(result_frame.size());
         result_checksum = 0;
         for (auto byte : result_frame)
             result_checksum += byte;
-        result_annotation_id = -1;
-        if (auto it = row.find("annotation"); it != row.end()) {
-            const auto& encoded = std::get<mpds::Bytes>(it->second);
-            const std::string text(encoded.begin(), encoded.end());
-            if (text == R"({"id":1})")
-                result_annotation_id = 1;
-            else if (text == R"({"id":2})")
-                result_annotation_id = 2;
-            else
-                throw std::runtime_error("unexpected opaque annotation payload");
-        }
-        const auto expected_annotation = requested_pts == 0 ? 1 : requested_pts == 280'000 ? 2 : -1;
-        if (result_annotation_id != expected_annotation)
-            throw std::runtime_error("independent JSON feature differs from expected coordinate");
         pending.reset();
         return 1;
     } catch (const std::exception& error) {
@@ -205,11 +203,8 @@ EMSCRIPTEN_KEEPALIVE const std::uint8_t* mpds_dataset_last_frame_ptr() {
     return result_frame.data();
 }
 
-EMSCRIPTEN_KEEPALIVE int mpds_dataset_last_annotation_id() {
-    return result_annotation_id;
-}
-
 EMSCRIPTEN_KEEPALIVE void mpds_dataset_close() {
+    pending_open.reset();
     pending.reset();
     reader.reset();
     writer.reset();

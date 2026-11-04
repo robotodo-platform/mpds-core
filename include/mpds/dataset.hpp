@@ -1,114 +1,123 @@
 #pragma once
 
-#include "mpds/codecs/av_codec.hpp"
-#include "mpds/datatypes/value.hpp"
-#include "mpds/metadata.hpp"
+#include "mpds/datatypes/image.hpp"
+#include "mpds/spec.hpp"
+#include "mpds/utils/fraction.hpp"
 #include "mpds/utils/io.hpp"
 #include "mpds/utils/task.hpp"
+#include <any>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
-#include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace mpds {
 
 using Timestamp = utils::Fraction;
-using Row = std::unordered_map<std::string, Value>;
+using Row = std::unordered_map<std::string, std::shared_ptr<const Image>>;
+
+// One stored sample from one Dataset column.
+struct DatasetSample {
+    Timestamp timestamp;
+    std::string column;
+    std::shared_ptr<const Image> value;
+};
+
+// Exact requires a sample at the requested timestamp. Previous selects the
+// latest sample at or before it independently for each selected column.
 enum class ReadMode { Exact, Previous };
 
-// Video features carry owning Images; opaque data features carry Bytes.
-// Runtime factories select the backend, separately for writing and reading.
-// Encoder factories return a configured encoder. Dataset configures decoders
-// from the persisted bitstream description after construction and each seek.
-using VideoEncoderFactory =
-    std::function<std::unique_ptr<av::VideoEncoder>(const FeatureInfo&, utils::Schedule)>;
-using VideoDecoderFactory =
-    std::function<std::unique_ptr<av::VideoDecoder>(const FeatureInfo&, utils::Schedule)>;
+struct ColumnCreateOptions {
+    std::string encoder;
+    std::any encoder_options;
+    std::optional<std::uint32_t> timescale;
+    std::optional<std::uint64_t> bitrate;
+    std::optional<double> framerate;
+};
+
+struct CreateOptions {
+    DatasetSpec spec;
+    std::map<std::string, ColumnCreateOptions> columns;
+    utils::Schedule executor;
+};
+
+struct ColumnOpenOptions {
+    std::string decoder;
+    std::any decoder_options;
+};
+
+struct OpenOptions {
+    std::map<std::string, ColumnOpenOptions> columns;
+    utils::Schedule executor;
+};
 
 class Dataset {
   public:
-    static std::unique_ptr<Dataset> create(const std::filesystem::path& path, Metadata schema,
-                                           utils::Schedule executor = {},
-                                           VideoEncoderFactory encoder_factory = {});
-    static std::unique_ptr<Dataset> create(std::shared_ptr<utils::FileIO> file, Metadata schema,
-                                           utils::Schedule executor = {},
-                                           VideoEncoderFactory encoder_factory = {});
-    static std::unique_ptr<Dataset> open(const std::filesystem::path& path,
-                                         utils::Schedule executor = {},
-                                         VideoDecoderFactory decoder_factory = {});
-    static std::unique_ptr<Dataset> open(std::shared_ptr<utils::FileIO> file,
-                                         utils::Schedule executor = {},
-                                         VideoDecoderFactory decoder_factory = {});
+    static utils::Task<std::unique_ptr<Dataset>> create(const std::filesystem::path& path,
+                                                        CreateOptions options);
+    static utils::Task<std::unique_ptr<Dataset>> create(std::shared_ptr<utils::FileIO> file,
+                                                        CreateOptions options);
+    static utils::Task<std::unique_ptr<Dataset>> open(const std::filesystem::path& path,
+                                                      OpenOptions options = {});
+    static utils::Task<std::unique_ptr<Dataset>> open(std::shared_ptr<utils::FileIO> file,
+                                                      OpenOptions options = {});
     ~Dataset();
     Dataset(const Dataset&) = delete;
     Dataset& operator=(const Dataset&) = delete;
 
-    const std::vector<FeatureInfo>& features() const noexcept;
-    const Metadata* metadata_document() const noexcept;
+    const DatasetSpec& spec() const noexcept;
     utils::Task<void> write(Timestamp timestamp, Row values);
-    utils::Task<Row> read(Timestamp timestamp, ReadMode mode = ReadMode::Exact);
-    utils::Task<Row> read(Timestamp timestamp, std::span<const std::string> features,
+    utils::Task<Row> read(Timestamp timestamp,
+                          std::optional<std::span<const std::string>> columns = std::nullopt,
                           ReadMode mode = ReadMode::Exact);
 
     class AsyncIterator {
       public:
-        utils::Task<std::optional<Row>> next();
+        utils::Task<std::optional<DatasetSample>> next();
 
       private:
         friend class Dataset;
-        AsyncIterator(Dataset* owner, Timestamp begin, Timestamp end, Timestamp step,
-                      std::span<const std::string> features, ReadMode mode, bool all_features);
+
+        struct TrackCursor {
+            std::size_t track;
+            std::string column;
+            std::size_t next;
+            std::size_t count;
+        };
+
+        AsyncIterator(Dataset* owner, std::vector<TrackCursor> tracks,
+                      std::optional<Timestamp> end);
         Dataset* owner_;
-        std::vector<std::string> features_;
-        ReadMode mode_;
-        bool all_features_;
-        Timestamp current_, end_, step_;
+        std::vector<TrackCursor> tracks_;
+        std::optional<Timestamp> end_;
     };
 
-    AsyncIterator read_range(Timestamp begin, Timestamp end, Timestamp step,
-                             ReadMode mode = ReadMode::Exact);
-    AsyncIterator read_range(Timestamp begin, Timestamp end, Timestamp step,
-                             std::span<const std::string> features,
-                             ReadMode mode = ReadMode::Exact);
-
-    class SampleIterator {
-      public:
-        utils::Task<std::optional<std::pair<Timestamp, Row>>> next();
-
-      private:
-        friend class Dataset;
-        SampleIterator(Dataset* owner, std::vector<Timestamp> timestamps,
-                       std::span<const std::string> features);
-        Dataset* owner_;
-        std::vector<Timestamp> timestamps_;
-        std::vector<std::string> features_;
-        std::size_t next_ = 0;
-    };
-
-    SampleIterator iterate(std::optional<Timestamp> begin = {}, std::optional<Timestamp> end = {});
-    SampleIterator iterate(std::optional<Timestamp> begin, std::optional<Timestamp> end,
-                           std::span<const std::string> features);
-    utils::Task<std::vector<Row>> read_batch(std::span<const Timestamp> timestamps,
-                                             ReadMode mode = ReadMode::Exact);
-    utils::Task<std::vector<Row>> read_batch(std::span<const Timestamp> timestamps,
-                                             std::span<const std::string> features,
-                                             ReadMode mode = ReadMode::Exact);
-    utils::Task<std::optional<std::string>> metadata();
+    // Lazily traverses actual samples in [begin, end). Samples from different
+    // columns are returned independently; no timestamps or rows are synthesized.
+    AsyncIterator read_range(std::optional<Timestamp> begin = {}, std::optional<Timestamp> end = {},
+                             std::optional<std::span<const std::string>> columns = std::nullopt);
+    utils::Task<std::vector<Row>>
+    read_batch(std::span<const Timestamp> timestamps,
+               std::optional<std::span<const std::string>> columns = std::nullopt,
+               ReadMode mode = ReadMode::Exact);
     utils::Task<void> close();
 
   private:
-    utils::Task<void> initialize(Metadata schema);
+    void initialize(DatasetSpec spec);
     struct Impl;
     explicit Dataset(std::unique_ptr<Impl> impl);
-    utils::Task<Row> read_impl(Timestamp timestamp, std::vector<std::string> features,
-                               ReadMode mode, bool nested = false, bool all_features = true);
+    utils::Task<Row> read_impl(Timestamp timestamp, std::optional<std::vector<std::string>> columns,
+                               ReadMode mode, bool nested = false);
     utils::Task<std::vector<Row>> read_batch_impl(std::vector<Timestamp> timestamps,
-                                                  std::vector<std::string> features, ReadMode mode,
-                                                  bool all_features);
+                                                  std::optional<std::vector<std::string>> columns,
+                                                  ReadMode mode);
     std::unique_ptr<Impl> impl_;
 };
 

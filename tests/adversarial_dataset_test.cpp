@@ -1,89 +1,110 @@
-#include "mpds/container/mp4.hpp"
-#include "mpds/dataset.hpp"
-#include "test_executor.hpp"
-#include "typed_codec_fakes.hpp"
+#include "dataset_test_support.hpp"
+#include "mpds/codecs/gstreamer.hpp"
+
+#include <algorithm>
 #include <cassert>
+#include <cmath>
+#include <map>
 #include <random>
+#include <string>
+#include <vector>
 
 using namespace mpds;
 using utils::Fraction;
+using namespace mpds::test;
+
+namespace {
+void check_pixel(const std::shared_ptr<const mpds::Image>& image, std::uint8_t expected) {
+    assert(std::abs(int(pixel(image)) - int(expected)) <= 4);
+}
+
+template <class Map> auto previous_sample(const Map& samples, Fraction timestamp) {
+    auto after = samples.upper_bound(timestamp);
+    return after == samples.begin() ? samples.end() : std::prev(after);
+}
+} // namespace
 
 int main() {
     auto file = std::make_shared<utils::MemoryFile>();
-    std::map<Fraction, unsigned> a, b;
+    std::map<Fraction, std::uint8_t> a, b;
     {
-        av::MP4Container writer(file, av::MP4Container::Mode::Write);
-        const av::CodecParameters parameters{
-            av::CodecId::MJPEG, {}, av::BitstreamFormat::JPEG, 1, 1};
-        const auto a_track = writer.add_video_track(1000);
-        const auto b_track = writer.add_video_track(30000);
-        const auto config = av::decoder_config(parameters);
-        writer.write_video_sample(a_track, {config, {}});
-        writer.write_video_sample(b_track, {config, {}});
-        writer.set_metadata("mpds_metadata", R"({"features":{
-            "a":{"type":"video/mjpeg","index":0,"time_base":"1/1000"},
-            "b":{"type":"video/mjpeg","index":1,"time_base":"1/30000"}}})");
-        constexpr int offsets[]{0, 30, 10, 20};
-        for (int i = 0; i < 16; ++i) {
-            const auto ta = 1000 + i / 4 * 50 + offsets[i % 4];
-            const auto tb = 30300 + i / 4 * 1350 + offsets[i % 4] * 30;
-            a.emplace(Fraction(ta, 1000), i + 1);
-            b.emplace(Fraction(tb, 30000), i + 101);
-            writer.write_sample(0, {ta,
-                                    {static_cast<std::uint8_t>(i + 1)},
-                                    i % 4 == 0,
-                                    1000 + i / 4 * 50 + i % 4 * 10});
-            writer.write_sample(1, {tb,
-                                    {static_cast<std::uint8_t>(i + 101)},
-                                    i % 4 == 0,
-                                    30300 + i / 4 * 1350 + i % 4 * 300});
+        auto spec = video_schema({"a", "b"});
+        auto options = video_create_options();
+        for (const auto* name : {"a", "b"}) {
+            options.columns[name].encoder = "gstreamer:x264enc";
+            options.columns[name].encoder_options =
+                av::GStreamerEncoderOptions{.properties = {{"bframes", 2}, {"key-int-max", 4}}};
         }
-        writer.finalize();
+        options.columns["a"].timescale = 25;
+        options.columns["b"].timescale = 50;
+        options.spec = spec;
+        auto writer = create_dataset(file, std::move(options));
+
+        for (unsigned i = 0; i < 16; ++i) {
+            const auto ta = Fraction(i, 25);
+            const auto tb = Fraction(i, 50);
+            a.emplace(ta, static_cast<std::uint8_t>(32 + i));
+            b.emplace(tb, static_cast<std::uint8_t>(112 + i));
+            writer->write(ta, {{"a", video_frame(a.at(ta))}}).get();
+            writer->write(tb, {{"b", video_frame(b.at(tb))}}).get();
+        }
+        writer->close().get();
     }
-    auto counts = std::make_shared<test::CodecCounts>();
-    auto reader = Dataset::open(
-        file, test_schedule(), [counts](const FeatureInfo&, utils::Schedule init) {
-            return std::make_unique<test::TestVideoDecoder>(std::move(init), counts);
-        });
+
+    auto reader = open_dataset(file);
     std::vector<Fraction> queries;
     for (const auto& [timestamp, value] : a)
         queries.push_back(timestamp);
     for (const auto& [timestamp, value] : b)
         queries.push_back(timestamp);
+    std::sort(queries.begin(), queries.end());
+    queries.erase(std::unique(queries.begin(), queries.end()), queries.end());
+
     std::mt19937 rng(784);
-    std::shuffle(queries.begin(), queries.end(), rng);
-    for (int repeat = 0; repeat < 3; ++repeat)
-        for (auto timestamp : queries) {
-            for (auto mode : {ReadMode::Exact, ReadMode::Previous}) {
-                auto row = reader->read(timestamp, mode).get();
-                auto check = [&](const char* name, const auto& expected) {
-                    auto found = expected.find(timestamp);
-                    if (mode == ReadMode::Previous) {
-                        auto after = expected.upper_bound(timestamp);
-                        found = after == expected.begin() ? expected.end() : std::prev(after);
-                    }
-                    assert(row.contains(name) == (found != expected.end()));
-                    if (found != expected.end())
-                        assert(test::pixel(std::get<Image>(row.at(name))) == found->second);
+    for (int repeat = 0; repeat < 3; ++repeat) {
+        std::shuffle(queries.begin(), queries.end(), rng);
+        for (const auto timestamp : queries) {
+            for (const auto mode : {ReadMode::Exact, ReadMode::Previous}) {
+                const auto row = reader->read(timestamp, std::nullopt, mode).get();
+                auto check = [&](const char* name, const auto& samples) {
+                    auto found = mode == ReadMode::Exact ? samples.find(timestamp)
+                                                         : previous_sample(samples, timestamp);
+                    assert(row.contains(name) == (found != samples.end()));
+                    if (found != samples.end())
+                        check_pixel(row.at(name), found->second);
                 };
                 check("a", a);
                 check("b", b);
             }
         }
-    assert(counts->inputs > 0 && counts->resets > 2);
-    reader->close().get();
-    // A reusable flush with no requested output must report a missing frame,
-    // rather than leave Dataset waiting forever for an output notification.
-    counts->suppress_output = true;
-    auto missing = Dataset::open(
-        file, test_schedule(), [counts](const FeatureInfo&, utils::Schedule init) {
-            return std::make_unique<test::TestVideoDecoder>(std::move(init), counts);
-        });
-    bool rejected = false;
-    try {
-        missing->read(Fraction(1, 1)).get();
-    } catch (const std::runtime_error&) {
-        rejected = true;
     }
-    assert(rejected);
+
+    struct ExpectedSample {
+        Fraction timestamp;
+        std::string column;
+        std::uint8_t value;
+    };
+
+    std::vector<ExpectedSample> expected_samples;
+    for (const auto& [timestamp, value] : a)
+        expected_samples.push_back({timestamp, "a", value});
+    for (const auto& [timestamp, value] : b)
+        expected_samples.push_back({timestamp, "b", value});
+    std::sort(expected_samples.begin(), expected_samples.end(),
+              [](const auto& lhs, const auto& rhs) {
+                  if (lhs.timestamp != rhs.timestamp)
+                      return lhs.timestamp < rhs.timestamp;
+                  return lhs.column < rhs.column;
+              });
+
+    auto iterator = reader->read_range();
+    for (const auto& expected : expected_samples) {
+        auto sample = iterator.next().get();
+        assert(sample);
+        assert(sample->timestamp == expected.timestamp);
+        assert(sample->column == expected.column);
+        check_pixel(sample->value, expected.value);
+    }
+    assert(!iterator.next().get());
+    reader->close().get();
 }

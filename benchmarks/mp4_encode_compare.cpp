@@ -1,4 +1,5 @@
 #include "../tests/codec_collector.hpp"
+#include "../tests/test_image.hpp"
 #include "mpds/codecs/av_codec.hpp"
 #include "mpds/codecs/gstreamer.hpp"
 #include "mpds/container/mp4.hpp"
@@ -53,29 +54,15 @@ int main(int argc, char** argv) {
 
         const bool native_image = std::getenv("MPDS_ENCODE_NATIVE_IMAGE") != nullptr;
         const auto frames = load_frames(argv[1], width, height, count);
-        std::vector<mpds::Image> images;
+        std::vector<std::shared_ptr<const mpds::Image>> images;
         if (native_image) {
             images.reserve(count);
-            const auto w = static_cast<std::size_t>(width);
-            const auto h = static_cast<std::size_t>(height);
-
-            for (const auto& pixels : frames) {
-                const auto buffer = mpds::Buffer::copy(pixels);
-                std::vector<mpds::Tensor> planes;
-                planes.emplace_back(buffer, "|u1", std::vector<std::size_t>{h, w});
-                planes.emplace_back(
-                    buffer, "|u1", std::vector<std::size_t>{h / 2, w / 2},
-                    std::vector<std::ptrdiff_t>{static_cast<std::ptrdiff_t>(w / 2), 1}, w * h);
-                planes.emplace_back(
-                    buffer, "|u1", std::vector<std::size_t>{h / 2, w / 2},
-                    std::vector<std::ptrdiff_t>{static_cast<std::ptrdiff_t>(w / 2), 1},
-                    w * h + w * h / 4);
-                images.emplace_back(width, height, mpds::PixelFormat::YUV420P, std::move(planes));
-            }
+            for (const auto& pixels : frames)
+                images.push_back(mpds::test::image_from_luma(width, height, pixels));
         }
         mpds::test::Pipeline config{
             {"video/x-raw",
-             {{"format", "I420"}},
+             {{"format", "RGB"}},
              {{"width", width}, {"height", height}},
              std::pair{25, 1}},
             {{"x264enc",
@@ -87,7 +74,7 @@ int main(int argc, char** argv) {
                {"threads", 1}}},
              {"h264parse", {}}},
             mpds::av::detail::GStreamerCaps{"video/x-h264",
-                                    {{"stream-format", "avc"}, {"alignment", "au"}}}};
+                                            {{"stream-format", "avc"}, {"alignment", "au"}}}};
         auto codec = mpds::test::make_gstreamer_codec(std::move(config));
         auto file =
             std::make_shared<mpds::utils::DiskFile>(argv[2], mpds::utils::DiskFile::Mode::Create);
@@ -97,19 +84,15 @@ int main(int argc, char** argv) {
 
         auto drain = [&] {
             while (auto packet = codec->drain()) {
-                auto params = codec->output_parameters();
-                if (!params)
-                    throw std::runtime_error("encoder output lacks codec description");
-                mpds::av::Packet chunk{
-                    std::move(packet->data), packet->pts, packet->duration,
-                    packet->keyframe ? mpds::av::PacketType::Key
-                                     : mpds::av::PacketType::Delta,
-                    packet->dts};
+                auto params = codec->output_config();
+                mpds::av::Packet chunk{std::move(packet->data), packet->pts, packet->duration,
+                                       packet->keyframe ? mpds::av::PacketType::Key
+                                                        : mpds::av::PacketType::Delta,
+                                       packet->dts};
                 container.write_video_sample(
-                    track, {container.track_configured(track)
-                                ? std::nullopt
-                                : std::optional{mpds::av::decoder_config(*params)},
-                            std::move(chunk)});
+                    track,
+                    {container.track_configured(track) ? std::nullopt : std::optional{params},
+                     std::move(chunk)});
                 ++packets;
             }
         };

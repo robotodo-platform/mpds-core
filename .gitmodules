@@ -1,3 +1,6 @@
 [submodule "thirdparty/gpac"]
 	path = thirdparty/gpac
 	url = https://github.com/gpac/gpac.git
+[submodule "thirdparty/dlpack"]
+	path = thirdparty/dlpack
+	url = https://github.com/dmlc/dlpack.git
