@@ -32,7 +32,18 @@ replace the latest audit snapshot rather than accumulating a diary.
    consistent across equivalent components. Address relevant inconsistencies
    rather than introducing another local pattern. If resolving an inconsistency
    requires a broader architectural decision, stop and discuss that decision
-   before proceeding.
+   before proceeding. **Do not infer semantics from opaque string heuristics
+   or manipulate identifiers using magic offsets.** In particular, do not
+   classify GStreamer plugins with ad hoc `starts_with()` checks on factory
+   names, or rewrite codec identifiers with positional `replace()` calls.
+   Prefer GStreamer factory/plugin metadata, pad-template caps, GObject
+   property specifications, exact identifiers, and small typed capability
+   descriptions. For standards-defined textual identifiers (such as RFC 6381
+   codec strings), use an explicit, named parse/format operation; do not hide
+   their grammar in scattered prefix checks or offset arithmetic. If the
+   required fact cannot be obtained without a heuristic, stop and explain
+   the limitation before introducing one. This is a hard review requirement,
+   not a stylistic preference.
 4. **Cleanup continuously.** Clean up early and in the same change that makes
    code obsolete. Remove unused code, includes, methods, classes, abstractions,
    dependencies, tests, build entries and documentation as soon as they are

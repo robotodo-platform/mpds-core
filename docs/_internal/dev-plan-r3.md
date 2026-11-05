@@ -139,11 +139,23 @@ acceptance tests: [P0 interop review](reports/image-tensor-interop.md).
 
 ### M2 — Performance and independent comparison
 
-- [x] Reproduce the Python two-column cold read (`python_dataset.ipynb`):
-  ~10 ms is dominated by first decode/pipeline startup, not file opening
-  (~0.4 ms), while warm next reads are ~0.04 ms. Add a standalone
-  open/first/next/cached/close benchmark and record single-column controls.
-  See [Python cold-read profile](reports/python-dataset-cold-read.md).
+- [x] Reproduce and profile the Python two-column first read
+  (`python_dataset.ipynb`) on the exact 96x64, eight-frame, two-track H.264
+  fixture. Current Debug/Release measurements are ~0.39/0.26 ms for open,
+  ~7.44/7.35 ms for the first row, ~0.04/0.016 ms for the next frame, and
+  ~0.91/0.89 ms for close. The fresh-process `open + read` timeit has a
+  ~12.0 ms first batch and ~7.8–8.2 ms subsequent batches; 10.3 ms is
+  consistent with cold/host variance, not a steady-read baseline.
+  Controlled Release C++ tests found default `avdec_h264` automatic
+  frame-threading decodes all eight frames on both tracks before delivering
+  frame zero. `max-threads=1` returns the first frame after three packets per
+  track, avoids the flush, and reduces the combined first read from ~7.24 to
+  ~5.06 ms. The Python binding cannot currently set this GStreamer property,
+  while the C++ benchmark explicitly uses one worker. Do not globally force
+  one worker without HD throughput validation; retain lazy initialization
+  and decide whether Python needs a typed thread-count option. See
+  [Python cold-read profile](reports/python-dataset-cold-read.md).
+
 - [x] Isolate decoder creation, GStreamer state transition and first-frame
   processing in a **Release** build. The first graph construction takes
   ~26 ms (one-time plugin/process startup) versus ~2.7 ms for later graphs;
@@ -191,24 +203,96 @@ acceptance tests: [P0 interop review](reports/image-tensor-interop.md).
   microbenchmark measured ~3.5 us per hop, but is not directly additive to
   packet-level decode time. See the [native overhead target and experiment
   results](reports/video-random-seek-profile.md).
+- [x] **Verify the proposed direct-mode inline codec-pump refactor.** A
+  temporary implementation submitted and drained synchronously under the
+  existing driver's mutex, with a Dataset packet-yield bypass; confirmed
+  actual inline submissions. Seven alternating full-benchmark comparisons
+  found no consistent gain. Nine warmed read-only trials yielded only ~2.5%
+  faster B=0 seeks; paired `perf stat` showed 0.4–1.5% fewer CPU cycles,
+  ~1% fewer instructions and **unchanged ~2 context switches/read**. All
+  19/19 tests passed with the experiment, but the alternate path was fully
+  **reverted**: complexity is not justified, and no unified-pump refactor is
+  warranted on current evidence.
+- [x] **Profile native steady CPU decode against TorchCodec** with repeated
+  warmed C++ Dataset reads, one decoder worker, matching encoded MP4s and
+  RGB24. B=0 small-frame reads are ~81–82 us versus TorchCodec ~65 us;
+  B=2 ~75 us versus ~55.6 us; synthetic 720p ~6.4 ms versus ~1.87 ms.
+  `perf` finds GStreamer's I420-to-RGB routine responsible for 21–23% of
+  small-frame CPU cycles and ~69% at 720p. Converter-only CPU tests show
+  Pixi GStreamer ~15–16x slower than FFmpeg `swscale`. The current Pixi
+  GStreamer build lacks Orc acceleration: the system GStreamer, linked to
+  `liborc`, runs ~3.1–3.3x faster than its **own** scalar fallback with
+  identical RGB checksums. The temporary converter settings and profiling
+  hooks were removed. See the
+  [sequential CPU profile](reports/video-random-seek-profile.md).
+- [x] **Verify an Orc-enabled GStreamer build before changing MPDS decoding:**
+  independently rebuilt `gst-plugins-base` **1.28.8** with Orc **0.4.42**
+  against Pixi's same-version GStreamer core, without touching managed
+  libraries. Full RGB24 conversion checksums match for color-varying 64x64
+  and 720p fixtures, and 19/19 configured native tests pass. Eleven
+  alternating one-worker CPU Release comparisons show MPDS steady 64x64
+  decoding improves 1.22–1.25x, random seeking 1.02–1.07x, and batch reads
+  1.07–1.09x. Synthetic HD steady decode improves from **6.35 to 2.49 ms**
+  (2.55x); TorchCodec is ~2.20 ms. See the
+  [Orc verification report](reports/video-random-seek-profile.md).
+- [ ] **Select an Orc-enabled packaged GStreamer distribution** for supported
+  Pixi/target runtimes and platforms. The verified replacement exists only
+  in `build/perf-local/orc-enable/runtime/lib`; existing Pixi libraries were
+  deliberately not overwritten, and `pixi.toml`/`pixi.lock` remain unchanged.
+  A binary already compiled without Orc cannot be accelerated by adding
+  `liborc` alone. Packaging/portability needs a separate design review.
+  No custom `swscale` path or additional decoder threads were introduced.
+- [x] **Profile the residual random-seek gap against TorchCodec's actual
+  native C++ API**, not just its Python wrapper. Two independent Release C++
+  executables read identical H.264 MP4 bytes and 64 exact frame indices from
+  memory, produce CPU RGB24, reuse warm decoders and request one FFmpeg
+  thread. One immediately repeated index was adjusted identically in both
+  lists to avoid MPDS's cache advantage. FFmpeg hooks confirmed *exactly
+  equal* packet-send, frame-receive and decoded-frame counts per request.
+  Eleven alternating trials with ten traversals each found MPDS async
+  `co_await` at **359/410 us** for B=0/B=2 versus native TorchCodec
+  **349/404 us** (~2.8%/1.5% remaining wall gap). Blocking `.get()` for
+  every frame instead measured **381/438 us**, introducing ~22–27 us/request
+  in caller/serial-executor wakeups. Matched
+  FFmpeg and GStreamer stage traces isolate the additional GPAC sample
+  extraction, buffer/segment/pad, reset and RGB conversion paths without
+  identifying a single low-complexity removal. See the
+  [strict native random-seek profile](reports/video-random-seek-profile.md).
 - [ ] **Native CPU performance gate:** MPDS Core's steady C++ Dataset API
   should have **less overhead than TorchCodec** under matched CPU H.264,
   RGB24, one decoder worker and the same MP4/seek workload, with application
   startup excluded. Current five-run result: MPDS is ~17% slower on 64x64
-  random seeking and ~44–45% slower on steady sequential reads. The
-  remaining producer/codec coroutine handoff is part of the async ownership,
-  cancellation and backpressure contract; further redesign needs an explicit
-  architectural decision before modifying the production path. Do not add
-  duplicate synchronous/queued implementations or another decoder backend.
+  random seeking and ~44–45% slower on the original one-pass steady sequential
+  benchmark **without Orc**. With the verified Orc 1.28.8 runtime, MPDS is
+  ~10% slower on the original blocking-per-frame 64x64 random-seek benchmark,
+  ~12–14% slower on steady sequential reads, and ~13% slower on synthetic
+  720p steady output. Under the **stricter warm native C++ comparison using
+  coroutine consumption**, the random-seek wall gap is now ~1.5–2.8%; the
+  matched sequential gap is ~6.7–11%, while random batch reads are within
+  ~2.7% for B=0 and ~6.2% faster for B=2. The comparison is now matched;
+  the remaining difference is not explained by blocking or one isolated
+  removable stage. The blocking `.get()` benchmark adds ~22–27 us of repeated
+  caller/executor wakeup per read. A separate thread-policy experiment shows
+  automatic GStreamer threading can cut sequential wall latency by ~2.2–2.5x
+  while increasing CPU use, but makes these small random seeks ~12–23% slower and
+  consumes ~3.1–3.6x CPU. Do not force one thread globally: the workload
+  tradeoff remains and Python currently cannot set the decoder thread policy.
+  The remaining producer/codec coroutine handoff is part of the async
+  ownership, cancellation and backpressure contract; the inline-submission
+  hypothesis was **verified not to close the gap**. Focus next on
+  representative HD, real-footage and target-platform measurements, not a speculative
+  scheduling refactor. Do not add duplicate synchronous/queued
+  implementations or another decoder backend.
 - [ ] Rebenchmark the **Dataset API**, not isolated codecs alone, against
   PyAV and TorchCodec under matched codecs, frame counts, resolutions,
   frame layouts and input seek patterns; capture x86 and Jetson results.
   Current-tree Release TorchCodec comparison (same H.264 bytes and seek
-  indices) has been run on x86: with one decoder worker for **both** libraries,
-  MPDS random seeks are now ~1.21–1.22x slower at 64x64; startup remains much
-  costlier. A synthetic 720p random-seek test is ~5% slower. The prior
-  4-vs-1-thread near-parity claim was not a fair comparison and is retained
-  only as a tuning datapoint. Both request RGB24, but output values differ
+  indices) has been run on x86: with one decoder worker for **both** libraries
+  and Orc-enabled GStreamer, MPDS coroutine random seeks are now ~1.02–1.03x
+  TorchCodec at 64x64; blocking `.get()` per frame is ~1.08–1.09x. Startup
+  remains much costlier. A synthetic 720p random-seek test is ~5% slower.
+  A prior 4-vs-1-thread near-parity claim was not a fair comparison and is
+  retained only as a tuning datapoint. Both request RGB24, but output values differ
   slightly due to conversion implementations; decoder lifecycle and conversion
   timing remain confounders (a direct FFmpeg59-vs-63 control found no
   standalone slowdown). Keep M2 comparisons **CPU-only** with
