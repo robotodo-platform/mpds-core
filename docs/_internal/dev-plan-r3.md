@@ -63,8 +63,12 @@ ownership must be correct. [Architecture and test plan](reports/image-tensor-int
   `pending_zero`, `Dataset::Impl`, the duplicated ordered-column list, and
   `read_impl(..., nested)`. Put presentation-index searches and decode-start
   selection in MP4Container; keep decoder progression, reordered output and
-  cancellation in one private per-track `VideoReader` (`src/readers/video.*`).
-  This is video-specific; no generic A/V/data reader framework is warranted
+  cancellation in one private per-track `MP4VideoReader`
+  (`src/container/mp4_video_reader.*`). Extract per-track encoder configuration,
+  timestamp ordering, sample draining and flush into `MP4VideoWriter`
+  (`src/container/mp4_video_writer.*`); remove Dataset's duplicate encoder,
+  encoder-options and last-written maps. Keep MP4Container responsible for
+  sample persistence and indexing. No generic A/V/data reader framework is warranted
   while Dataset only supports video. Image validation stays in `dataset.cpp`,
   without a separate forwarding header. Dataset owns only schema,
   columns, row assembly, writer validation and lifecycle. Retain the operation

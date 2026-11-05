@@ -1,7 +1,8 @@
 #include "mpds/dataset.hpp"
 #include "mpds/codecs/av_codec.hpp"
 #include "mpds/container/mp4.hpp"
-#include "readers/video.hpp"
+#include "container/mp4_video_reader.hpp"
+#include "container/mp4_video_writer.hpp"
 #ifndef __EMSCRIPTEN__
 #include "mpds/utils/executor.hpp"
 #endif
@@ -96,28 +97,13 @@ Dataset::Dataset(utils::Schedule schedule) : executor_(std::move(schedule)) {
     inline_dispatch->store(false);
 }
 
-Dataset::~Dataset() {
-    for (auto& [name, encoder] : encoders_)
-        encoder->close();
-}
+Dataset::~Dataset() = default;
 
 void Dataset::set_schema(DatasetSpec spec) {
     for (const auto& [name, dtype] : spec.columns) {
         image_specs_.emplace(name, require_image_spec(dtype, name));
     }
     spec_ = std::move(spec);
-}
-
-void Dataset::submit_frame(const std::string& name, Timestamp timestamp,
-                           std::shared_ptr<const Image> image) {
-    encoders_.at(name)->encode({std::move(image), timestamp, {}});
-    write_outputs(name);
-}
-
-void Dataset::write_outputs(const std::string& name) {
-    auto& encoder = *encoders_.at(name);
-    while (auto sample = encoder.try_receive())
-        storage_->write_video_sample(columns_.at(name), std::move(*sample));
 }
 
 const DatasetSpec& Dataset::spec() const noexcept {
@@ -146,11 +132,10 @@ utils::Task<std::unique_ptr<Dataset>> Dataset::create(std::shared_ptr<utils::Fil
     }
     auto spec = std::move(options.spec);
     auto dataset = std::unique_ptr<Dataset>(new Dataset(std::move(options.executor)));
-    dataset->encoder_options_ = std::move(options.columns);
     co_await utils::schedule_on(dataset->executor_);
     dataset->storage_ =
         std::make_unique<av::MP4Container>(std::move(file), av::MP4Container::Mode::Write);
-    dataset->initialize(std::move(spec));
+    dataset->initialize(std::move(spec), options.columns);
     co_return dataset;
 }
 
@@ -188,7 +173,7 @@ utils::Task<std::unique_ptr<Dataset>> Dataset::open(std::shared_ptr<utils::FileI
         const auto found = options.columns.find(name);
         const ColumnOpenOptions defaults;
         const auto& setting = found == options.columns.end() ? defaults : found->second;
-        dataset->readers_.emplace(name, std::make_unique<detail::VideoReader>(
+        dataset->readers_.emplace(name, std::make_unique<av::MP4VideoReader>(
                                             *dataset->storage_, *index, setting.decoder,
                                             setting.decoder_options,
                                             dataset->image_specs_.at(name).pixel_format,
@@ -204,34 +189,20 @@ utils::Task<void> Dataset::write(Timestamp timestamp, Row values) {
         throw std::logic_error("dataset is not writable");
     // Preflight the complete row before any codec or storage side effect.
     for (const auto& [name, value] : values) {
-        if (!columns_.contains(name))
+        auto writer = writers_.find(name);
+        if (writer == writers_.end())
             throw std::out_of_range("unknown column: " + name);
-        if (auto last = last_written_.find(name);
-            last != last_written_.end() && timestamp <= last->second)
-            throw std::invalid_argument("MPDS column timestamps must be strictly increasing");
-        storage_->validate_timestamp(columns_.at(name), timestamp);
-        auto encoder = encoders_.find(name);
-        if (encoder == encoders_.end())
-            throw std::logic_error("missing column encoder: " + name);
+        writer->second->validate_timestamp(timestamp);
         validate_image(image_specs_.at(name), value, name);
     }
     try {
         // All encoders use the same first-frame configuration path. Schema fields
         // constrain images but never introduce implicit defaults into metadata.
         for (const auto& [name, value] : values) {
-            auto& encoder = *encoders_.at(name);
-            if (encoder.state() == av::CodecState::Unconfigured) {
-                const auto found = encoder_options_.find(name);
-                const ColumnCreateOptions defaults;
-                const auto& options = found == encoder_options_.end() ? defaults : found->second;
-                encoder.configure(av::VideoEncoderConfig{
-                    "", value->width(), value->height(), options.bitrate, options.framerate,
-                    value->pixel_format()});
-            }
+            writers_.at(name)->configure(*value);
         }
         for (auto& [name, value] : values) {
-            submit_frame(name, timestamp, std::move(value));
-            last_written_[name] = timestamp;
+            writers_.at(name)->write(timestamp, std::move(value));
         }
     } catch (...) {
         writer_failed_ = true;
@@ -379,7 +350,8 @@ Dataset::read_batch_impl(std::vector<Timestamp> timestamps,
     co_return result;
 }
 
-void Dataset::initialize(DatasetSpec spec) {
+void Dataset::initialize(DatasetSpec spec,
+                         const std::map<std::string, ColumnCreateOptions>& options) {
     OperationGuard guard(active_);
     if (closed_ || writer_failed_ || storage_->mode() != av::MP4Container::Mode::Write)
         throw std::logic_error("dataset is not writable");
@@ -389,18 +361,21 @@ void Dataset::initialize(DatasetSpec spec) {
     try {
         set_schema(std::move(resolved));
         for (const auto& [name, dtype] : spec_.columns) {
-            const auto found = encoder_options_.find(name);
+            const auto found = options.find(name);
             const ColumnCreateOptions defaults;
-            const auto& setting = found == encoder_options_.end() ? defaults : found->second;
-            encoders_.emplace(name, av::make_video_encoder(
-                                          setting.encoder, setting.encoder_options, executor_));
-            columns_.emplace(name, storage_->add_video_track(setting.timescale, 0, name));
+            const auto& setting = found == options.end() ? defaults : found->second;
+            auto encoder = av::make_video_encoder(setting.encoder, setting.encoder_options,
+                                                  executor_);
+            const auto track = storage_->add_video_track(setting.timescale, 0, name);
+            writers_.emplace(name, std::make_unique<av::MP4VideoWriter>(
+                                       *storage_, track, std::move(encoder), setting.bitrate,
+                                       setting.framerate));
         }
         storage_->set_metadata("mpds_metadata", spec_.serialize());
     } catch (...) {
         if (!storage_->tracks().empty())
             writer_failed_ = true;
-        encoders_.clear();
+        writers_.clear();
         throw;
     }
 }
@@ -414,17 +389,15 @@ utils::Task<void> Dataset::close() {
         co_return;
     try {
         if (storage_->mode() == av::MP4Container::Mode::Write) {
-            for (auto& [name, encoder] : encoders_) {
-                co_await encoder->flush();
-                write_outputs(name);
-            }
+            for (auto& [name, writer] : writers_)
+                co_await writer->flush();
             for (const auto& [name, dtype] : spec_.columns)
-                if (!storage_->track_configured(columns_.at(name)))
+                if (!writers_.at(name)->configured())
                     throw std::runtime_error("encoder did not produce a decoder configuration");
             storage_->finalize();
         }
-        for (auto& [name, encoder] : encoders_)
-            encoder->close();
+        for (auto& [name, writer] : writers_)
+            writer->close();
         for (auto& [name, reader] : readers_)
             reader->close();
     } catch (...) {

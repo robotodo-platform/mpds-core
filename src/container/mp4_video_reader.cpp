@@ -1,10 +1,10 @@
-#include "video.hpp"
+#include "mp4_video_reader.hpp"
 #include <stdexcept>
 #include <utility>
 
-namespace mpds::detail {
+namespace mpds::av {
 
-VideoReader::VideoReader(av::MP4Container& storage, av::TrackIndex track, std::string decoder,
+MP4VideoReader::MP4VideoReader(MP4Container& storage, TrackIndex track, std::string decoder,
                          std::any options,
                          std::optional<PixelFormat> output_format,
                          utils::Schedule& executor)
@@ -14,19 +14,19 @@ VideoReader::VideoReader(av::MP4Container& storage, av::TrackIndex track, std::s
     make_decoder();
 }
 
-VideoReader::~VideoReader() {
+MP4VideoReader::~MP4VideoReader() {
     close();
 }
 
-void VideoReader::make_decoder() {
-    decoder_ = av::make_video_decoder(decoder_name_, decoder_options_, executor_);
+void MP4VideoReader::make_decoder() {
+    decoder_ = make_video_decoder(decoder_name_, decoder_options_, executor_);
     if (output_format_)
         decoder_->set_output_pixel_format(*output_format_);
-    if (decoder_->state() == av::CodecState::Closed)
+    if (decoder_->state() == CodecState::Closed)
         throw std::invalid_argument("video decoder is closed");
 }
 
-void VideoReader::clear_progress() {
+void MP4VideoReader::clear_progress() {
     flush_.reset();
     next_.reset();
     last_.reset();
@@ -34,18 +34,18 @@ void VideoReader::clear_progress() {
     interrupted_ = false;
 }
 
-void VideoReader::close() {
+void MP4VideoReader::close() {
     clear_progress();
     if (decoder_)
         decoder_->close();
 }
 
 utils::Task<std::shared_ptr<const Image>>
-VideoReader::read(utils::Fraction timestamp, av::MP4Container::SearchMode mode) {
+MP4VideoReader::read(utils::Fraction timestamp, MP4Container::SearchMode mode) {
     const auto target = storage_.find_sample_index(track_, timestamp, mode);
     if (!target)
         co_return nullptr;
-    if (decoder_->state() == av::CodecState::Closed) {
+    if (decoder_->state() == CodecState::Closed) {
         clear_progress();
         make_decoder();
     }
@@ -74,7 +74,7 @@ VideoReader::read(utils::Fraction timestamp, av::MP4Container::SearchMode mode) 
     try {
         decoder_->set_output_timestamp_threshold(target_pts);
         auto accept = [&](utils::Fraction pts, std::shared_ptr<const Image> image) {
-            last_ = av::VideoFrame{std::move(image), pts, {}};
+            last_ = VideoFrame{std::move(image), pts, {}};
             future_.erase(future_.begin(), future_.lower_bound(pts));
             future_.erase(pts);
         };
@@ -102,7 +102,7 @@ VideoReader::read(utils::Fraction timestamp, av::MP4Container::SearchMode mode) 
                     }
                     if (*next_ < storage_.count(track_)) {
                         auto sample = storage_.read_video_sample(
-                            track_, *next_, decoder_->state() == av::CodecState::Unconfigured);
+                            track_, *next_, decoder_->state() == CodecState::Unconfigured);
                         decoder_->decode(std::move(sample));
                         ++*next_;
                         co_await utils::schedule_on(executor_);
@@ -119,7 +119,7 @@ VideoReader::read(utils::Fraction timestamp, av::MP4Container::SearchMode mode) 
         co_return last_ ? last_->image : nullptr;
     } catch (...) {
         clear_progress();
-        if (decoder_->state() != av::CodecState::Closed) {
+        if (decoder_->state() != CodecState::Closed) {
             try {
                 decoder_->reset();
             } catch (...) {
@@ -129,4 +129,4 @@ VideoReader::read(utils::Fraction timestamp, av::MP4Container::SearchMode mode) 
     }
 }
 
-} // namespace mpds::detail
+} // namespace mpds::av

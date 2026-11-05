@@ -21,12 +21,9 @@
 
 namespace mpds::av {
 class MP4Container;
-class VideoEncoder;
+class MP4VideoReader;
+class MP4VideoWriter;
 } // namespace mpds::av
-
-namespace mpds::detail {
-class VideoReader;
-} // namespace mpds::detail
 
 namespace mpds::utils {
 class SerialExecutor;
@@ -124,12 +121,9 @@ class Dataset {
     utils::Task<void> close();
 
   private:
-    void initialize(DatasetSpec spec);
+    void initialize(DatasetSpec spec, const std::map<std::string, ColumnCreateOptions>& options);
     void set_schema(DatasetSpec spec);
     explicit Dataset(utils::Schedule schedule);
-    void submit_frame(const std::string& name, Timestamp timestamp,
-                      std::shared_ptr<const Image> image);
-    void write_outputs(const std::string& name);
     utils::Task<Row> read_scheduled(Timestamp timestamp,
                                     std::optional<std::vector<std::string>> columns, ReadMode mode);
     utils::Task<Row> read_impl(Timestamp timestamp, std::optional<std::vector<std::string>> columns,
@@ -142,14 +136,12 @@ class Dataset {
 #endif
     utils::Schedule executor_;
     std::unique_ptr<av::MP4Container> storage_;
-    std::map<std::string, ColumnCreateOptions> encoder_options_;
     std::atomic_flag active_ = ATOMIC_FLAG_INIT;
     DatasetSpec spec_;
     std::unordered_map<std::string, ImageSpec> image_specs_;
     std::unordered_map<std::string, std::size_t> columns_;
-    std::unordered_map<std::string, std::unique_ptr<av::VideoEncoder>> encoders_;
-    std::unordered_map<std::string, std::unique_ptr<detail::VideoReader>> readers_;
-    std::unordered_map<std::string, Timestamp> last_written_;
+    std::unordered_map<std::string, std::unique_ptr<av::MP4VideoWriter>> writers_;
+    std::unordered_map<std::string, std::unique_ptr<av::MP4VideoReader>> readers_;
     bool closed_ = false;
     bool writer_failed_ = false;
 };

@@ -27,7 +27,8 @@ endif()
 add_library(mpds_core ${MPDS_CORE_LIBRARY_TYPE}
   src/codecs/av_codec.cpp
   src/dataset.cpp
-  src/readers/video.cpp
+  src/container/mp4_video_reader.cpp
+  src/container/mp4_video_writer.cpp
   src/spec.cpp
   src/datatypes/buffer.cpp
   src/datatypes/image.cpp
