@@ -637,12 +637,12 @@ TrackIndex MP4Container::reserve_track_info(const TrackInfo& info) {
     return track - 1;
 }
 
-TrackIndex MP4Container::add_data_track(std::uint32_t timescale, std::uint32_t track_id,
+TrackIndex MP4Container::add_data_track(std::optional<std::uint32_t> timescale, std::uint32_t track_id,
                                         std::string_view title) {
     TrackInfo info{};
     info.id = track_id;
     info.title = title;
-    info.timescale = timescale;
+    info.timescale = timescale.value_or(DefaultTimescale);
     info.media_type = GF_4CC('m', 'e', 't', 'a');
     info.sample_entry = GF_4CC('m', 'e', 't', 't');
     const auto index = reserve_track_info(info);
@@ -651,12 +651,12 @@ TrackIndex MP4Container::add_data_track(std::uint32_t timescale, std::uint32_t t
     return index;
 }
 
-TrackIndex MP4Container::add_video_track(std::uint32_t timescale, std::uint32_t track_id,
+TrackIndex MP4Container::add_video_track(std::optional<std::uint32_t> timescale, std::uint32_t track_id,
                                          std::string_view title) {
     TrackInfo info{};
     info.id = track_id;
     info.title = title;
-    info.timescale = timescale;
+    info.timescale = timescale.value_or(DefaultTimescale);
     info.media_type = GF_4CC('v', 'i', 'd', 'e');
     return reserve_track_info(info);
 }
@@ -992,6 +992,17 @@ utils::Fraction MP4Container::presentation_time_at(TrackIndex track,
     return utils::Fraction::from_ticks(entries[presentation_index].first, infos_[track].timescale);
 }
 
+std::size_t MP4Container::lower_bound_presentation_index(TrackIndex track,
+                                                         utils::Fraction timestamp) {
+    ensure_pts_index(track);
+    const auto& entries = shared_index_ ? shared_index_->pts[track] : indices_[track];
+    const auto scale = infos_[track].timescale;
+    return std::lower_bound(entries.begin(), entries.end(), timestamp,
+                            [scale](const auto& entry, utils::Fraction value) {
+                                return utils::Fraction::from_ticks(entry.first, scale) < value;
+                            }) - entries.begin();
+}
+
 std::vector<utils::Fraction> MP4Container::presentation_times(TrackIndex track) {
     const auto ticks = timestamps(track);
     std::vector<utils::Fraction> result;
@@ -1097,6 +1108,15 @@ std::optional<std::size_t> MP4Container::find_sync_sample_index(TrackIndex track
     if (next != indices.begin())
         return *std::prev(next);
     return std::nullopt;
+}
+
+std::optional<std::size_t> MP4Container::find_decode_start_index(TrackIndex track,
+                                                                std::size_t target_index) const {
+    const auto target_pts = presentation_time(track, target_index);
+    auto sync = find_sync_sample_index(track, target_index);
+    while (sync && *sync > 0 && presentation_time(track, *sync) > target_pts)
+        sync = find_sync_sample_index(track, *sync - 1);
+    return sync;
 }
 
 std::optional<std::string> MP4Container::metadata(std::string_view name) const {

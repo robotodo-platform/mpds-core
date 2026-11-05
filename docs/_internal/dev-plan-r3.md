@@ -7,10 +7,10 @@ only**. The V2 `DatasetSpec` is the sole metadata model; V1 compatibility,
 scalar/array codecs, generic handlers and custom codec registration are **not
 part of the active implementation path**.
 
-**Status — 4 November 2026:** M0 consolidation is active; M3a's minimal
+**Status — 5 November 2026:** M0 consolidation is active; M3a's minimal
 Python Dataset/Image proof of concept passes a real MP4 round-trip using
 Python `bytes` (no NumPy). On the RTX 4060/x86 host, the current native
-build and **25/25 CTest cases pass** with NVIDIA tests enabled, including
+build and **24/24 configured CTest cases pass** with NVIDIA tests enabled, including
 NVENC mixed CPU/CUDA image input, NVDEC Dataset direct/queued roundtrips,
 and NVIDIA Dataset benchmark smoke. The NVDEC caps failure was caused by
 the backend omitting `h264parse` before `nvh264dec`; that path is fixed.
@@ -20,7 +20,7 @@ disabled. The current codec/Dataset migration still requires real
 Chromium/Firefox verification; a host-only WASM syntax check is not a
 browser test. **Jetson/NVMM validation is deferred by decision**, and prior
 results in [platforms.md](platforms.md) are historical, configuration-specific
-evidence. The large working-tree migration remains uncommitted.
+evidence. Performance reports were checkpointed before the Dataset cleanup.
 
 **New P0 gate — Image/tensor interoperability:** Replace the bespoke C++
 `Tensor` implementation with a thin DLPack-capable storage/view wrapper for
@@ -57,6 +57,21 @@ ownership must be correct. [Architecture and test plan](reports/image-tensor-int
   hints, unqualified codec aliases and redundant resolver tables. Backends
   own defaults and negotiation; `VideoSample::config` supplies MP4 identity.
 - [x] Remove redundant `Dataset::open_impl`/shared-options allocation.
+- [x] **Dataset ownership cleanup (5 November 2026):** Create MP4 tracks eagerly;
+  use a container-managed 1,000,000-tick default with optional per-column
+  override and exact timestamp validation. Remove inferred track clocks,
+  `pending_zero`, `Dataset::Impl`, the duplicated ordered-column list, and
+  `read_impl(..., nested)`. Put presentation-index searches and decode-start
+  selection in MP4Container; keep decoder progression, reordered output and
+  cancellation in one private per-track `VideoReader`. Dataset owns only schema,
+  columns, row assembly, writer validation and lifecycle. Retain the operation
+  guard and writer-failure state: coroutines can suspend, and a partially failed
+  writer cannot safely finalize. Native CTest: 24/24 after final refactor.
+  Alternating x86 Release `co_await` open/one-random-read comparisons against
+  the pre-cleanup binary found B=0 medians ~1.75 -> 1.58 ms (seven rounds),
+  and B=2 ~1.761 -> 1.775 ms (15 rounds). Trial variation is substantial;
+  no consistent regression was established. Actual Jetson and browser
+  verification remain separate platform gates.
 - [x] Make both `ImageSpec` fields optional. Preserve only declared constraints
   in metadata, configure encoders from the first frame, and let decoders select
   their output format when unspecified. Empty-track persistence remains a

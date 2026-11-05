@@ -6,6 +6,7 @@
 #include "mpds/utils/io.hpp"
 #include "mpds/utils/task.hpp"
 #include <any>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -17,6 +18,19 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+namespace mpds::av {
+class MP4Container;
+class VideoEncoder;
+} // namespace mpds::av
+
+namespace mpds::detail {
+class VideoReader;
+} // namespace mpds::detail
+
+namespace mpds::utils {
+class SerialExecutor;
+} // namespace mpds::utils
 
 namespace mpds {
 
@@ -111,14 +125,33 @@ class Dataset {
 
   private:
     void initialize(DatasetSpec spec);
-    struct Impl;
-    explicit Dataset(std::unique_ptr<Impl> impl);
+    void set_schema(DatasetSpec spec);
+    explicit Dataset(utils::Schedule schedule);
+    void submit_frame(const std::string& name, Timestamp timestamp,
+                      std::shared_ptr<const Image> image);
+    void write_outputs(const std::string& name);
+    utils::Task<Row> read_scheduled(Timestamp timestamp,
+                                    std::optional<std::vector<std::string>> columns, ReadMode mode);
     utils::Task<Row> read_impl(Timestamp timestamp, std::optional<std::vector<std::string>> columns,
-                               ReadMode mode, bool nested = false);
+                               ReadMode mode);
     utils::Task<std::vector<Row>> read_batch_impl(std::vector<Timestamp> timestamps,
                                                   std::optional<std::vector<std::string>> columns,
                                                   ReadMode mode);
-    std::unique_ptr<Impl> impl_;
+#ifndef __EMSCRIPTEN__
+    std::shared_ptr<utils::SerialExecutor> owned_executor_;
+#endif
+    utils::Schedule executor_;
+    std::unique_ptr<av::MP4Container> storage_;
+    std::map<std::string, ColumnCreateOptions> encoder_options_;
+    std::atomic_flag active_ = ATOMIC_FLAG_INIT;
+    DatasetSpec spec_;
+    std::unordered_map<std::string, ImageSpec> image_specs_;
+    std::unordered_map<std::string, std::size_t> columns_;
+    std::unordered_map<std::string, std::unique_ptr<av::VideoEncoder>> encoders_;
+    std::unordered_map<std::string, std::unique_ptr<detail::VideoReader>> readers_;
+    std::unordered_map<std::string, Timestamp> last_written_;
+    bool closed_ = false;
+    bool writer_failed_ = false;
 };
 
 } // namespace mpds

@@ -37,7 +37,7 @@ int main() {
         assert(writer->spec().columns == spec.columns);
         rejects([&] { writer->write(Timestamp(1, 25), {{"absent", video_frame(9)}}).get(); });
         writer->write(Timestamp(0, 25), {{"first", video_frame(16)}}).get();
-        // The first nonzero timestamp fixes each track's timescale.
+        // Track clocks are fixed at creation, independently of first-write order.
         writer->write(Timestamp(1, 25), {{"first", video_frame(48)}}).get();
         rejects([&] { writer->write(Timestamp(1, 24), {{"first", video_frame(9)}}).get(); });
         writer->write(Timestamp(2, 25), {{"first", video_frame(80)}, {"second", video_frame(112)}})
@@ -47,10 +47,10 @@ int main() {
     {
         av::MP4Container container(file);
         assert(container.tracks().size() == 2);
-        assert(container.track_for_title("first") == 0);
-        assert(container.track_for_title("second") == 1);
-        assert(container.tracks()[0].timescale == 25);
-        assert(container.tracks()[1].timescale == 25);
+        assert(container.track_for_title("first") == 1);
+        assert(container.track_for_title("second") == 0);
+        assert(container.tracks()[0].timescale == av::MP4Container::DefaultTimescale);
+        assert(container.tracks()[1].timescale == av::MP4Container::DefaultTimescale);
         assert(container.metadata("mpds_metadata") == spec.serialize());
     }
     {
@@ -66,8 +66,12 @@ int main() {
     {
         auto one = std::make_shared<utils::MemoryFile>();
         auto writer = create_dataset(one, {.spec = video_schema({"only"})});
+        // The default clock rejects an unrepresentable timestamp before writing.
+        rejects([&] { writer->write(Timestamp(1, 24), {{"only", video_frame(8)}}).get(); });
         writer->write(Timestamp(0, 25), {{"only", video_frame(64)}}).get();
         writer->close().get();
+        av::MP4Container container(one);
+        assert(container.tracks()[0].timescale == av::MP4Container::DefaultTimescale);
         auto reader = open_dataset(one);
         check_pixel(reader->read(Timestamp(0, 25)).get().at("only"), 64);
         reader->close().get();

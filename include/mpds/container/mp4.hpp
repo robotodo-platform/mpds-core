@@ -44,6 +44,7 @@ namespace mpds::av {
 // libisomedia-backed reader over a seekable FileIO (never a filesystem path).
 class MP4Container final {
   public:
+    static constexpr std::uint32_t DefaultTimescale = 1'000'000;
     enum class Mode { Read, Write };
     enum class SearchMode { Before, After, Exact };
     enum class TrackKind { Video, Data, Other };
@@ -63,9 +64,9 @@ class MP4Container final {
     TrackIndex add_track(const TrackInfo&);
     // Data tracks are ready immediately; video tracks retain their stable
     // index while waiting for the encoder's decoder configuration.
-    TrackIndex add_data_track(std::uint32_t timescale, std::uint32_t track_id = 0,
+    TrackIndex add_data_track(std::optional<std::uint32_t> timescale = {}, std::uint32_t track_id = 0,
                               std::string_view title = {});
-    TrackIndex add_video_track(std::uint32_t timescale, std::uint32_t track_id = 0,
+    TrackIndex add_video_track(std::optional<std::uint32_t> timescale = {}, std::uint32_t track_id = 0,
                                std::string_view title = {});
     bool track_configured(TrackIndex index) const;
     static void validate_timebases(std::span<const utils::Fraction> timebases);
@@ -99,6 +100,11 @@ class MP4Container final {
     // recovery points without the necessary preroll are not sufficient.
     std::optional<std::size_t> find_sync_sample_index(TrackIndex track,
                                                       std::size_t sample_index) const;
+    // Safe decode restart for a presentation target, accounting for open GOPs.
+    std::optional<std::size_t> find_decode_start_index(TrackIndex track,
+                                                       std::size_t target_index) const;
+    // Lower bound in presentation order, not decode order.
+    std::size_t lower_bound_presentation_index(TrackIndex track, utils::Fraction timestamp);
     std::vector<Timestamp> timestamps(TrackIndex track);
     // Read a sample's presentation timestamp without loading its payload.
     utils::Fraction presentation_time(TrackIndex track, std::size_t sample_index) const;
