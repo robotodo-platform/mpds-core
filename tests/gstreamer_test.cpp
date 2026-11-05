@@ -1407,20 +1407,29 @@ void test_bframes() {
     }
 }
 
-// Opt-in on hosts with real NVIDIA hardware. Exercise the public Dataset API
-// end-to-end rather than merely testing that GStreamer factories are present.
-// Keep this separate from portable software-decoder tests.
-void test_nvenc_rgb_gray_inputs() {
+// Opt-in on real NVIDIA hardware. Exercise the production encoder factory,
+// not a privately injected pipeline.
+void test_nvenc_rgb_gray_inputs(bool v4l2 = false) {
     using namespace mpds::av;
     constexpr std::uint32_t width = 320, height = 180;
+    constexpr std::array<int, 3> rgb_color{40, 110, 190};
     for (const auto format : {mpds::PixelFormat::RGB24, mpds::PixelFormat::GRAY8}) {
+        GStreamerEncoderOptions options;
+        if (!v4l2)
+            options.device = mpds::Device{mpds::DeviceType::CUDA, 0};
         auto encoder = make_gstreamer_encoder(
-            "nvh264enc", {.device = mpds::Device{mpds::DeviceType::CUDA, 0}}, test_schedule());
+            v4l2 ? "nvv4l2h264enc" : "nvh264enc", std::move(options), test_schedule());
         encoder->configure({"", width, height, {}, 25.0, format});
         for (int i = 0; i < 4; ++i) {
             const auto channels = format == mpds::PixelFormat::RGB24 ? 3u : 1u;
             auto pixels = mpds::Bytes(width * height * channels,
                                       static_cast<std::uint8_t>(30 + i * 30));
+            if (v4l2 && format == mpds::PixelFormat::RGB24)
+                for (std::size_t p = 0; p < width * height; ++p) {
+                    pixels[p * 3] = rgb_color[0];
+                    pixels[p * 3 + 1] = rgb_color[1];
+                    pixels[p * 3 + 2] = rgb_color[2];
+                }
             encoder->encode(
                 {std::make_shared<mpds::TensorImage>(width, height, format,
                                                mpds::Buffer::from_vector(std::move(pixels))),
@@ -1445,6 +1454,13 @@ void test_nvenc_rgb_gray_inputs() {
             if (view.ndim != 3 || view.shape[0] != height || view.shape[1] != width ||
                 view.shape[2] != 3)
                 throw std::runtime_error("NVENC decoded tensor shape mismatch");
+            if (v4l2 && format == mpds::PixelFormat::RGB24) {
+                const auto bytes = mpds::test::image_bytes(frame->image);
+                const auto offset = (height / 2 * width + width / 2) * 3;
+                for (std::size_t c = 0; c < rgb_color.size(); ++c)
+                    if (std::abs(int(bytes[offset + c]) - rgb_color[c]) > 30)
+                        throw std::runtime_error("V4L2 RGB conversion changed input colors");
+            }
             ++decoded;
         }
         if (decoded != 4)
@@ -1877,6 +1893,10 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::string_view(argv[1]) == "--nvenc-rgb-gray") {
         test_nvenc_rgb_gray_inputs();
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--v4l2-rgb-gray") {
+        test_nvenc_rgb_gray_inputs(true);
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--native-image") {

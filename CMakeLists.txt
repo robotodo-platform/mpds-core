@@ -231,6 +231,9 @@ if(BUILD_TESTING)
       endif()
     endif()
     if(MPDS_TEST_JETSON_V4L2)
+      add_test(NAME mpds_v4l2_rgb_gray_tests COMMAND mpds_gstreamer_tests --v4l2-rgb-gray)
+      set_tests_properties(mpds_v4l2_rgb_gray_tests PROPERTIES
+        ENVIRONMENT "G_DEBUG=fatal-criticals" TIMEOUT 60)
       # Thor R38.2.0: Baseline + B-frames stalls; Main/High encodes B-slices
       # but reports PTS=DTS despite reordered POC. Gate known-failing B-frame
       # MP4/seek checks until the AV timestamp problem has a validated fix.

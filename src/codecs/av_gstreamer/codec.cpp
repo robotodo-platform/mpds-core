@@ -1455,12 +1455,12 @@ GStreamerPipeline encoder_pipeline(const VideoEncoderConfig& config,
     if (!options.pixel_format.empty() && options.pixel_format != "I420" &&
         options.pixel_format != "NV12")
         throw std::invalid_argument("unsupported GStreamer encoder pixel format");
-    const bool native_nv12 = plugin.starts_with("nvv4l2") || plugin.starts_with("nvh");
+    const bool v4l2 = plugin == "nvv4l2h264enc" || plugin == "nvv4l2h265enc";
+    const bool native_nv12 = v4l2 || plugin.starts_with("nvh");
     if (native_nv12 && !options.pixel_format.empty() && options.pixel_format != "NV12")
         throw std::invalid_argument("selected hardware encoder requires NV12 input");
     if (config.bitrate) {
         // Most GStreamer software/NVENC encoders accept kbit/s; V4L2 uses bit/s.
-        const bool v4l2 = plugin == "nvv4l2h264enc" || plugin == "nvv4l2h265enc";
         if (!v4l2 && plugin != "x264enc" && plugin != "x265enc" &&
             !plugin.starts_with("nvh264") && !plugin.starts_with("nvh265"))
             throw std::invalid_argument("bitrate mapping is unsupported for plugin: " + plugin);
@@ -1488,10 +1488,14 @@ GStreamerPipeline encoder_pipeline(const VideoEncoderConfig& config,
             {"cudaconvert", std::move(cuda_properties),
              GStreamerCaps{"video/x-raw", {{"format", selected_format}}, {}, {},
                            "memory:CUDAMemory"}});
+    } else if (v4l2 && config.input_pixel_format == PixelFormat::RGB24) {
+        // Let GStreamer choose the format shared by the CPU converter and the
+        // hardware uploader instead of converting RGB to NV12 on the CPU.
+        pipeline.elements.push_back({"videoconvert"});
     } else if (std::strcmp(format, selected_format) != 0)
         pipeline.elements.push_back(
             {"videoconvert", {}, GStreamerCaps{"video/x-raw", {{"format", selected_format}}}});
-    if (plugin.starts_with("nvv4l2"))
+    if (v4l2)
         pipeline.elements.push_back(
             {"nvvidconv",
              {},
