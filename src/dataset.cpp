@@ -1,8 +1,7 @@
 #include "mpds/dataset.hpp"
 #include "mpds/codecs/av_codec.hpp"
 #include "mpds/container/mp4.hpp"
-#include "dataset_image.hpp"
-#include "video_reader.hpp"
+#include "readers/video.hpp"
 #ifndef __EMSCRIPTEN__
 #include "mpds/utils/executor.hpp"
 #endif
@@ -63,6 +62,17 @@ void validate_video_spec(const DatasetSpec& spec) {
     (void)spec.serialize();
     for (const auto& [name, dtype] : spec.columns)
         (void)require_image_spec(dtype, name);
+}
+
+void validate_image(const ImageSpec& spec, const std::shared_ptr<const Image>& image,
+                    std::string_view name) {
+    if (!image || (spec.pixel_format && image->pixel_format() != *spec.pixel_format) ||
+        (spec.shape && (image->height() != (*spec.shape)[0] ||
+                        image->width() != (*spec.shape)[1] ||
+                        (spec.shape->size() == 3 &&
+                         image->pixel_format() != PixelFormat::RGB24))))
+        throw std::invalid_argument("image does not match Dataset column specification: " +
+                                    std::string(name));
 }
 
 } // namespace
@@ -179,8 +189,9 @@ utils::Task<std::unique_ptr<Dataset>> Dataset::open(std::shared_ptr<utils::FileI
         const ColumnOpenOptions defaults;
         const auto& setting = found == options.columns.end() ? defaults : found->second;
         dataset->readers_.emplace(name, std::make_unique<detail::VideoReader>(
-                                            *dataset->storage_, *index, name, setting.decoder,
-                                            setting.decoder_options, dataset->image_specs_.at(name),
+                                            *dataset->storage_, *index, setting.decoder,
+                                            setting.decoder_options,
+                                            dataset->image_specs_.at(name).pixel_format,
                                             dataset->executor_));
     }
     co_return dataset;
@@ -202,7 +213,7 @@ utils::Task<void> Dataset::write(Timestamp timestamp, Row values) {
         auto encoder = encoders_.find(name);
         if (encoder == encoders_.end())
             throw std::logic_error("missing column encoder: " + name);
-        detail::validate_image(image_specs_.at(name), value, name);
+        validate_image(image_specs_.at(name), value, name);
     }
     try {
         // All encoders use the same first-frame configuration path. Schema fields
@@ -258,8 +269,10 @@ utils::Task<Row> Dataset::read_impl(Timestamp timestamp,
     for (const auto& [name, dtype] : spec_.columns) {
         if (columns && std::find(columns->begin(), columns->end(), name) == columns->end())
             continue;
-        if (auto image = co_await readers_.at(name)->read(timestamp, search))
+        if (auto image = co_await readers_.at(name)->read(timestamp, search)) {
+            validate_image(image_specs_.at(name), image, name);
             result.emplace(name, std::move(image));
+        }
     }
     co_return result;
 }

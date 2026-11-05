@@ -1,16 +1,16 @@
-#include "video_reader.hpp"
-#include "dataset_image.hpp"
+#include "video.hpp"
 #include <stdexcept>
 #include <utility>
 
 namespace mpds::detail {
 
-VideoReader::VideoReader(av::MP4Container& storage, av::TrackIndex track, std::string column,
-                         std::string decoder, std::any options, ImageSpec image_spec,
+VideoReader::VideoReader(av::MP4Container& storage, av::TrackIndex track, std::string decoder,
+                         std::any options,
+                         std::optional<PixelFormat> output_format,
                          utils::Schedule& executor)
-    : storage_(storage), track_(track), column_(std::move(column)),
-      decoder_name_(std::move(decoder)), decoder_options_(std::move(options)),
-      image_spec_(std::move(image_spec)), executor_(executor) {
+    : storage_(storage), track_(track), decoder_name_(std::move(decoder)),
+      decoder_options_(std::move(options)),
+      output_format_(output_format), executor_(executor) {
     make_decoder();
 }
 
@@ -20,10 +20,10 @@ VideoReader::~VideoReader() {
 
 void VideoReader::make_decoder() {
     decoder_ = av::make_video_decoder(decoder_name_, decoder_options_, executor_);
-    if (image_spec_.pixel_format)
-        decoder_->set_output_pixel_format(*image_spec_.pixel_format);
+    if (output_format_)
+        decoder_->set_output_pixel_format(*output_format_);
     if (decoder_->state() == av::CodecState::Closed)
-        throw std::invalid_argument("video decoder is closed: " + column_);
+        throw std::invalid_argument("video decoder is closed");
 }
 
 void VideoReader::clear_progress() {
@@ -74,7 +74,6 @@ VideoReader::read(utils::Fraction timestamp, av::MP4Container::SearchMode mode) 
     try {
         decoder_->set_output_timestamp_threshold(target_pts);
         auto accept = [&](utils::Fraction pts, std::shared_ptr<const Image> image) {
-            validate_image(image_spec_, image, column_);
             last_ = av::VideoFrame{std::move(image), pts, {}};
             future_.erase(future_.begin(), future_.lower_bound(pts));
             future_.erase(pts);

@@ -63,7 +63,10 @@ ownership must be correct. [Architecture and test plan](reports/image-tensor-int
   `pending_zero`, `Dataset::Impl`, the duplicated ordered-column list, and
   `read_impl(..., nested)`. Put presentation-index searches and decode-start
   selection in MP4Container; keep decoder progression, reordered output and
-  cancellation in one private per-track `VideoReader`. Dataset owns only schema,
+  cancellation in one private per-track `VideoReader` (`src/readers/video.*`).
+  This is video-specific; no generic A/V/data reader framework is warranted
+  while Dataset only supports video. Image validation stays in `dataset.cpp`,
+  without a separate forwarding header. Dataset owns only schema,
   columns, row assembly, writer validation and lifecycle. Retain the operation
   guard and writer-failure state: coroutines can suspend, and a partially failed
   writer cannot safely finalize. Native CTest: 24/24 after final refactor.
