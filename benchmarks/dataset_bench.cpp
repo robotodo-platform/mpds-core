@@ -76,14 +76,7 @@ std::shared_ptr<mpds::test::CodecCollector> decoder() {
     mpds::test::Pipeline config{
         {"video/x-h264", {{"stream-format", "avc"}, {"alignment", "au"}}},
         {{"avdec_h264", {}}},
-        mpds::av::detail::GStreamerCaps{"video/x-raw", {{"format", "I420"}}},
-        mpds::av::detail::GStreamerInputMode::Direct};
-    if (const auto* mode = std::getenv("MPDS_BENCH_DECODER_FEED")) {
-        if (std::string(mode) == "queued")
-            config.input_mode = mpds::av::detail::GStreamerInputMode::Queued;
-        else if (std::string(mode) != "direct")
-            throw std::invalid_argument("MPDS_BENCH_DECODER_FEED must be direct or queued");
-    }
+        mpds::av::detail::GStreamerCaps{"video/x-raw", {{"format", "I420"}}}};
     // Default to one worker for thread-matched cross-library comparisons.
     // Zero requests FFmpeg's automatic count; override for a separate
     // within-MPDS throughput study on a given CPU.

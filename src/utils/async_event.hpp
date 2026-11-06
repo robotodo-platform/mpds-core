@@ -1,6 +1,8 @@
 #pragma once
 
 #include "mpds/utils/task.hpp"
+#include <algorithm>
+#include <vector>
 
 namespace mpds::utils {
 
@@ -29,8 +31,9 @@ class AsyncEvent : public std::enable_shared_from_this<AsyncEvent> {
                 return;
             pending->cancel();
             std::lock_guard lock(event->mutex_);
-            if (event->waiter_ == pending)
-                event->waiter_.reset();
+            std::erase_if(event->waiters_, [&](const auto& waiter) {
+                return waiter.continuation == pending;
+            });
         }
 
         bool await_ready() const {
@@ -46,11 +49,8 @@ class AsyncEvent : public std::enable_shared_from_this<AsyncEvent> {
             std::lock_guard lock(event->mutex_);
             if (event->version_ != observed)
                 return false;
-            if (event->waiter_)
-                throw std::logic_error("concurrent codec waiters unsupported");
             pending = std::move(state);
-            event->waiter_ = pending;
-            event->schedule_ = schedule;
+            event->waiters_.push_back({pending, schedule});
             return true;
         }
 
@@ -62,25 +62,27 @@ class AsyncEvent : public std::enable_shared_from_this<AsyncEvent> {
     }
 
     void signal() {
-        std::shared_ptr<detail::Continuation> waiter;
-        Schedule schedule;
+        std::vector<WaiterRegistration> waiters;
         {
             std::lock_guard lock(mutex_);
             ++version_;
-            waiter = std::exchange(waiter_, {});
-            if (waiter)
-                schedule = std::move(schedule_);
+            waiters = std::exchange(waiters_, {});
         }
-        if (waiter)
-            schedule([waiter] { waiter->run(); });
+        for (auto& waiter : waiters)
+            waiter.schedule([continuation = std::move(waiter.continuation)] {
+                continuation->run();
+            });
     }
 
   private:
     friend class Waiter;
+    struct WaiterRegistration {
+        std::shared_ptr<detail::Continuation> continuation;
+        Schedule schedule;
+    };
     mutable std::mutex mutex_;
     std::uint64_t version_ = 0;
-    std::shared_ptr<detail::Continuation> waiter_;
-    Schedule schedule_;
+    std::vector<WaiterRegistration> waiters_;
 };
 
 } // namespace mpds::utils

@@ -95,16 +95,15 @@ export function installMPDSWebCodecs(module, {
     });
   }
 
-  function createEncoder(id, width, height, bitrate, framerate, hasFramerate,
-                         keyframeInterval = 30, codec = "avc1.4d001f") {
+  function createEncoder(id, width, height, keyframeInterval = 30,
+                         codec = "avc1.4d001f") {
     if (!VideoEncoderClass || !VideoFrameClass)
       throw new Error("WebCodecs VideoEncoder/VideoFrame unavailable");
     if (sessions.has(id)) throw new Error("duplicate WebCodecs session");
     const config = { codec,
-      width, height, bitrate,
+      width, height,
       latencyMode: "quality",
       avc: { format: "avc" } };
-    if (hasFramerate) config.framerate = framerate;
     const session = { kind: "encoder", encoder: null, config, keyframeInterval,
       generation: 0, failed: false, outputConfig: null };
     sessions.set(id, session);

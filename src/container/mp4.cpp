@@ -520,7 +520,6 @@ MP4Container::MP4Container(std::shared_ptr<utils::FileIO> file, Mode mode,
             }
         description_ids_.resize(infos_.size(), 1);
         codec_strings_.resize(infos_.size());
-        next_video_sample_.resize(infos_.size());
         indices_.resize(infos_.size());
         last_dts_.resize(infos_.size());
         sorted_indices_.resize(infos_.size(), false);
@@ -544,10 +543,9 @@ MP4Container::MP4Container(std::shared_ptr<utils::FileIO> file, Mode mode,
 }
 
 std::shared_ptr<MP4Container> MP4Container::fork_reader() {
-    // Serialize index snapshot construction per source. The separate short
-    // GPAC handle registry lock protects all sources' opens/closes without
-    // serializing sample/index reads on existing reader handles.
-    std::lock_guard lock(fork_mutex_);
+    // Snapshot publication cannot race with same-instance index or sample
+    // reads. Forked instances still use independent GPAC handles.
+    std::lock_guard lock(mutex_);
     std::shared_ptr<const ReadIndex> snapshot;
     {
         if (mode_ != Mode::Read || finalized_)
@@ -593,6 +591,7 @@ MP4Container::~MP4Container() {
 }
 
 TrackIndex MP4Container::add_track(const TrackInfo& info) {
+    std::lock_guard lock(mutex_);
     if (!info.sample_entry)
         throw std::invalid_argument("sample entry required for configured track");
     const auto index = reserve_track_info(info);
@@ -627,7 +626,6 @@ TrackIndex MP4Container::reserve_track_info(const TrackInfo& info) {
     infos_.push_back(actual);
     description_ids_.push_back(0);
     codec_strings_.emplace_back();
-    next_video_sample_.emplace_back();
     indices_.emplace_back();
     last_dts_.emplace_back();
     origins_.push_back(0);
@@ -639,6 +637,7 @@ TrackIndex MP4Container::reserve_track_info(const TrackInfo& info) {
 
 TrackIndex MP4Container::add_data_track(std::optional<std::uint32_t> timescale, std::uint32_t track_id,
                                         std::string_view title) {
+    std::lock_guard lock(mutex_);
     TrackInfo info{};
     info.id = track_id;
     info.title = title;
@@ -653,6 +652,7 @@ TrackIndex MP4Container::add_data_track(std::optional<std::uint32_t> timescale, 
 
 TrackIndex MP4Container::add_video_track(std::optional<std::uint32_t> timescale, std::uint32_t track_id,
                                          std::string_view title) {
+    std::lock_guard lock(mutex_);
     TrackInfo info{};
     info.id = track_id;
     info.title = title;
@@ -662,6 +662,7 @@ TrackIndex MP4Container::add_video_track(std::optional<std::uint32_t> timescale,
 }
 
 bool MP4Container::track_configured(TrackIndex index) const {
+    std::lock_guard lock(mutex_);
     if (index >= description_ids_.size())
         throw std::out_of_range("unknown track index");
     return description_ids_[index] != 0;
@@ -712,12 +713,14 @@ void MP4Container::validate_timebases(std::span<const utils::Fraction> timebases
 }
 
 void MP4Container::validate_timestamp(TrackIndex index, utils::Fraction timestamp) const {
+    std::lock_guard lock(mutex_);
     if (index >= infos_.size())
         throw std::out_of_range("unknown track index");
     (void)timestamp.ticks_exact(infos_[index].timescale);
 }
 
 void MP4Container::write_data_sample(TrackIndex index, utils::Fraction timestamp, Bytes payload) {
+    std::lock_guard lock(mutex_);
     if (index >= infos_.size())
         throw std::out_of_range("unknown track index");
     if (infos_[index].media_type != GF_4CC('m', 'e', 't', 'a'))
@@ -727,6 +730,7 @@ void MP4Container::write_data_sample(TrackIndex index, utils::Fraction timestamp
 }
 
 void MP4Container::write_video_sample(TrackIndex index, VideoSample sample) {
+    std::lock_guard lock(mutex_);
     if (mode_ != Mode::Write || finalized_)
         throw std::logic_error("not writable");
     if (index >= infos_.size())
@@ -758,6 +762,7 @@ void MP4Container::write_video_sample(TrackIndex index, VideoSample sample) {
 
 VideoSample MP4Container::read_video_sample(TrackIndex index, std::size_t sample_index,
                                             bool include_configuration) {
+    std::lock_guard lock(mutex_);
     if (index >= infos_.size())
         throw std::out_of_range("unknown track index");
     if (infos_[index].media_type != GF_4CC('v', 'i', 'd', 'e'))
@@ -765,18 +770,17 @@ VideoSample MP4Container::read_video_sample(TrackIndex index, std::size_t sample
     auto sample = read_sample(index, sample_index);
     const auto scale = infos_.at(index).timescale;
     VideoSample result;
-    if (include_configuration || !next_video_sample_[index] ||
-        *next_video_sample_[index] != sample_index)
+    if (include_configuration)
         result.config = video_config(index);
     result.packet =
         Packet{std::move(sample.payload), utils::Fraction::from_ticks(sample.timestamp, scale),
                std::nullopt, sample.keyframe ? PacketType::Key : PacketType::Delta,
                utils::Fraction::from_ticks(sample.dts.value_or(sample.timestamp), scale)};
-    next_video_sample_[index] = sample_index + 1;
     return result;
 }
 
 VideoDecoderConfig MP4Container::video_config(TrackIndex track) const {
+    std::lock_guard lock(mutex_);
     if (track >= infos_.size())
         throw std::out_of_range("unknown track index");
     if (infos_[track].media_type != GF_4CC('v', 'i', 'd', 'e'))
@@ -791,10 +795,12 @@ VideoDecoderConfig MP4Container::video_config(TrackIndex track) const {
 }
 
 std::vector<TrackInfo> MP4Container::tracks() const {
+    std::lock_guard lock(mutex_);
     return infos_;
 }
 
 MP4Container::TrackKind MP4Container::track_kind(TrackIndex track) const {
+    std::lock_guard lock(mutex_);
     if (track >= infos_.size())
         throw std::out_of_range("unknown track index");
     switch (infos_[track].media_type) {
@@ -808,6 +814,7 @@ MP4Container::TrackKind MP4Container::track_kind(TrackIndex track) const {
 }
 
 std::optional<TrackIndex> MP4Container::track_for_title(std::string_view title) const {
+    std::lock_guard lock(mutex_);
     if (title.empty())
         return std::nullopt;
     std::optional<TrackIndex> result;
@@ -822,6 +829,7 @@ std::optional<TrackIndex> MP4Container::track_for_title(std::string_view title) 
 }
 
 std::optional<TrackIndex> MP4Container::track_for_stream_key(std::size_t key) const {
+    std::lock_guard lock(mutex_);
     std::optional<TrackIndex> result;
     for (TrackIndex i = 0; i < infos_.size(); ++i) {
         const auto id = infos_[i].id;
@@ -836,6 +844,7 @@ std::optional<TrackIndex> MP4Container::track_for_stream_key(std::size_t key) co
 }
 
 void MP4Container::write_sample(TrackIndex index, Sample s) {
+    std::lock_guard lock(mutex_);
     backend_->io.check_io();
     if (mode_ != Mode::Write || finalized_)
         throw std::logic_error("not writable");
@@ -909,6 +918,7 @@ void MP4Container::ensure_pts_index(TrackIndex index) {
 
 std::optional<std::size_t> MP4Container::find_sample_index(TrackIndex index, Timestamp ts,
                                                            SearchMode mode) {
+    std::lock_guard lock(mutex_);
     ensure_pts_index(index);
     const auto& entries = shared_index_ ? shared_index_->pts[index] : indices_[index];
     if (mode == SearchMode::Before) {
@@ -929,6 +939,7 @@ std::optional<std::size_t> MP4Container::find_sample_index(TrackIndex index, Tim
 
 std::optional<std::size_t>
 MP4Container::find_sample_index(TrackIndex index, utils::Fraction timestamp, SearchMode mode) {
+    std::lock_guard lock(mutex_);
     if (index >= infos_.size())
         throw std::out_of_range("unknown track index");
     const auto scale = infos_[index].timescale;
@@ -963,6 +974,7 @@ MP4Container::find_sample_index(TrackIndex index, utils::Fraction timestamp, Sea
 }
 
 std::vector<Timestamp> MP4Container::timestamps(TrackIndex track) {
+    std::lock_guard lock(mutex_);
     ensure_pts_index(track);
     std::vector<Timestamp> result;
     const auto& entries = shared_index_ ? shared_index_->pts[track] : indices_[track];
@@ -973,6 +985,7 @@ std::vector<Timestamp> MP4Container::timestamps(TrackIndex track) {
 }
 
 utils::Fraction MP4Container::presentation_time(TrackIndex track, std::size_t sample_index) const {
+    std::lock_guard lock(mutex_);
     if (track >= infos_.size() || sample_index >= count(track) || sample_index >= UINT32_MAX)
         throw std::out_of_range("unknown MP4 sample");
     GF_ISOSample info{};
@@ -985,6 +998,7 @@ utils::Fraction MP4Container::presentation_time(TrackIndex track, std::size_t sa
 
 utils::Fraction MP4Container::presentation_time_at(TrackIndex track,
                                                    std::size_t presentation_index) {
+    std::lock_guard lock(mutex_);
     ensure_pts_index(track);
     const auto& entries = shared_index_ ? shared_index_->pts[track] : indices_[track];
     if (presentation_index >= entries.size())
@@ -994,6 +1008,7 @@ utils::Fraction MP4Container::presentation_time_at(TrackIndex track,
 
 std::size_t MP4Container::lower_bound_presentation_index(TrackIndex track,
                                                          utils::Fraction timestamp) {
+    std::lock_guard lock(mutex_);
     ensure_pts_index(track);
     const auto& entries = shared_index_ ? shared_index_->pts[track] : indices_[track];
     const auto scale = infos_[track].timescale;
@@ -1004,6 +1019,7 @@ std::size_t MP4Container::lower_bound_presentation_index(TrackIndex track,
 }
 
 std::vector<utils::Fraction> MP4Container::presentation_times(TrackIndex track) {
+    std::lock_guard lock(mutex_);
     const auto ticks = timestamps(track);
     std::vector<utils::Fraction> result;
     result.reserve(ticks.size());
@@ -1014,6 +1030,7 @@ std::vector<utils::Fraction> MP4Container::presentation_times(TrackIndex track) 
 }
 
 std::size_t MP4Container::count(TrackIndex index) const {
+    std::lock_guard lock(mutex_);
     const auto track = index < infos_.size() ? static_cast<u32>(index + 1) : 0;
     if (!track)
         throw std::out_of_range("unknown track index");
@@ -1025,6 +1042,7 @@ std::size_t MP4Container::count(TrackIndex index) const {
 }
 
 Sample MP4Container::read_sample(TrackIndex track_index, std::size_t sample_index) {
+    std::lock_guard lock(mutex_);
     const auto track = track_index < infos_.size() ? static_cast<u32>(track_index + 1) : 0;
     if (!track)
         throw std::out_of_range("unknown track index");
@@ -1096,6 +1114,7 @@ void MP4Container::ensure_sync_index(TrackIndex track_index) {
 
 std::optional<std::size_t> MP4Container::find_sync_sample_index(TrackIndex track_index,
                                                                 std::size_t sample_index) const {
+    std::lock_guard lock(mutex_);
     if (track_index >= infos_.size())
         throw std::out_of_range("unknown track index");
     if (sample_index >= count(track_index))
@@ -1112,6 +1131,7 @@ std::optional<std::size_t> MP4Container::find_sync_sample_index(TrackIndex track
 
 std::optional<std::size_t> MP4Container::find_decode_start_index(TrackIndex track,
                                                                 std::size_t target_index) const {
+    std::lock_guard lock(mutex_);
     const auto target_pts = presentation_time(track, target_index);
     auto sync = find_sync_sample_index(track, target_index);
     while (sync && *sync > 0 && presentation_time(track, *sync) > target_pts)
@@ -1120,6 +1140,7 @@ std::optional<std::size_t> MP4Container::find_decode_start_index(TrackIndex trac
 }
 
 std::optional<std::string> MP4Container::metadata(std::string_view name) const {
+    std::lock_guard lock(mutex_);
     if (shared_index_) {
         const auto it = shared_index_->metadata.find(std::string(name));
         return it == shared_index_->metadata.end() ? std::nullopt
@@ -1140,6 +1161,7 @@ std::optional<std::string> MP4Container::metadata(std::string_view name) const {
 }
 
 void MP4Container::set_metadata(std::string_view name, std::string_view value) {
+    std::lock_guard lock(mutex_);
     if (mode_ != Mode::Write || finalized_)
         throw std::logic_error("not writable");
     std::string key_name(name);
@@ -1155,6 +1177,7 @@ void MP4Container::set_metadata(std::string_view name, std::string_view value) {
 }
 
 void MP4Container::finalize() {
+    std::lock_guard lock(mutex_);
     if (finalized_)
         return;
     if (mode_ == Mode::Write)

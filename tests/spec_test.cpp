@@ -68,6 +68,37 @@ int main() {
     assert(DatasetSpec::parse(partial_json).serialize() == partial_json);
     assert(PixelFormat::RGB == PixelFormat::RGB24);
     assert(PixelFormat::L == PixelFormat::GRAY8);
+    ImageSpec{}.validate();
+    ImageSpec{.shape = std::vector<std::size_t>{32, 48, 3}}.validate();
+    ImageSpec{.shape = std::vector<std::size_t>{32, 48},
+              .pixel_format = PixelFormat::YUV420P}.validate();
+    rejects([] { ImageSpec{.shape = std::vector<std::size_t>{32}}.validate(); });
+    rejects([] { ImageSpec{.shape = std::vector<std::size_t>{32, 48, 4}}.validate(); });
+    rejects([] {
+        ImageSpec{.shape = std::vector<std::size_t>{31, 48},
+                  .pixel_format = PixelFormat::NV12}.validate();
+    });
+    rejects([] {
+        ImageSpec{.shape = std::vector<std::size_t>{32, 48},
+                  .pixel_format = PixelFormat::RGB24}.validate();
+    });
+    rejects([] { ImageSpec{.pixel_format = static_cast<PixelFormat>(255)}.validate(); });
+    rejects([] {
+        DatasetSpec{.columns = {{"invalid", ImageSpec{.shape = std::vector<std::size_t>{8}}}}}
+            .serialize();
+    });
+
+    TensorImage rgb(48, 32, PixelFormat::RGB24,
+                    Buffer::from_vector(Bytes(48 * 32 * 3)));
+    ImageSpec{.shape = std::vector<std::size_t>{32, 48, 3},
+              .pixel_format = PixelFormat::RGB24}.validate(rgb);
+    rejects([&] {
+        ImageSpec{.shape = std::vector<std::size_t>{31, 48, 3}}.validate(rgb);
+    });
+    rejects([&] {
+        ImageSpec{.pixel_format = PixelFormat::GRAY8}.validate(rgb);
+    });
+
     // V2 format strings follow FFmpeg naming; no legacy-name parse path.
     for (const auto name : {"Gray8", "RGB24", "I420", "NV12"}) {
         auto legacy = partial_json;

@@ -56,10 +56,9 @@ class Pipeline : public av::detail::GStreamerPipeline {
 
     Pipeline(av::detail::GStreamerCaps input, std::vector<av::detail::GStreamerElement> elements,
              std::optional<av::detail::GStreamerCaps> output = {},
-             av::detail::GStreamerInputMode mode = av::detail::GStreamerInputMode::Queued,
              std::shared_ptr<av::GStreamerCudaContext> cuda = {})
         : av::detail::GStreamerPipeline{std::move(input), std::move(elements), std::move(output),
-                                        mode, std::move(cuda)} {}
+                                        std::move(cuda)} {}
 };
 
 class CodecCollector {
@@ -379,9 +378,6 @@ inline std::unique_ptr<CodecCollector> make_gstreamer_codec(Pipeline pipeline) {
         if (key == "height")
             config.height = value;
     }
-    if (pipeline.input_caps.framerate)
-        config.framerate =
-            double(pipeline.input_caps.framerate->first) / pipeline.input_caps.framerate->second;
     PixelFormat input_pixel_format = PixelFormat::RGB;
     for (const auto& [key, value] : pipeline.input_caps.strings)
         if (key == "format" && value == "GRAY8")
@@ -405,7 +401,7 @@ inline std::unique_ptr<CodecCollector> make_browser_webcodecs_decoder(bool image
 }
 
 struct BrowserH264EncoderConfig {
-    std::uint32_t width, height, bitrate = 1'000'000, framerate = 30, keyframe_interval = 30;
+    std::uint32_t width, height, keyframe_interval = 30;
 };
 
 inline std::unique_ptr<CodecCollector>
@@ -414,8 +410,7 @@ make_browser_webcodecs_encoder(BrowserH264EncoderConfig config) {
         [config](av::VideoEncoderConfig, utils::Schedule init) {
             return av::make_webcodecs_encoder(std::move(init), {config.keyframe_interval});
         },
-        av::VideoEncoderConfig{"avc1.4d001f", config.width, config.height, config.bitrate,
-                               double(config.framerate)});
+        av::VideoEncoderConfig{"avc1.4d001f", config.width, config.height});
 }
 #endif
 } // namespace mpds::test

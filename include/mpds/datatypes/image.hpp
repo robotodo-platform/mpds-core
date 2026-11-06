@@ -18,9 +18,16 @@ enum class PixelFormat {
     RGB = RGB24,
 };
 
+class Image;
+
 struct ImageSpec {
     std::optional<std::vector<std::size_t>> shape;
     std::optional<PixelFormat> pixel_format;
+
+    // Validate the descriptor itself and, when supplied, an image against it.
+    void validate() const;
+    void validate(const Image& image) const;
+
     bool operator==(const ImageSpec&) const = default;
 };
 

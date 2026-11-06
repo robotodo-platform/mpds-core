@@ -22,7 +22,6 @@
 using Clock = std::chrono::steady_clock;
 using mpds::Timestamp;
 using mpds::av::detail::GStreamerCaps;
-using mpds::av::detail::GStreamerInputMode;
 using mpds::test::Pipeline;
 
 namespace {
@@ -69,7 +68,7 @@ encoder(bool gpu, int w, int h, int bf,
 }
 
 std::shared_ptr<mpds::test::CodecCollector>
-decoder(bool gpu, bool queued,
+decoder(bool gpu,
         const std::shared_ptr<mpds::av::GStreamerCudaContext>& shared_context, bool v4l2) {
     Pipeline pipeline{
         avc_caps(),
@@ -80,8 +79,7 @@ decoder(bool gpu, bool queued,
             : std::vector<mpds::av::detail::GStreamerElement>{{"h264parse", {}},
                                                               {"avdec_h264", {{"max-threads", 4}}},
                                                               {"videoconvert", {}}},
-        GStreamerCaps{"video/x-raw", {{"format", "I420"}}},
-        queued ? GStreamerInputMode::Queued : GStreamerInputMode::Direct};
+        GStreamerCaps{"video/x-raw", {{"format", "I420"}}}};
     if (gpu && v4l2) {
         pipeline.elements = {{"h264parse", {}},
                              {"nvv4l2decoder", {}},
@@ -147,7 +145,7 @@ write_mp4(const std::vector<mpds::Bytes>& frames, int w, int h, int bframes, boo
 }
 
 Case measure_decode(std::shared_ptr<mpds::utils::MemoryFile> file,
-                    const std::vector<mpds::Bytes>& originals, int w, int h, bool gpu, bool queued,
+                    const std::vector<mpds::Bytes>& originals, int w, int h, bool gpu,
                     int queries, std::uint32_t seed,
                     const std::shared_ptr<mpds::av::GStreamerCudaContext>& shared_context,
                     bool v4l2) {
@@ -172,12 +170,12 @@ Case measure_decode(std::shared_ptr<mpds::utils::MemoryFile> file,
                                      " pixel=" + std::to_string(pixels[offset]) +
                                      " expected=" + std::to_string(originals.at(f)[offset]) +
                                      " backend=" + (gpu ? "NVDEC" : "avdec") +
-                                     (queued ? " queued" : " direct"));
+                                     " direct");
     };
     {
         const auto setup_begin = Clock::now();
         auto ds = make_reader();
-        ds->attach_codec("video", 0, decoder(gpu, queued, shared_context, v4l2)).get();
+        ds->attach_codec("video", 0, decoder(gpu, shared_context, v4l2)).get();
         ds->prepare().get();
         result.setup_ms += ms(setup_begin, Clock::now()) / 3;
         auto start = Clock::now();
@@ -198,7 +196,7 @@ Case measure_decode(std::shared_ptr<mpds::utils::MemoryFile> file,
     {
         const auto setup_begin = Clock::now();
         auto ds = make_reader();
-        ds->attach_codec("video", 0, decoder(gpu, queued, shared_context, v4l2)).get();
+        ds->attach_codec("video", 0, decoder(gpu, shared_context, v4l2)).get();
         ds->prepare().get();
         result.setup_ms += ms(setup_begin, Clock::now()) / 3;
         const auto start = Clock::now();
@@ -210,7 +208,7 @@ Case measure_decode(std::shared_ptr<mpds::utils::MemoryFile> file,
     {
         const auto setup_begin = Clock::now();
         auto ds = make_reader();
-        ds->attach_codec("video", 0, decoder(gpu, queued, shared_context, v4l2)).get();
+        ds->attach_codec("video", 0, decoder(gpu, shared_context, v4l2)).get();
         ds->prepare().get();
         result.setup_ms += ms(setup_begin, Clock::now()) / 3;
         std::vector<Timestamp> request;
@@ -252,14 +250,10 @@ void run(int w, int h, int frames, int queries, int bf) {
         print(base, "encode_ms/frame_incl_finish", write_ms / frames);
         print(base, "encoder_setup_ms", setup_ms);
         print(base, "compressed_bytes/frame", static_cast<double>(file->bytes().size()) / frames);
-        for (const auto [hwdec, queued] :
-             {std::pair{false, false}, std::pair{true, false}, std::pair{true, true}}) {
-            auto measurement = measure_decode(file, originals, w, h, hwdec, queued, queries,
+        for (const bool hwdec : {false, true}) {
+            auto measurement = measure_decode(file, originals, w, h, hwdec, queries,
                                               0x53454544, shared_context, v4l2);
-            const auto label =
-                base + (hwdec ? (queued ? (v4l2 ? "_v4l2dec_queued" : "_nvdec_queued")
-                                        : (v4l2 ? "_v4l2dec_direct" : "_nvdec_direct"))
-                              : "_avdec_direct");
+            const auto label = base + (hwdec ? (v4l2 ? "_v4l2dec" : "_nvdec") : "_avdec");
             print(label, "first_ms", measurement.first_ms);
             print(label, "decoder_setup_ms", measurement.setup_ms);
             print(label, "steady_ms/frame", measurement.steady_ms);

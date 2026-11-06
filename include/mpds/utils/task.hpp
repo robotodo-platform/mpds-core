@@ -157,7 +157,9 @@ template <class T> class Task {
 
     ~Task() {
         if (handle_) {
-            std::lock_guard lock(*handle_.promise().gate);
+            // Keep the gate alive until after the lock guard releases it.
+            auto gate = handle_.promise().gate;
+            std::lock_guard lock(*gate);
             handle_.destroy();
         }
     }
@@ -232,7 +234,9 @@ template <> class Task<void> {
 
     ~Task() {
         if (handle_) {
-            std::lock_guard lock(*handle_.promise().gate);
+            // Keep the gate alive until after the lock guard releases it.
+            auto gate = handle_.promise().gate;
+            std::lock_guard lock(*gate);
             handle_.destroy();
         }
     }

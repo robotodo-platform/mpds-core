@@ -41,7 +41,10 @@ struct TrackInfo {
 
 namespace mpds::av {
 
-// libisomedia-backed reader over a seekable FileIO (never a filesystem path).
+// libisomedia-backed container over a seekable FileIO (never a filesystem path).
+// Operations on a single instance are synchronized, including lazy read indexes
+// and GPAC's mutable I/O cursor. Concurrent reads on one handle are safe but
+// serialized; fork_reader() enables parallel reads with independent handles.
 class MP4Container final {
   public:
     static constexpr std::uint32_t DefaultTimescale = 1'000'000;
@@ -76,8 +79,8 @@ class MP4Container final {
     // A config precedes its packet; config-only samples install a description
     // without creating an MP4 media sample. At least one field must be present.
     void write_video_sample(TrackIndex index, VideoSample sample);
-    // Indexed access supports seeking; report configuration at the start of a
-    // read sequence or after a nonsequential access.
+    // Stateless sample access. Request the decoder configuration explicitly
+    // when starting/restarting a decoder; another reader's progress is irrelevant.
     VideoSample read_video_sample(TrackIndex index, std::size_t sample_index,
                                   bool include_configuration = false);
     VideoDecoderConfig video_config(TrackIndex track) const;
@@ -130,14 +133,13 @@ class MP4Container final {
     MP4Container(std::shared_ptr<utils::FileIO> file, Mode mode,
                  std::shared_ptr<const ReadIndex> shared_index);
     std::shared_ptr<const ReadIndex> shared_index_;
-    std::mutex fork_mutex_; // Protects snapshot publication only, never sample I/O.
+    mutable std::recursive_mutex mutex_; // One GPAC handle and its lazy caches.
     struct Backend;
     std::unique_ptr<Backend> backend_;
     Mode mode_;
     bool finalized_ = false;
     std::vector<std::uint32_t> description_ids_;
     mutable std::vector<std::optional<std::string>> codec_strings_;
-    std::vector<std::optional<std::size_t>> next_video_sample_;
     std::vector<std::vector<std::pair<Timestamp, std::uint32_t>>> indices_;
     std::vector<TrackInfo> infos_;
     std::vector<std::optional<Timestamp>> last_dts_;

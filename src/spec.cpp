@@ -104,6 +104,7 @@ Json encode_dtype(const DType& dtype) {
                 result["shape"] = encode_shape(type.shape);
                 result["dtype"] = name_of(type.dtype, scalar_names);
             } else {
+                type.validate();
                 result["name"] = "image";
                 if (type.shape)
                     result["shape"] = encode_shape(*type.shape);
@@ -127,6 +128,7 @@ DType decode_dtype(const Json& value) {
             image.shape = decode_shape(field(value, "shape"));
         if (value.contains("pixel_format"))
             image.pixel_format = from_name(string_field(value, "pixel_format"), pixel_formats);
+        image.validate();
         return image;
     }
     if (name == "array") {

@@ -1,5 +1,12 @@
 # Typed video API migration — 30 October 2026
 
+> **Architecture update — 6 November 2026:** This report records the original
+> migration. The subsequent GStreamer cleanup removed
+> `av_gstreamer/backend.hpp` and `session.cpp`, including the `Backend`,
+> `Driver`, `Core` and `Session` layers. Their responsibilities are now owned
+> by the concrete `Pipeline` and `Codec` implementation in `codec.cpp`. The
+> public typed codec contract and runtime behavior were preserved.
+
 ## Change
 
 The approved breaking design replaces the public polling CodecSession and
@@ -45,9 +52,10 @@ create/open; reference MP4s are explicitly remuxed with an MPDS declaration in
 test code. There is no production DatasetAccess layer.
 
 Removed mp4_backend.hpp, dataset_access.hpp, transport.hpp, video_codec.hpp,
-gstreamer_transport.hpp, video_codec.cpp and codecs/utils.cpp. The private
-av_gstreamer/backend.hpp and session.cpp own native async-pull state, ordering,
-flush and cancellation; it is GStreamer-specific. WebCodecs instead uses
+gstreamer_transport.hpp, video_codec.cpp and codecs/utils.cpp. At the time,
+the private av_gstreamer/backend.hpp and session.cpp owned native async-pull
+state, ordering, flush and cancellation; that GStreamer-specific implementation
+has since been consolidated into codec.cpp. WebCodecs instead uses
 browser callbacks and a small encoder reconfiguration boundary queue. No
 codec driver remains in av_common/. Backend pipeline/host interactions remain
 in their respective implementation directories. Encoded packets remain in
@@ -218,24 +226,26 @@ not MPDS metadata.
 
 | Priority | Code location / pattern | Review |
 | --- | --- | --- |
-| High | `av_gstreamer/session.cpp`: each encoded output re-parses encoder codec strings and constructs/copies `VideoDecoderConfig` and extradata to detect metadata changes | Potential per-frame allocation/copy overhead. Profile per-frame config metadata before caching. Maintain correct renegotiation and initial codec metadata. |
-| High | `av_gstreamer/session.cpp`: async `decode()`/`encode()` queue has a reported size but no bounded submission/backpressure | Embedded streams can grow unbounded under sustained producer/consumer imbalance. Design an awaited submission or a bounded failure mode without altering the pull output contract. |
+| High | `av_gstreamer/codec.cpp`: each encoded output re-parses encoder codec strings and constructs/copies `VideoDecoderConfig` and extradata to detect metadata changes | Potential per-frame allocation/copy overhead. Profile per-frame config metadata before caching. Maintain correct renegotiation and initial codec metadata. |
+| High | `av_gstreamer/codec.cpp`: async `decode()`/`encode()` command queue has a reported size but no bounded submission/backpressure | Embedded streams can grow unbounded under sustained producer/consumer imbalance. Design an awaited submission or a bounded failure mode without altering the pull output contract. |
 | Resolved | Former mixed `TransportBuffer` payloads | The backend carries `Packet` and `VideoFrame` directly, with an internal `EncoderInput` holding a frame and its encode options. No Dataset or external codec API changes. |
-| Resolved | Shared codec driver across GStreamer/WebCodecs | `av_common` no longer owns execution. GStreamer keeps a backend-local ordered session; WebCodecs uses browser callbacks and its own reconfiguration boundary. Check code size and performance separately. |
+| Resolved | Shared codec driver across GStreamer/WebCodecs | `av_common` no longer owns execution. GStreamer owns its ordered codec lifecycle in `codec.cpp`; WebCodecs uses browser callbacks and its own reconfiguration boundary. Check code size and performance separately. |
 | Medium | `av_gstreamer/codec.cpp`: GstBuffer allocation and encoded-data copy on submission; `av_webcodecs/codec.cpp`: JS/WASM copies and I420 `copyTo` | Native lifetimes and browser/WASM memory require care. Investigate zero-copy only against benchmarks with retained ownership, hardware decode and reset coverage. |
 | Medium | `dataset.cpp`: per-packet coroutine scheduling; GStreamer activity events and public `wait_for_output()` | Previous reduced-yield tests made seek latency worse; retain event-driven waits. Avoid another generic async-iterator layer without a concrete LOC/performance benefit. |
 | Resolved | Redundant `VideoDecoderInit` and `VideoEncoderInit` wrappers | Backend factories and Dataset runtime factories now accept `utils::Schedule` directly. |
 
 ### Incremental GStreamer cleanup (31 October 2026)
 
-Removed the extra virtual codec interface (`CodecTransport`). The existing
-native command pump now operates on concrete GStreamer sessions, declared
-alongside their private factories in `av_gstreamer/backend.hpp`. Replaced the
+Removed the extra virtual codec interface (`CodecTransport`). The native
+command pump then operated on concrete GStreamer sessions, declared alongside
+their private factories in `av_gstreamer/backend.hpp`. Replaced the
 fake-transport driver test with a real GStreamer cancellation/recovery case.
 Backend source size: 1,981 → 1,935 LOC. Native CTest: 17/17; three additional
 GStreamer passes under `G_DEBUG=fatal-criticals`. No hardware or matched
 performance benchmark was run. Simplifying the remaining command pump is a
-separate increment.
+separate increment. The 6 November cleanup subsequently consolidated the
+pipeline and lifecycle into `av_gstreamer/codec.cpp` and removed both
+`backend.hpp` and `session.cpp`.
 
 GStreamer and WebCodecs receive `VideoDecoderConfig` directly. MP4 also
 exposes `VideoDecoderConfig` directly through `video_config()`; it derives the

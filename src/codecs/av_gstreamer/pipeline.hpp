@@ -23,13 +23,10 @@ struct GStreamerElement {
     std::optional<GStreamerCaps> output_caps;
 };
 
-enum class GStreamerInputMode { Queued, Direct };
-
 struct GStreamerPipeline {
     GStreamerCaps input_caps;
     std::vector<GStreamerElement> elements;
     std::optional<GStreamerCaps> output_caps;
-    GStreamerInputMode input_mode = GStreamerInputMode::Queued;
     std::shared_ptr<GStreamerCudaContext> cuda_context;
 };
 

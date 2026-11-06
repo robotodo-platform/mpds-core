@@ -1,10 +1,9 @@
-#include "backend.hpp"
 #include "image.hpp"
+#include "../../utils/async_event.hpp"
 #include "mpds/codecs/av_codec.hpp"
 #include "mpds/codecs/gstreamer.hpp"
 #include "pipeline.hpp"
 #include <gst/app/gstappsink.h>
-#include <gst/app/gstappsrc.h>
 #include <gst/gst.h>
 #include <gst/pbutils/pbutils.h>
 #include <gst/video/video.h>
@@ -15,15 +14,26 @@
 #endif
 #include <atomic>
 #include <climits>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <deque>
+#include <exception>
+#include <functional>
+#include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <unordered_map>
+#include <thread>
+#include <type_traits>
 #include <unordered_set>
+#include <utility>
+#include <variant>
 
 namespace mpds::av::detail {
 Tensor GStreamerImage::tensor() const {
@@ -87,7 +97,6 @@ Tensor GStreamerImage::tensor() const {
 namespace mpds::av {
 using detail::GStreamerCaps;
 using detail::GStreamerElement;
-using detail::GStreamerInputMode;
 using detail::GStreamerImage;
 using detail::GStreamerPipeline;
 #ifdef MPDS_HAS_GSTREAMER_CUDA
@@ -137,6 +146,17 @@ std::string encoded_media_type(std::string_view codec) {
 void initialize() {
     static std::once_flag once;
     std::call_once(once, [] { gst_init(nullptr, nullptr); });
+}
+
+bool link_elements(GstElement* source, GstElement* sink) {
+    // Template-cap checks avoid expensive current-caps queries during pipeline
+    // construction; GStreamer negotiates the configured caps when data flows.
+    // Fall back to automatic pad selection if the named fast path cannot link.
+    constexpr auto checks = static_cast<GstPadLinkCheck>(
+        GST_PAD_LINK_CHECK_HIERARCHY | GST_PAD_LINK_CHECK_TEMPLATE_CAPS);
+    if (gst_element_link_pads_full(source, "src", sink, "sink", checks))
+        return true;
+    return gst_element_link(source, sink) != FALSE;
 }
 
 GstCaps* build_caps(const GStreamerCaps& spec) {
@@ -366,39 +386,6 @@ GstBuffer* wrap_image(const mpds::Image& image) {
     return pending.release();
 }
 
-// Hardware encoders can report an otherwise exact frame-grid DTS one
-// nanosecond below its nominal value. Preserve the caller's exact rational
-// clock instead of leaking GStreamer's rounded transport nanoseconds into
-// MP4, but never quantize arbitrary timestamps beyond a 2 ns tolerance.
-utils::Fraction restore_encoder_clock(utils::Fraction observed, utils::Fraction first_input,
-                                      std::pair<int, int> framerate) {
-    const auto [num, den] = framerate;
-    if (num <= 0 || den <= 0)
-        return observed;
-    try {
-        const auto delta = observed - first_input;
-        const auto scaled = static_cast<__int128_t>(delta.numerator()) * num;
-        const auto divisor = static_cast<__int128_t>(delta.denominator()) * den;
-        auto step = scaled / divisor;
-        if (scaled < 0 && scaled % divisor != 0)
-            --step;
-        for (const auto index : {step, step + 1}) {
-            const auto ticks = index * den;
-            if (ticks < INT64_MIN || ticks > INT64_MAX)
-                continue;
-            const auto candidate =
-                first_input + utils::Fraction(static_cast<std::int64_t>(ticks), num);
-            const auto error = observed - candidate;
-            if (error >= utils::Fraction::nanoseconds(-2) &&
-                error <= utils::Fraction::nanoseconds(2))
-                return candidate;
-        }
-    } catch (const std::overflow_error&) {
-        // A large or irregular timestamp is not a frame-grid candidate.
-    }
-    return observed;
-}
-
 std::optional<VideoDecoderConfig> output_config_from_caps(const GstCaps* caps,
                                                           std::string_view codec) {
     if (caps == nullptr || gst_caps_is_empty(caps))
@@ -450,9 +437,21 @@ std::optional<VideoDecoderConfig> output_config_from_caps(const GstCaps* caps,
 }
 } // namespace
 
-template <bool Encoding> class gstreamer_detail::Backend<Encoding>::Impl {
+namespace gstreamer_detail {
+namespace {
+
+struct EncoderInput {
+    VideoFrame frame;
+    VideoEncoderEncodeOptions options;
+};
+
+template <bool Encoding> class Pipeline {
+
   public:
-    Backend* owner;
+    using Input = std::conditional_t<Encoding, EncoderInput, Packet>;
+    using Output = std::conditional_t<Encoding, Packet, VideoFrame>;
+
+  private:
     GStreamerPipeline config;
     std::string encoder_codec;
     std::shared_ptr<GstCaps> input_caps;
@@ -460,7 +459,6 @@ template <bool Encoding> class gstreamer_detail::Backend<Encoding>::Impl {
     GstElement* pipeline = nullptr;
     GstElement* source = nullptr;
     GstElement* sink = nullptr;
-    bool sync_feed = config.input_mode == GStreamerInputMode::Direct;
     GstCaps* sync_caps = nullptr;
     bool sync_segment_needed = true;
     bool sync_stream_started = false;
@@ -479,15 +477,42 @@ template <bool Encoding> class gstreamer_detail::Backend<Encoding>::Impl {
         std::size_t pending = 0;
     };
 
-    std::unordered_map<GstClockTime, TimestampMapping> timestamp_remap;
+    std::map<GstClockTime, TimestampMapping> timestamp_remap;
     std::mutex key_request_mutex;
     std::unordered_set<GstClockTime> key_requests;
-    std::mutex description_mutex;
+    mutable std::mutex description_mutex;
     std::shared_ptr<GstCaps> negotiated_caps;
-    std::optional<VideoDecoderConfig> output_config;
+    std::optional<VideoDecoderConfig> output_config_;
+    std::shared_ptr<utils::AsyncEvent> activity_ =
+        std::make_shared<utils::AsyncEvent>();
 
-    Impl(Backend* o, GStreamerPipeline c, std::string codec)
-        : owner(o), config(std::move(c)), encoder_codec(std::move(codec)) {}
+  public:
+    Pipeline(GStreamerPipeline c, std::string codec)
+        : config(std::move(c)), encoder_codec(std::move(codec)) {
+        initialize();
+        start();
+    }
+
+    ~Pipeline() {
+        close();
+    }
+
+    std::uint64_t activity_version() const {
+        return activity_->version();
+    }
+
+    std::shared_ptr<utils::AsyncEvent> activity_event() const {
+        return activity_;
+    }
+
+    utils::Task<void> wait_for_activity(std::uint64_t observed,
+                                       const utils::Schedule& schedule) {
+        co_await activity_->wait(observed, schedule);
+    }
+
+    void wake() {
+        activity_->signal();
+    }
 
     void update_drop_before() {
         GstClockTime boundary = GST_CLOCK_TIME_NONE;
@@ -497,7 +522,7 @@ template <bool Encoding> class gstreamer_detail::Backend<Encoding>::Impl {
                 try {
                     boundary = to_gst(relative);
                 } catch (const std::overflow_error&) {
-                    // The codec session still enforces the exact rational
+                    // The codec runtime still enforces the exact rational
                     // threshold when it drains decoded frames.
                 }
             }
@@ -527,9 +552,9 @@ template <bool Encoding> class gstreamer_detail::Backend<Encoding>::Impl {
 
     void close() {
         if (pipeline) {
-            // The synchronous bus callback borrows Impl. Detach it before
+            // The synchronous bus callback borrows Pipeline. Detach it before
             // tearing down the graph so no streaming thread can signal a
-            // destroyed GStreamer session.
+            // destroyed GStreamer pipeline.
             auto* bus = gst_element_get_bus(pipeline);
             gst_bus_set_sync_handler(bus, nullptr, nullptr, nullptr);
             gst_object_unref(bus);
@@ -563,7 +588,7 @@ template <bool Encoding> class gstreamer_detail::Backend<Encoding>::Impl {
         }
         {
             std::lock_guard lock(description_mutex);
-            output_config.reset();
+            output_config_.reset();
             negotiated_caps.reset();
         }
     }
@@ -612,7 +637,7 @@ template <bool Encoding> class gstreamer_detail::Backend<Encoding>::Impl {
             [](GstBus*, GstMessage* message, gpointer context) -> GstBusSyncReply {
                 if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_ERROR ||
                     GST_MESSAGE_TYPE(message) == GST_MESSAGE_EOS) {
-                    static_cast<Impl*>(context)->owner->notify_activity();
+                    static_cast<Pipeline*>(context)->wake();
                 }
                 return GST_BUS_PASS;
             },
@@ -620,24 +645,19 @@ template <bool Encoding> class gstreamer_detail::Backend<Encoding>::Impl {
         gst_object_unref(bus);
 
         try {
-            source = gst_element_factory_make(sync_feed ? "identity" : "appsrc", nullptr);
+            source = gst_element_factory_make("identity", nullptr);
             sink = gst_element_factory_make("appsink", nullptr);
             if (!source || !sink)
-                throw std::runtime_error("GStreamer appsrc/appsink factory unavailable");
-            // Keep explicit references after the bin takes ownership. Neither
-            // appsrc nor appsink requires a name or lookup by name.
+                throw std::runtime_error("GStreamer identity/appsink factory unavailable");
+            // Retain references after GStreamer takes ownership of the elements.
             if (!gst_bin_add(GST_BIN(pipeline), source))
-                throw std::runtime_error("GStreamer appsrc insertion failed");
+                throw std::runtime_error("GStreamer identity insertion failed");
             gst_object_ref(source);
             if (!gst_bin_add(GST_BIN(pipeline), sink))
                 throw std::runtime_error("GStreamer appsink insertion failed");
             gst_object_ref(sink);
-            if (!sync_feed)
-                g_object_set(source, "format", GST_FORMAT_TIME, "is-live", FALSE, "block", FALSE,
-                             nullptr);
             g_object_set(sink, "sync", FALSE, nullptr);
-            if (sync_feed)
-                g_object_set(sink, "async", FALSE, "wait-on-eos", FALSE, nullptr);
+            g_object_set(sink, "async", FALSE, "wait-on-eos", FALSE, nullptr);
 
             GstElement* previous = source;
             auto insert = [&](GstElement* element) {
@@ -647,7 +667,7 @@ template <bool Encoding> class gstreamer_detail::Backend<Encoding>::Impl {
                     gst_object_unref(element);
                     throw std::runtime_error("GStreamer element insertion failed");
                 }
-                if (!gst_element_link(previous, element))
+                if (!link_elements(previous, element))
                     throw std::runtime_error("GStreamer element link failed");
                 previous = element;
             };
@@ -666,13 +686,26 @@ template <bool Encoding> class gstreamer_detail::Backend<Encoding>::Impl {
                 gst_caps_unref(caps);
                 insert(filter);
             };
+            if constexpr (Encoding) {
+                // GStreamer schedules encoder work independently of the caller,
+                // without a second input transport or MPDS-managed worker.
+                auto* queue = gst_element_factory_make("queue", nullptr);
+                if (!queue)
+                    throw std::runtime_error("GStreamer queue factory unavailable");
+                g_object_set(queue, "max-size-buffers", 4,
+                             "max-size-bytes", 0,
+                             "max-size-time", static_cast<guint64>(0), nullptr);
+                insert(queue);
+            }
             for (const auto& spec : config.elements) {
                 auto* element = gst_element_factory_make(spec.factory.c_str(), nullptr);
                 if (!element)
                     throw std::runtime_error("GStreamer factory unavailable: " + spec.factory);
-                if (!Encoding && sync_feed && spec.factory == "videoconvert") {
+                if (!Encoding && spec.factory == "videoconvert") {
                     // Decode pre-roll for reference frames, but don't convert
                     // pixels that the caller's output threshold will discard.
+                    // This probe is mode-independent and runs in the thread
+                    // pushing buffers through this pad.
                     auto* pad = gst_element_get_static_pad(element, "sink");
                     if (!pad) {
                         gst_object_unref(element);
@@ -681,7 +714,7 @@ template <bool Encoding> class gstreamer_detail::Backend<Encoding>::Impl {
                     const auto probe = gst_pad_add_probe(
                         pad, GST_PAD_PROBE_TYPE_BUFFER,
                         [](GstPad*, GstPadProbeInfo* info, gpointer data) -> GstPadProbeReturn {
-                            auto* self = static_cast<Impl*>(data);
+                            auto* self = static_cast<Pipeline*>(data);
                             const auto* buffer = GST_PAD_PROBE_INFO_BUFFER(info);
                             const auto boundary =
                                 self->drop_before.load(std::memory_order_relaxed);
@@ -713,24 +746,20 @@ template <bool Encoding> class gstreamer_detail::Backend<Encoding>::Impl {
                 gst_app_sink_set_caps(GST_APP_SINK(sink), output_caps);
                 gst_caps_unref(output_caps);
             }
-            if (!gst_element_link(previous, sink))
+            if (!link_elements(previous, sink))
                 throw std::runtime_error("GStreamer appsink link failed");
             input_caps = std::shared_ptr<GstCaps>(build_caps(config.input_caps), gst_caps_unref);
             auto* caps = input_caps.get();
-            if (sync_feed)
-                sync_caps = gst_caps_ref(caps);
-            else
-                gst_app_src_set_caps(GST_APP_SRC(source), caps);
+            sync_caps = gst_caps_ref(caps);
             if (std::strcmp(gst_structure_get_name(gst_caps_get_structure(caps, 0)),
                             "video/x-raw") == 0) {
-                // Upstream force-key-unit events overtake queued appsrc input.
-                // Deliver the request as a downstream event immediately before
-                // the target buffer in the *same streaming thread*.
+                // Deliver the force-key-unit event immediately before its target
+                // buffer on the shared input pad.
                 auto* pad = gst_element_get_static_pad(source, "src");
                 gst_pad_add_probe(
                     pad, GST_PAD_PROBE_TYPE_BUFFER,
                     [](GstPad* src, GstPadProbeInfo* info, gpointer data) {
-                        auto* self = static_cast<Impl*>(data);
+                        auto* self = static_cast<Pipeline*>(data);
                         auto* buffer = GST_PAD_PROBE_INFO_BUFFER(info);
                         const auto timestamp = GST_BUFFER_PTS(buffer);
                         bool requested;
@@ -752,11 +781,11 @@ template <bool Encoding> class gstreamer_detail::Backend<Encoding>::Impl {
             gst_app_sink_set_drop(GST_APP_SINK(sink), FALSE);
             GstAppSinkCallbacks callbacks{};
             callbacks.new_sample = [](GstAppSink*, gpointer data) -> GstFlowReturn {
-                static_cast<Impl*>(data)->owner->notify_activity();
+                static_cast<Pipeline*>(data)->wake();
                 return GST_FLOW_OK;
             };
             callbacks.eos = [](GstAppSink*, gpointer data) {
-                static_cast<Impl*>(data)->owner->notify_activity();
+                static_cast<Pipeline*>(data)->wake();
             };
             gst_app_sink_set_callbacks(GST_APP_SINK(sink), &callbacks, this, nullptr);
             if (config.cuda_context) {
@@ -775,22 +804,9 @@ template <bool Encoding> class gstreamer_detail::Backend<Encoding>::Impl {
             throw;
         }
     }
-};
-
-template <bool Encoding>
-gstreamer_detail::Backend<Encoding>::Backend(GStreamerPipeline config, std::string encoder_codec)
-    : impl_(std::make_unique<Impl>(this, std::move(config), std::move(encoder_codec))) {
-    initialize();
-    impl_->start();
-}
-
-template <bool Encoding> gstreamer_detail::Backend<Encoding>::~Backend() {
-    impl_->close();
-}
-
-template <bool Encoding> void gstreamer_detail::Backend<Encoding>::submit(Input input) {
-    impl_->check_bus();
-    if (impl_->finishing)
+void submit(Input input) {
+    check_bus();
+    if (finishing)
         throw std::logic_error("submit after finish");
 
     const mpds::Image* image = nullptr;
@@ -808,7 +824,7 @@ template <bool Encoding> void gstreamer_detail::Backend<Encoding>::submit(Input 
         // Validate the image's pixel layout. GStreamer handles the memory
         // domain from the native sample caps when it receives the sample.
         const char* expected_format = gst_pixel_format_name(image->pixel_format());
-        auto* caps = impl_->input_caps.get();
+        auto* caps = input_caps.get();
         if (auto* native = detail::native_image_sample(*image)) {
             auto* source_caps = gst_sample_get_caps(native);
             if (!source_caps || !gst_caps_is_fixed(source_caps))
@@ -840,8 +856,8 @@ template <bool Encoding> void gstreamer_detail::Backend<Encoding>::submit(Input 
         keyframe = input.type == PacketType::Key;
     }
 
-    auto shift = impl_->input_shift;
-    if (!impl_->first_input_pts) {
+    auto shift = input_shift;
+    if (!first_input_pts) {
         const auto earliest =
             decode_timestamp && *decode_timestamp < timestamp ? *decode_timestamp : timestamp;
         if (earliest < utils::Fraction{})
@@ -853,8 +869,8 @@ template <bool Encoding> void gstreamer_detail::Backend<Encoding>::submit(Input 
     const auto dts =
         to_gst(decode_timestamp ? std::optional(*decode_timestamp + shift) : std::nullopt);
     const auto gst_duration = to_gst(duration);
-    const auto [it, inserted] = impl_->timestamp_remap.try_emplace(
-        pts, typename Impl::TimestampMapping{timestamp + shift, 0});
+    const auto [it, inserted] = timestamp_remap.try_emplace(
+        pts, TimestampMapping{timestamp + shift, 0});
     if (!inserted && it->second.exact != timestamp + shift)
         throw std::invalid_argument("distinct presentation times collide on GstClockTime");
     ++it->second.pending;
@@ -872,16 +888,16 @@ template <bool Encoding> void gstreamer_detail::Backend<Encoding>::submit(Input 
         if (!keyframe)
             GST_BUFFER_FLAG_SET(buffer, GST_BUFFER_FLAG_DELTA_UNIT);
     }
-    const bool first_input = !impl_->first_input_pts;
+    const bool first_input = !first_input_pts;
     if (first_input) {
-        impl_->first_input_pts = timestamp;
-        impl_->input_shift = shift;
-        impl_->update_drop_before();
+        first_input_pts = timestamp;
+        input_shift = shift;
+        update_drop_before();
     }
     if constexpr (Encoding) {
         if (keyframe && !first_input) {
-            std::lock_guard lock(impl_->key_request_mutex);
-            impl_->key_requests.insert(pts);
+            std::lock_guard lock(key_request_mutex);
+            key_requests.insert(pts);
         }
     }
     GstFlowReturn status;
@@ -890,62 +906,50 @@ template <bool Encoding> void gstreamer_detail::Backend<Encoding>::submit(Input 
         if (auto* native = detail::native_image_sample(*image))
             frame_caps.reset(gst_caps_ref(gst_sample_get_caps(native)), gst_caps_unref);
         else
-            frame_caps = impl_->input_caps;
+            frame_caps = input_caps;
     }
-    if (impl_->sync_feed) {
-        GstPad* pad = gst_element_get_static_pad(impl_->source, "src");
-        try {
-            if constexpr (Encoding) {
-                if (!gst_caps_is_equal(impl_->sync_caps, frame_caps.get())) {
-                    gst_caps_unref(impl_->sync_caps);
-                    impl_->sync_caps = gst_caps_ref(frame_caps.get());
-                    impl_->sync_caps_dirty = true;
-                }
+    auto* pad = gst_element_get_static_pad(source, "src");
+    try {
+        if constexpr (Encoding) {
+            // Native Image caps travel through the same pad as frame data.
+            if (!gst_caps_is_equal(sync_caps, frame_caps.get())) {
+                gst_caps_unref(sync_caps);
+                sync_caps = gst_caps_ref(frame_caps.get());
+                sync_caps_dirty = true;
             }
-            impl_->send_direct_events(pad);
-        } catch (...) {
-            gst_object_unref(pad);
-            throw;
         }
-        status = gst_pad_push(pad, pending.release());
+        send_direct_events(pad);
+    } catch (...) {
         gst_object_unref(pad);
-    } else if constexpr (Encoding) {
-        // GStreamer owns memory-domain renegotiation. The source sample
-        // carries the actual caps; no separate MPDS memory-mode setting.
-        auto* sample = gst_sample_new(pending.get(), frame_caps.get(), nullptr, nullptr);
-        if (!sample)
-            throw std::bad_alloc();
-        status = gst_app_src_push_sample(GST_APP_SRC(impl_->source), sample);
-        gst_sample_unref(sample);
-    } else {
-        status = gst_app_src_push_buffer(GST_APP_SRC(impl_->source), pending.release());
+        throw;
     }
-    if (status != GST_FLOW_OK)
+    status = gst_pad_push(pad, pending.release());
+    gst_object_unref(pad);
+    if (status != GST_FLOW_OK) {
+        check_bus();
         throw std::runtime_error(std::string("GStreamer push failed: ") +
                                  gst_flow_get_name(status));
+    }
 }
 
-template <bool Encoding>
-std::optional<typename gstreamer_detail::Backend<Encoding>::Output>
-gstreamer_detail::Backend<Encoding>::drain() {
+std::optional<Output>
+drain() {
     return drain_filtered(std::nullopt);
 }
 
-template <bool Encoding>
-std::optional<typename gstreamer_detail::Backend<Encoding>::Output>
-gstreamer_detail::Backend<Encoding>::drain_at_or_after(utils::Fraction min_pts) {
+std::optional<Output>
+drain_at_or_after(utils::Fraction min_pts) {
     return drain_filtered(min_pts);
 }
 
-template <bool Encoding>
-std::optional<typename gstreamer_detail::Backend<Encoding>::Output>
-gstreamer_detail::Backend<Encoding>::drain_filtered(std::optional<utils::Fraction> min_pts) {
-    impl_->check_bus();
+std::optional<Output>
+drain_filtered(std::optional<utils::Fraction> min_pts) {
+    check_bus();
     while (true) {
         // Avoid blocking the serial codec dispatcher on GStreamer output.
-        auto* pulled = gst_app_sink_try_pull_sample(GST_APP_SINK(impl_->sink), 0);
+        auto* pulled = gst_app_sink_try_pull_sample(GST_APP_SINK(sink), 0);
         if (!pulled) {
-            impl_->check_bus();
+            check_bus();
             return std::nullopt;
         }
         std::unique_ptr<GstSample, decltype(&gst_sample_unref)> sample(pulled, &gst_sample_unref);
@@ -953,10 +957,10 @@ gstreamer_detail::Backend<Encoding>::drain_filtered(std::optional<utils::Fractio
             auto* caps = gst_sample_get_caps(sample.get());
             if (!caps)
                 throw std::runtime_error("GStreamer encoded sample has no negotiated caps");
-            std::lock_guard lock(impl_->description_mutex);
-            if (!impl_->negotiated_caps || !gst_caps_is_equal(impl_->negotiated_caps.get(), caps)) {
-                impl_->output_config = output_config_from_caps(caps, impl_->encoder_codec);
-                impl_->negotiated_caps = std::shared_ptr<GstCaps>(gst_caps_ref(caps), gst_caps_unref);
+            std::lock_guard lock(description_mutex);
+            if (!negotiated_caps || !gst_caps_is_equal(negotiated_caps.get(), caps)) {
+                output_config_ = output_config_from_caps(caps, encoder_codec);
+                negotiated_caps = std::shared_ptr<GstCaps>(gst_caps_ref(caps), gst_caps_unref);
             }
         }
         auto* buffer = gst_sample_get_buffer(sample.get());
@@ -965,33 +969,53 @@ gstreamer_detail::Backend<Encoding>::drain_filtered(std::optional<utils::Fractio
             throw std::runtime_error("GStreamer output has no presentation timestamp");
         auto dts = from_gst(GST_BUFFER_DTS(buffer));
         auto duration = from_gst(GST_BUFFER_DURATION(buffer));
-        if (!impl_->output_shift) {
+        if (!output_shift) {
             // Encoder clocks may be shifted to accommodate reordered DTS.
-            impl_->output_shift = Encoding ? *pts - *impl_->first_input_pts : impl_->input_shift;
+            output_shift = Encoding ? *pts - *first_input_pts : input_shift;
         }
-        *pts = *pts - *impl_->output_shift;
+        *pts = *pts - *output_shift;
         // Encoders can shift the transport PTS by hours to make room for
         // reordered DTS. Match after undoing that shift, not by raw GstClockTime.
         const auto transport_pts =
-            Encoding ? to_gst(*pts + impl_->input_shift) : GST_BUFFER_PTS(buffer);
-        const auto it = impl_->timestamp_remap.find(transport_pts);
-        if (it != impl_->timestamp_remap.end()) {
-            *pts = it->second.exact - (Encoding ? impl_->input_shift : *impl_->output_shift);
-            if (--it->second.pending == 0)
-                impl_->timestamp_remap.erase(it);
+            Encoding ? to_gst(*pts + input_shift) : GST_BUFFER_PTS(buffer);
+        auto mapping = timestamp_remap.find(transport_pts);
+        if constexpr (Encoding) {
+            if (mapping == timestamp_remap.end()) {
+                const auto next = timestamp_remap.lower_bound(transport_pts);
+                auto nearest = next;
+                if (next != timestamp_remap.begin()) {
+                    const auto previous = std::prev(next);
+                    if (next == timestamp_remap.end() ||
+                        transport_pts - previous->first <= next->first - transport_pts)
+                        nearest = previous;
+                }
+                if (nearest != timestamp_remap.end()) {
+                    const auto distance = transport_pts > nearest->first
+                                              ? transport_pts - nearest->first
+                                              : nearest->first - transport_pts;
+                    if (distance <= 2)
+                        mapping = nearest;
+                }
+            }
         }
         if (dts)
-            *dts = *dts - *impl_->output_shift;
-        if constexpr (Encoding) {
-            int numerator = 0, denominator = 0;
-            if (impl_->first_input_pts &&
-                gst_structure_get_fraction(gst_caps_get_structure(impl_->input_caps.get(), 0),
-                                           "framerate", &numerator, &denominator)) {
-                const auto frame_rate = std::pair{numerator, denominator};
-                *pts = restore_encoder_clock(*pts, *impl_->first_input_pts, frame_rate);
-                if (dts)
-                    *dts = restore_encoder_clock(*dts, *impl_->first_input_pts, frame_rate);
+            *dts = *dts - *output_shift;
+        if (mapping != timestamp_remap.end()) {
+            const auto exact = mapping->second.exact -
+                               (Encoding ? input_shift : *output_shift);
+            if constexpr (Encoding) {
+                if (dts && *dts + input_shift >= utils::Fraction{}) {
+                    const auto transport_dts = to_gst(*dts + input_shift);
+                    const auto distance = transport_dts > mapping->first
+                                              ? transport_dts - mapping->first
+                                              : mapping->first - transport_dts;
+                    if (distance <= 2)
+                        *dts = exact;
+                }
             }
+            *pts = exact;
+            if (--mapping->second.pending == 0)
+                timestamp_remap.erase(mapping);
         }
         // Discard preroll before materializing any pixel payload.
         if (min_pts && *pts < *min_pts)
@@ -1023,151 +1047,829 @@ gstreamer_detail::Backend<Encoding>::drain_filtered(std::optional<utils::Fractio
     }
 }
 
-template <bool Encoding>
 
-void gstreamer_detail::Backend<Encoding>::finish() {
-    impl_->check_bus();
-    if (!impl_->finishing) {
-        if (impl_->sync_feed) {
-            auto* pad = gst_element_get_static_pad(impl_->source, "src");
-            bool ok = false;
-            try {
-                impl_->send_direct_events(pad);
-                ok = gst_pad_push_event(pad, gst_event_new_eos());
-            } catch (...) {
-                gst_object_unref(pad);
-                throw;
-            }
+void finish() {
+    check_bus();
+    if (!finishing) {
+        auto* pad = gst_element_get_static_pad(source, "src");
+        bool ok = false;
+        try {
+            send_direct_events(pad);
+            ok = gst_pad_push_event(pad, gst_event_new_eos());
+        } catch (...) {
             gst_object_unref(pad);
-            if (!ok)
-                throw std::runtime_error("GStreamer synchronous EOS failed");
-        } else if (gst_app_src_end_of_stream(GST_APP_SRC(impl_->source)) != GST_FLOW_OK) {
-            throw std::runtime_error("GStreamer EOS failed");
+            throw;
         }
-        impl_->finishing = true;
+        gst_object_unref(pad);
+        if (!ok)
+            throw std::runtime_error("GStreamer EOS failed");
+        finishing = true;
     }
 }
 
-template <bool Encoding>
 
-bool gstreamer_detail::Backend<Encoding>::drained() const {
-    impl_->check_bus();
-    return impl_->finishing && gst_app_sink_is_eos(GST_APP_SINK(impl_->sink));
+bool drained() {
+    check_bus();
+    return finishing && gst_app_sink_is_eos(GST_APP_SINK(sink));
 }
 
-template <bool Encoding>
 
-bool gstreamer_detail::Backend<Encoding>::rewind() {
-    if (!impl_->image_output || impl_->bus_error)
+bool rewind() {
+    if (!image_output || bus_error)
         return false;
-    impl_->check_bus();
-    auto* pad = gst_element_get_static_pad(impl_->source, "src");
+    check_bus();
+    auto* pad = gst_element_get_static_pad(source, "src");
     if (!pad)
         throw std::runtime_error("GStreamer decoder source pad unavailable");
-    // For appsrc, the flush must enter through the element: it resets the
-    // source's EOS latch as well as flushing downstream decoder state.
-    // Pushing only on its src pad leaves push_buffer() returning GST_FLOW_EOS.
-    const bool started = impl_->sync_feed
-                             ? gst_pad_push_event(pad, gst_event_new_flush_start())
-                             : gst_element_send_event(impl_->source, gst_event_new_flush_start());
-    const bool stopped =
-        started &&
-        (impl_->sync_feed ? gst_pad_push_event(pad, gst_event_new_flush_stop(TRUE))
-                          : gst_element_send_event(impl_->source, gst_event_new_flush_stop(TRUE)));
+    const bool started = gst_pad_push_event(pad, gst_event_new_flush_start());
+    const bool stopped = started && gst_pad_push_event(pad, gst_event_new_flush_stop(TRUE));
     gst_object_unref(pad);
     if (!stopped)
         throw std::runtime_error("GStreamer decoder flush failed");
 
-    // Clear the decoder DPB and queued samples without destroying the graph.
-    // Direct mode must send a fresh segment; appsrc handles this itself.
-    impl_->sync_segment_needed = true;
-    impl_->finishing = false;
-    impl_->eos = false;
-    impl_->first_input_pts.reset();
-    impl_->input_shift = {};
-    impl_->output_shift.reset();
-    impl_->timestamp_remap.clear();
+    // Clear decoder state and start a fresh segment without destroying the graph.
+    sync_segment_needed = true;
+    finishing = false;
+    eos = false;
+    first_input_pts.reset();
+    input_shift = {};
+    output_shift.reset();
+    timestamp_remap.clear();
     {
-        std::lock_guard lock(impl_->key_request_mutex);
-        impl_->key_requests.clear();
+        std::lock_guard lock(key_request_mutex);
+        key_requests.clear();
     }
     return true;
 }
 
-template <bool Encoding>
 
-std::optional<VideoDecoderConfig> gstreamer_detail::Backend<Encoding>::output_config() const {
-    std::lock_guard lock(impl_->description_mutex);
-    return impl_->output_config;
+std::optional<VideoDecoderConfig> output_config() const {
+    std::lock_guard lock(description_mutex);
+    return output_config_;
 }
 
-template <bool Encoding>
 
-void gstreamer_detail::Backend<Encoding>::configure_input(const VideoDecoderConfig& source) {
-    auto* caps = gst_caps_copy(impl_->input_caps.get());
+void configure_input(const VideoDecoderConfig& source_config) {
+    auto* caps = gst_caps_copy(input_caps.get());
     const auto* structure = gst_caps_get_structure(caps, 0);
     const auto* media = gst_structure_get_name(structure);
     const auto* format = gst_structure_get_string(structure, "stream-format");
-    bool compatible = encoded_media_type(source.codec_id) == media;
-    if (compatible && (is_codec(source.codec_id, "avc1.") || is_codec(source.codec_id, "avc3."))) {
+    bool compatible = encoded_media_type(source_config.codec_id) == media;
+    if (compatible && (is_codec(source_config.codec_id, "avc1.") || is_codec(source_config.codec_id, "avc3."))) {
         const bool byte_stream = g_strcmp0(format, "byte-stream") == 0;
-        const auto* expected = is_codec(source.codec_id, "avc3.") ? "avc3" : "avc";
-        compatible = source.codec_privdata.empty()
+        const auto* expected = is_codec(source_config.codec_id, "avc3.") ? "avc3" : "avc";
+        compatible = source_config.codec_privdata.empty()
                          ? byte_stream
                          : (!byte_stream && (!format || g_strcmp0(format, expected) == 0));
     } else if (compatible &&
-               (is_codec(source.codec_id, "hvc1.") || is_codec(source.codec_id, "hev1."))) {
+               (is_codec(source_config.codec_id, "hvc1.") || is_codec(source_config.codec_id, "hev1."))) {
         const bool byte_stream = g_strcmp0(format, "byte-stream") == 0;
-        const auto* expected = is_codec(source.codec_id, "hev1.") ? "hev1" : "hvc1";
-        compatible = source.codec_privdata.empty()
+        const auto* expected = is_codec(source_config.codec_id, "hev1.") ? "hev1" : "hvc1";
+        compatible = source_config.codec_privdata.empty()
                          ? byte_stream
                          : (!byte_stream && (!format || g_strcmp0(format, expected) == 0));
-    } else if (compatible && is_codec(source.codec_id, "av01.")) {
+    } else if (compatible && is_codec(source_config.codec_id, "av01.")) {
         compatible = format && g_strcmp0(format, "obu-stream") == 0;
     }
     if (!compatible) {
         gst_caps_unref(caps);
         throw std::invalid_argument("GStreamer input codec mismatch");
     }
-    if (!source.codec_privdata.empty() &&
-        (is_codec(source.codec_id, "avc1.") || is_codec(source.codec_id, "avc3.") ||
-         is_codec(source.codec_id, "hvc1.") || is_codec(source.codec_id, "hev1.") ||
-         is_codec(source.codec_id, "av01."))) {
-        auto* bytes = gst_buffer_new_allocate(nullptr, source.codec_privdata.size(), nullptr);
+    if (!source_config.codec_privdata.empty() &&
+        (is_codec(source_config.codec_id, "avc1.") || is_codec(source_config.codec_id, "avc3.") ||
+         is_codec(source_config.codec_id, "hvc1.") || is_codec(source_config.codec_id, "hev1.") ||
+         is_codec(source_config.codec_id, "av01."))) {
+        auto* bytes = gst_buffer_new_allocate(nullptr, source_config.codec_privdata.size(), nullptr);
         if (bytes == nullptr) {
             gst_caps_unref(caps);
             throw std::bad_alloc();
         }
-        gst_buffer_fill(bytes, 0, source.codec_privdata.data(), source.codec_privdata.size());
+        gst_buffer_fill(bytes, 0, source_config.codec_privdata.data(), source_config.codec_privdata.size());
         gst_caps_set_simple(caps, "codec_data", GST_TYPE_BUFFER, bytes, nullptr);
         gst_buffer_unref(bytes);
     }
-    if (impl_->sync_feed) {
-        if (!impl_->sync_caps || !gst_caps_is_equal(impl_->sync_caps, caps)) {
-            if (impl_->sync_caps)
-                gst_caps_unref(impl_->sync_caps);
-            impl_->sync_caps = gst_caps_ref(caps);
-            impl_->sync_caps_dirty = true;
-        }
-    } else {
-        gst_app_src_set_caps(GST_APP_SRC(impl_->source), caps);
+    if (!sync_caps || !gst_caps_is_equal(sync_caps, caps)) {
+        if (sync_caps)
+            gst_caps_unref(sync_caps);
+        sync_caps = gst_caps_ref(caps);
+        sync_caps_dirty = true;
     }
     gst_caps_unref(caps);
 }
 
-template <bool Encoding>
-void gstreamer_detail::Backend<Encoding>::set_output_timestamp_threshold(
+void set_output_timestamp_threshold(
     std::optional<utils::Fraction> timestamp) {
     if constexpr (!Encoding) {
-        impl_->output_threshold = std::move(timestamp);
-        impl_->update_drop_before();
+        output_threshold = std::move(timestamp);
+        update_drop_before();
     }
 }
+};
 
-// Session methods live in this translation unit, while the command scheduler
-// consumes the concrete types from session.cpp.
-template class gstreamer_detail::Backend<false>;
-template class gstreamer_detail::Backend<true>;
+
+std::exception_ptr aborted() {
+    return std::make_exception_ptr(std::runtime_error("codec operation aborted"));
+}
+
+template <class Input, class Output>
+using PipelineType = Pipeline<std::is_same_v<Input, EncoderInput>>;
+
+class Flush {
+  public:
+    std::shared_ptr<utils::AsyncEvent> changed = std::make_shared<utils::AsyncEvent>();
+    bool done = false;
+    std::exception_ptr error;
+};
+
+template <class Input, class Output> struct Reconfigure {
+    std::function<std::unique_ptr<PipelineType<Input, Output>>()> create;
+    std::optional<VideoDecoderConfig> decoder;
+    std::optional<VideoEncoderConfig> encoder;
+};
+
+template <class Input, class Output>
+class Codec : public std::enable_shared_from_this<Codec<Input, Output>> {
+  public:
+    using Pipeline = PipelineType<Input, Output>;
+
+    struct Received {
+        Output buffer;
+        std::optional<VideoDecoderConfig> parameters;
+        std::shared_ptr<const VideoEncoderConfig> requested;
+        std::size_t generation = 0;
+    };
+
+    using Change = Reconfigure<Input, Output>;
+
+    explicit Codec(utils::Schedule schedule) : schedule_(std::move(schedule)) {
+        if (!schedule_)
+            throw std::invalid_argument("codec requires an async schedule");
+
+        const auto caller = std::this_thread::get_id();
+        auto dispatching = std::make_shared<std::atomic<bool>>(true);
+        try {
+            schedule_([dispatching, caller] {
+                if (dispatching->load() && std::this_thread::get_id() == caller)
+                    throw std::invalid_argument("codec schedule must dispatch asynchronously");
+            });
+        } catch (...) {
+            dispatching->store(false);
+            throw;
+        }
+        dispatching->store(false);
+    }
+
+    ~Codec() {
+        close();
+    }
+
+    CodecState state() const noexcept {
+        std::lock_guard lock(mutex_);
+        return state_;
+    }
+
+    std::size_t queue_size() const noexcept {
+        std::lock_guard lock(mutex_);
+        return queued_inputs_;
+    }
+
+    void configure(std::function<std::unique_ptr<Pipeline>()> factory,
+                   std::optional<VideoDecoderConfig> source = {},
+                   std::optional<VideoEncoderConfig> requested = {}) {
+        if (state() == CodecState::Closed)
+            throw std::logic_error("codec is closed");
+
+        reset();
+
+        // A rewound decoder can only be reused with the same codec headers.
+        // A different codec or codec_data requires a newly negotiated graph.
+        const bool compatible = spare_ && source && spare_source_ && *spare_source_ == *source;
+        if (!compatible)
+            spare_.reset();
+
+        auto pipeline = compatible ? std::move(spare_) : factory();
+        spare_.reset();
+        spare_source_.reset();
+        if (source)
+            pipeline->configure_input(*source);
+
+        auto restart = [factory = std::move(factory), source]() {
+            auto pipeline = factory();
+            if (source)
+                pipeline->configure_input(*source);
+            return pipeline;
+        };
+
+        {
+            std::lock_guard lock(mutex_);
+            pipeline_ = std::move(pipeline);
+            source_ = std::move(source);
+            restart_ = std::move(restart);
+            requested_ = requested
+                             ? std::make_shared<VideoEncoderConfig>(std::move(*requested))
+                             : nullptr;
+            generation_ = 0;
+            queued_inputs_ = 0;
+            threshold_.reset();
+            needs_key_ = true;
+            idle_ = false;
+            error_ = {};
+            state_ = CodecState::Configured;
+        }
+
+        if constexpr (std::is_same_v<Input, EncoderInput>)
+            start_pump();
+    }
+
+    void reconfigure(std::function<std::unique_ptr<Pipeline>()> factory,
+                     std::optional<VideoDecoderConfig> source = {},
+                     std::optional<VideoEncoderConfig> requested = {}) {
+        bool start = false;
+        {
+            std::lock_guard lock(mutex_);
+            check();
+            // Ordered reconfiguration still needs the existing drain barrier.
+            start = !task_;
+            if (start)
+                prepare_pump();
+            commands_.emplace_back(
+                Change{std::move(factory), std::move(source), std::move(requested)});
+            idle_ = false;
+            if constexpr (std::is_same_v<Input, Packet>)
+                needs_key_ = true;
+            pipeline_->wake();
+        }
+        if (start)
+            task_->start();
+    }
+
+    void send(Input input) {
+        std::lock_guard lock(mutex_);
+        check();
+        if constexpr (std::is_same_v<Input, Packet>) {
+            if (needs_key_ && input.type != PacketType::Key)
+                throw std::invalid_argument("decoder requires a key chunk after configure/flush");
+        }
+        idle_ = false;
+        if (!task_) {
+            // Normal decoder reads submit synchronously to gst_pad_push().
+            try {
+                pipeline_->submit(std::move(input));
+            } catch (...) {
+                auto failure = std::current_exception();
+                abort(CodecState::Closed, failure);
+                std::rethrow_exception(failure);
+            }
+        } else {
+            commands_.emplace_back(std::move(input));
+            ++queued_inputs_;
+            pipeline_->wake();
+        }
+        if constexpr (std::is_same_v<Input, Packet>)
+            needs_key_ = false;
+    }
+
+    std::optional<Received> try_receive() {
+        std::lock_guard lock(mutex_);
+        check();
+        if (!outputs_.empty()) {
+            auto output = std::move(outputs_.front());
+            outputs_.pop_front();
+            return output;
+        }
+        if (!task_) {
+            try {
+                auto output = threshold_ ? pipeline_->drain_at_or_after(*threshold_)
+                                         : pipeline_->drain();
+                if (output)
+                    return Received{std::move(*output), pipeline_->output_config(), requested_,
+                                    generation_};
+            } catch (...) {
+                auto failure = std::current_exception();
+                abort(CodecState::Closed, failure);
+                std::rethrow_exception(failure);
+            }
+        }
+        return std::nullopt;
+    }
+
+    utils::Task<void> wait_for_output() {
+        auto self = this->shared_from_this();
+        if (!task_) {
+            co_await wait_direct_output(std::move(self));
+            co_return;
+        }
+        const auto observed = self->changed_->version();
+        bool idle;
+        {
+            std::lock_guard lock(self->mutex_);
+            self->check();
+            if (!self->outputs_.empty())
+                co_return;
+            idle = self->idle_;
+        }
+
+        // A completed flush may have signalled before its waiter resumed.
+        // Yield once so that pending flush continuations cannot be starved.
+        if (idle)
+            co_await utils::schedule_on(self->schedule_);
+        else
+            co_await self->changed_->wait(observed, self->schedule_);
+
+        std::lock_guard lock(self->mutex_);
+        self->check();
+    }
+
+    utils::Task<void> flush() {
+        std::shared_ptr<Flush> ticket;
+        bool start = false;
+        {
+            std::lock_guard lock(mutex_);
+            check();
+            ticket = std::make_shared<Flush>();
+            start = !task_;
+            if (start)
+                prepare_pump();
+            commands_.emplace_back(ticket);
+            idle_ = false;
+            needs_key_ = true;
+            pipeline_->wake();
+        }
+        if (start)
+            task_->start();
+        return wait_flush(this->shared_from_this(), std::move(ticket));
+    }
+
+    void threshold(std::optional<utils::Fraction> timestamp) {
+        if (timestamp)
+            (void)timestamp->numerator();
+
+        std::lock_guard lock(mutex_);
+        check();
+        threshold_ = timestamp;
+        if constexpr (std::is_same_v<Input, Packet>)
+            pipeline_->set_output_timestamp_threshold(timestamp);
+        pipeline_->wake();
+    }
+
+    void reset() {
+        if (state() == CodecState::Closed)
+            throw std::logic_error("codec is closed");
+        discard(CodecState::Unconfigured);
+    }
+
+    void close() noexcept {
+        discard(CodecState::Closed);
+    }
+
+  private:
+    void prepare_pump() {
+        task_ = std::make_unique<utils::Task<void>>(pump(this->shared_from_this()));
+    }
+
+    void start_pump() {
+        prepare_pump();
+        task_->start();
+    }
+
+    static utils::Task<void> wait_direct_output(std::shared_ptr<Codec> codec) {
+        std::shared_ptr<utils::AsyncEvent> activity;
+        std::uint64_t observed;
+        {
+            std::lock_guard lock(codec->mutex_);
+            codec->check();
+            activity = codec->pipeline_->activity_event();
+            observed = activity->version();
+            try {
+                auto output = codec->threshold_
+                                  ? codec->pipeline_->drain_at_or_after(*codec->threshold_)
+                                  : codec->pipeline_->drain();
+                if (output) {
+                    codec->deliver(std::move(*output), codec->pipeline_->output_config());
+                    co_return;
+                }
+            } catch (...) {
+                auto failure = std::current_exception();
+                codec->abort(CodecState::Closed, failure);
+                std::rethrow_exception(failure);
+            }
+        }
+        co_await activity->wait(observed, codec->schedule_);
+        std::lock_guard lock(codec->mutex_);
+        codec->check();
+        // Surface asynchronous bus errors, even if no sample arrived.
+        try {
+            codec->pipeline_->check_bus();
+        } catch (...) {
+            auto failure = std::current_exception();
+            codec->abort(CodecState::Closed, failure);
+            std::rethrow_exception(failure);
+        }
+    }
+
+    void check() const {
+        if (error_)
+            std::rethrow_exception(error_);
+        if (state_ != CodecState::Configured)
+            throw std::logic_error("codec is not configured");
+    }
+
+    void complete(const std::shared_ptr<Flush>& ticket, std::exception_ptr failure = {}) {
+        ticket->error = failure;
+        ticket->done = true;
+        ticket->changed->signal();
+    }
+
+    void abort(CodecState next, std::exception_ptr failure) {
+        state_ = next;
+        error_ = failure;
+        if (pipeline_)
+            pipeline_->wake();
+        if (flushing_)
+            complete(std::exchange(flushing_, {}), failure);
+        for (auto& command : commands_)
+            if (auto* ticket = std::get_if<std::shared_ptr<Flush>>(&command))
+                complete(*ticket, failure);
+        commands_.clear();
+        reconfiguring_.reset();
+        outputs_.clear();
+        queued_inputs_ = 0;
+        pipeline_.reset();
+        changed_->signal();
+    }
+
+    void deliver(Output output, std::optional<VideoDecoderConfig> parameters) {
+        if constexpr (std::is_same_v<Input, EncoderInput>) {
+            if (!parameters)
+                throw std::runtime_error("GStreamer encoder output omitted codec configuration");
+            if (requested_ && !requested_->codec_id.empty() &&
+                parameters->codec_id != requested_->codec_id)
+                throw std::runtime_error("GStreamer encoder did not satisfy requested codec " +
+                                         requested_->codec_id + "; produced " + parameters->codec_id);
+        }
+
+        if (!threshold_ || output.timestamp >= *threshold_) {
+            outputs_.push_back(
+                {std::move(output), std::move(parameters), requested_, generation_});
+            changed_->signal();
+        }
+    }
+
+    void fail(std::exception_ptr failure) {
+        std::lock_guard lock(mutex_);
+        if (state_ == CodecState::Configured)
+            abort(CodecState::Closed, failure);
+    }
+
+    static utils::Task<void> pump(std::shared_ptr<Codec> codec) {
+        co_await utils::schedule_on(codec->schedule_);
+        try {
+            while (true) {
+                std::uint64_t observed;
+                {
+                    std::lock_guard lock(codec->mutex_);
+                    if (codec->state_ != CodecState::Configured)
+                        co_return;
+
+                    observed = codec->pipeline_->activity_version();
+                    while (auto output = codec->threshold_
+                                             ? codec->pipeline_->drain_at_or_after(*codec->threshold_)
+                                             : codec->pipeline_->drain())
+                        codec->deliver(std::move(*output), codec->pipeline_->output_config());
+
+                    if (codec->flushing_) {
+                        if (codec->pipeline_->drained()) {
+                            if (codec->reconfiguring_) {
+                                auto change = std::move(*codec->reconfiguring_);
+                                auto next = change.create();
+                                if (change.decoder)
+                                    next->configure_input(*change.decoder);
+                                if constexpr (std::is_same_v<Input, Packet>)
+                                    next->set_output_timestamp_threshold(codec->threshold_);
+                                codec->pipeline_ = std::move(next);
+                                codec->restart_ = [change]() {
+                                    auto pipeline = change.create();
+                                    if (change.decoder)
+                                        pipeline->configure_input(*change.decoder);
+                                    return pipeline;
+                                };
+                                codec->source_ = change.decoder;
+                                codec->requested_ =
+                                    change.encoder
+                                        ? std::make_shared<VideoEncoderConfig>(
+                                              std::move(*change.encoder))
+                                        : nullptr;
+                                ++codec->generation_;
+                                codec->reconfiguring_.reset();
+                            } else if (!codec->pipeline_->rewind()) {
+                                // Preserve native decoder workers when safe.
+                                codec->pipeline_ = codec->restart_();
+                                if constexpr (std::is_same_v<Input, Packet>)
+                                    codec->pipeline_->set_output_timestamp_threshold(codec->threshold_);
+                            }
+
+                            codec->idle_ = true;
+                            if (auto ticket = std::exchange(codec->flushing_, {}))
+                                codec->complete(ticket);
+                            codec->changed_->signal();
+                            continue;
+                        }
+                    } else if (!codec->commands_.empty()) {
+                        auto command = std::move(codec->commands_.front());
+                        codec->commands_.pop_front();
+                        if (auto* input = std::get_if<Input>(&command)) {
+                            --codec->queued_inputs_;
+                            codec->pipeline_->submit(std::move(*input));
+                        } else if (auto* ticket = std::get_if<std::shared_ptr<Flush>>(&command)) {
+                            codec->flushing_ = std::move(*ticket);
+                            codec->pipeline_->finish();
+                        } else {
+                            codec->reconfiguring_ =
+                                std::get<Change>(std::move(command));
+                            codec->pipeline_->finish();
+                            // A configuration change shares the drain barrier
+                            // but has no external completion ticket.
+                            codec->flushing_ = std::make_shared<Flush>();
+                        }
+                        continue;
+                    }
+                }
+
+                // reset/close cancel the pump before releasing the pipeline.
+                co_await codec->pipeline_->wait_for_activity(observed, codec->schedule_);
+            }
+        } catch (...) {
+            codec->fail(std::current_exception());
+        }
+    }
+
+    static utils::Task<void> wait_flush(std::shared_ptr<Codec> codec,
+                                        std::shared_ptr<Flush> ticket) {
+        while (true) {
+            const auto observed = ticket->changed->version();
+            {
+                std::lock_guard lock(codec->mutex_);
+                if (ticket->done) {
+                    if (ticket->error)
+                        std::rethrow_exception(ticket->error);
+                    co_return;
+                }
+            }
+            co_await ticket->changed->wait(observed, codec->schedule_);
+        }
+    }
+
+    void discard(CodecState next) noexcept {
+        task_.reset();
+        std::lock_guard lock(mutex_);
+        if (next == CodecState::Unconfigured && pipeline_ && !error_) {
+            try {
+                if (pipeline_->rewind()) {
+                    spare_source_ = source_;
+                    spare_ = std::move(pipeline_);
+                }
+            } catch (...) {
+                // A failed rewind cannot prevent pending flush cancellation.
+                // Destroy this pipeline and construct a new one next time.
+            }
+        }
+
+        try {
+            abort(next, aborted());
+        } catch (...) {
+            state_ = next;
+            pipeline_.reset();
+        }
+
+        if (next == CodecState::Closed) {
+            spare_.reset();
+            spare_source_.reset();
+        }
+    }
+
+    mutable std::recursive_mutex mutex_;
+    CodecState state_ = CodecState::Unconfigured;
+    std::unique_ptr<Pipeline> pipeline_;
+    std::function<std::unique_ptr<Pipeline>()> restart_;
+    std::optional<VideoDecoderConfig> source_;
+    utils::Schedule schedule_;
+
+    std::deque<Received> outputs_;
+    std::shared_ptr<utils::AsyncEvent> changed_ = std::make_shared<utils::AsyncEvent>();
+    std::deque<std::variant<Input, std::shared_ptr<Flush>, Change>> commands_;
+    std::shared_ptr<Flush> flushing_;
+    std::optional<Change> reconfiguring_;
+    std::shared_ptr<const VideoEncoderConfig> requested_;
+    std::size_t generation_ = 0;
+    std::size_t queued_inputs_ = 0;
+    std::optional<utils::Fraction> threshold_;
+    bool needs_key_ = true;
+    bool idle_ = false;
+    std::exception_ptr error_;
+
+    std::unique_ptr<Pipeline> spare_;
+    std::optional<VideoDecoderConfig> spare_source_;
+    std::unique_ptr<utils::Task<void>> task_;
+};
+
+
+class Decoder final : public VideoDecoder {
+  public:
+    Decoder(utils::Schedule init,
+            std::function<std::unique_ptr<Pipeline<false>>(const VideoDecoderConfig&, PixelFormat)>
+                factory)
+        : factory_(std::move(factory)),
+          codec_(std::make_shared<Codec<Packet, VideoFrame>>(std::move(init))) {}
+
+    ~Decoder() {
+        close();
+    }
+
+    CodecState state() const noexcept override {
+        return codec_->state();
+    }
+
+    std::size_t decode_queue_size() const noexcept override {
+        return codec_->queue_size();
+    }
+
+    void decode(VideoSample sample) override {
+        if (!sample.config && !sample.packet)
+            throw std::invalid_argument("empty video sample");
+        if (sample.config) {
+            auto config = std::move(*sample.config);
+            auto factory = factory_;
+            auto create = [factory, config, mode = output_pixel_format_] {
+                return factory(config, mode);
+            };
+            if (codec_->state() == CodecState::Configured)
+                codec_->reconfigure(std::move(create), config);
+            else {
+                codec_->configure(std::move(create), config);
+                if (threshold_)
+                    codec_->threshold(threshold_);
+            }
+        }
+        if (!sample.packet)
+            return;
+        auto& chunk = *sample.packet;
+        (void)chunk.timestamp.numerator();
+        if (chunk.duration && *chunk.duration < utils::Fraction{})
+            throw std::invalid_argument("chunk duration must not be negative");
+        codec_->send(std::move(chunk));
+    }
+
+    std::optional<VideoFrame> try_receive() override {
+        if (codec_->state() == CodecState::Unconfigured)
+            return std::nullopt;
+        auto output = codec_->try_receive();
+        if (!output)
+            return std::nullopt;
+        return std::move(output->buffer);
+    }
+
+    utils::Task<void> wait_for_output() override {
+        return codec_->wait_for_output();
+    }
+
+    utils::Task<void> flush() override {
+        return codec_->flush();
+    }
+
+    void reset() override {
+        codec_->reset();
+        threshold_.reset();
+    }
+
+    void close() noexcept override {
+        codec_->close();
+    }
+
+    void set_output_timestamp_threshold(std::optional<utils::Fraction> timestamp) override {
+        if (codec_->state() == CodecState::Closed)
+            throw std::logic_error("codec is closed");
+        threshold_ = timestamp;
+        if (codec_->state() == CodecState::Configured)
+            codec_->threshold(timestamp);
+    }
+
+    void set_output_pixel_format(PixelFormat mode) override {
+        if (codec_->state() != CodecState::Unconfigured)
+            throw std::logic_error("decoder output pixel format must be selected before configure");
+        output_pixel_format_ = mode;
+    }
+
+  private:
+    std::function<std::unique_ptr<Pipeline<false>>(const VideoDecoderConfig&, PixelFormat)> factory_;
+    PixelFormat output_pixel_format_ = PixelFormat::RGB;
+    std::optional<utils::Fraction> threshold_;
+    std::shared_ptr<Codec<Packet, VideoFrame>> codec_;
+};
+
+class Encoder final : public VideoEncoder {
+  public:
+    Encoder(utils::Schedule init,
+            std::function<std::unique_ptr<Pipeline<true>>(const VideoEncoderConfig&)> factory)
+        : factory_(std::move(factory)),
+          codec_(std::make_shared<Codec<EncoderInput, Packet>>(std::move(init))) {}
+
+    ~Encoder() {
+        close();
+    }
+
+    CodecState state() const noexcept override {
+        return codec_->state();
+    }
+
+    std::size_t encode_queue_size() const noexcept override {
+        return codec_->queue_size();
+    }
+
+    void configure(VideoEncoderConfig config) override {
+        if (!config.width || !config.height)
+            throw std::invalid_argument("invalid video encoder configuration");
+        auto factory = factory_;
+        auto create = [factory, config] { return factory(config); };
+        if (codec_->state() == CodecState::Configured)
+            codec_->reconfigure(std::move(create), {}, config);
+        else
+            codec_->configure(std::move(create), {}, config);
+        config_ = std::move(config);
+    }
+
+    void encode(VideoFrame frame, VideoEncoderEncodeOptions options) override {
+        (void)frame.timestamp.numerator();
+        if (frame.duration && *frame.duration < utils::Fraction{})
+            throw std::invalid_argument("frame duration must not be negative");
+        if (!frame.image || frame.image->width() != config_.width ||
+            frame.image->height() != config_.height ||
+            frame.image->pixel_format() != config_.input_pixel_format)
+            throw std::invalid_argument("frame dimensions do not match encoder configuration");
+        codec_->send(EncoderInput{std::move(frame), options});
+    }
+
+    std::optional<VideoSample> try_receive() override {
+        auto output = codec_->try_receive();
+        if (!output)
+            return std::nullopt;
+        auto& packet = output->buffer;
+        auto& parameters = output->parameters;
+        if (!parameters)
+            throw std::runtime_error("encoder did not provide encoded data/config");
+        auto description = *parameters;
+        VideoSample sample;
+        if (!metadata_ || *metadata_ != description || !last_generation_ ||
+            *last_generation_ != output->generation) {
+            sample.config = description;
+            metadata_ = std::move(description);
+        }
+        last_generation_ = output->generation;
+        sample.packet = std::move(packet);
+        return sample;
+    }
+
+    utils::Task<void> wait_for_output() override {
+        return codec_->wait_for_output();
+    }
+
+    utils::Task<void> flush() override {
+        return codec_->flush();
+    }
+
+    void reset() override {
+        codec_->reset();
+        metadata_.reset();
+        last_generation_.reset();
+    }
+
+    void close() noexcept override {
+        codec_->close();
+    }
+
+  private:
+    std::function<std::unique_ptr<Pipeline<true>>(const VideoEncoderConfig&)> factory_;
+    VideoEncoderConfig config_;
+    std::optional<VideoDecoderConfig> metadata_;
+    std::optional<std::size_t> last_generation_;
+    std::shared_ptr<Codec<EncoderInput, Packet>> codec_;
+};
+
+std::unique_ptr<VideoDecoder>
+make_decoder(utils::Schedule init,
+             std::function<std::unique_ptr<Pipeline<false>>(const VideoDecoderConfig&, PixelFormat)>
+                 factory) {
+    return std::make_unique<Decoder>(std::move(init), std::move(factory));
+}
+
+std::unique_ptr<VideoEncoder>
+make_encoder(utils::Schedule init,
+             std::function<std::unique_ptr<Pipeline<true>>(const VideoEncoderConfig&)> factory) {
+    return std::make_unique<Encoder>(std::move(init), std::move(factory));
+}
+
+} // namespace
+
+} // namespace gstreamer_detail
 
 namespace detail {
 std::unique_ptr<VideoDecoder> make_gstreamer_decoder(GStreamerPipeline pipeline,
@@ -1181,7 +1883,7 @@ std::unique_ptr<VideoDecoder> make_gstreamer_decoder(GStreamerPipeline pipeline,
             configured.elements.push_back({"videoconvert"});
             configured.output_caps =
                 GStreamerCaps{"video/x-raw", {{"format", gst_pixel_format_name(mode)}}};
-            return std::make_unique<gstreamer_detail::Backend<false>>(std::move(configured));
+            return std::make_unique<gstreamer_detail::Pipeline<false>>(std::move(configured), std::string{});
         });
 }
 
@@ -1252,14 +1954,7 @@ std::unique_ptr<VideoEncoder> make_gstreamer_encoder(GStreamerPipeline pipeline,
             caps.integers.emplace_back("height", static_cast<int>(config.height));
         if (config.width > INT_MAX || config.height > INT_MAX)
             throw std::invalid_argument("GStreamer frame dimensions exceed caps limits");
-        if (config.framerate) {
-            int numerator = 0, denominator = 0;
-            gst_util_double_to_fraction(*config.framerate, &numerator, &denominator);
-            if (numerator <= 0 || denominator <= 0)
-                throw std::invalid_argument("GStreamer framerate is not representable");
-            caps.framerate = {numerator, denominator};
-        }
-        return std::make_unique<gstreamer_detail::Backend<true>>(std::move(configured), codec);
+        return std::make_unique<gstreamer_detail::Pipeline<true>>(std::move(configured), codec);
     });
 }
 } // namespace detail
@@ -1310,6 +2005,30 @@ bool plugin_available(std::string_view plugin) {
         return false;
     gst_object_unref(factory);
     return true;
+}
+
+enum class NvidiaBackend { None, NvCodec, V4L2 };
+
+NvidiaBackend nvidia_backend(std::string_view factory_name) {
+    initialize();
+    auto* factory = gst_element_factory_find(std::string(factory_name).c_str());
+    if (!factory) {
+        if (factory_name == "nvh264enc" || factory_name == "nvh265enc" ||
+            factory_name == "nvh264dec" || factory_name == "nvh265dec" ||
+            factory_name == "nvav1dec")
+            return NvidiaBackend::NvCodec;
+        if (factory_name == "nvv4l2h264enc" || factory_name == "nvv4l2h265enc" ||
+            factory_name == "nvv4l2decoder")
+            return NvidiaBackend::V4L2;
+        return NvidiaBackend::None;
+    }
+    const auto* name = gst_plugin_feature_get_plugin_name(GST_PLUGIN_FEATURE(factory));
+    const std::string_view plugin_name = name ? name : "";
+    const auto backend = plugin_name == "nvcodec"       ? NvidiaBackend::NvCodec
+                         : plugin_name == "nvvideo4linux2" ? NvidiaBackend::V4L2
+                                                            : NvidiaBackend::None;
+    gst_object_unref(factory);
+    return backend;
 }
 
 template <typename Options> void validate_cuda_context(const Options& options) {
@@ -1383,43 +2102,54 @@ std::string select_device_plugin(std::string plugin, std::optional<Device> devic
         return plugin;
     if (device->index < 0)
         throw std::invalid_argument("device index must be nonnegative");
+    const auto backend = nvidia_backend(plugin);
     if (device->type == DeviceType::CPU) {
-        if (device->index != 0 || plugin.starts_with("nv"))
+        if (device->index != 0 || backend != NvidiaBackend::None)
             throw std::invalid_argument("CPU device requires a software codec");
         return plugin;
     }
     if (device->type != DeviceType::CUDA)
         throw std::invalid_argument("GStreamer codec does not support this device type");
-    if (plugin.starts_with("nvv4l2"))
+    if (backend == NvidiaBackend::V4L2)
         return plugin;
+    if (backend != NvidiaBackend::NvCodec)
+        throw std::invalid_argument("selected GStreamer codec cannot target the requested CUDA device");
 
     // nvcodec registers an encoder/decoder factory per CUDA device. Its
     // cuda-device-id property is read-only: never attempt to set it.
-    const auto name = std::string_view(plugin);
-    for (const auto family : {"nvh264", "nvh265", "nvav1"}) {
-        const auto prefix = std::string_view(family);
-        for (const auto suffix : {"enc", "dec"}) {
-            const auto base = std::string(prefix) + suffix;
-            const auto selected = std::string(prefix) + "device" +
-                                  std::to_string(device->index) + suffix;
-            if (device->index > 0 && name == selected)
-                return plugin;
-            if (name != base)
-                continue;
-            if (device->index == 0)
-                return plugin;
-            if (!plugin_available(selected))
-                throw std::invalid_argument("GStreamer CUDA device factory unavailable: " +
-                                            selected);
-            return selected;
-        }
+    struct DeviceFactory {
+        std::string_view factory;
+        std::string_view device_prefix;
+        std::string_view suffix;
+    };
+    constexpr DeviceFactory factories[] = {
+        {"nvh264enc", "nvh264device", "enc"},
+        {"nvh264dec", "nvh264device", "dec"},
+        {"nvh265enc", "nvh265device", "enc"},
+        {"nvh265dec", "nvh265device", "dec"},
+        {"nvav1dec", "nvav1device", "dec"},
+    };
+    for (const auto& factory : factories) {
+        const auto selected = std::string(factory.device_prefix) +
+                              std::to_string(device->index) + std::string(factory.suffix);
+        if (plugin == selected)
+            return plugin;
+        if (plugin != factory.factory)
+            continue;
+        if (device->index == 0)
+            return plugin;
+        if (!plugin_available(selected))
+            throw std::invalid_argument("GStreamer CUDA device factory unavailable: " +
+                                        selected);
+        return selected;
     }
     throw std::invalid_argument("selected GStreamer codec cannot target the requested CUDA device");
 }
 
 void apply_device(GStreamerProperties& properties, std::string_view plugin,
                   std::optional<Device> device) {
-    if (device && device->type == DeviceType::CUDA && plugin.starts_with("nvv4l2"))
+    if (device && device->type == DeviceType::CUDA &&
+        nvidia_backend(plugin) == NvidiaBackend::V4L2)
         append_property(properties, "gpu-id", device->index);
 }
 
@@ -1439,40 +2169,22 @@ GStreamerPipeline encoder_pipeline(const VideoEncoderConfig& config,
         "video/x-raw",
         {{"format", format}},
         {{"width", static_cast<int>(config.width)}, {"height", static_cast<int>(config.height)}}};
-    // GStreamer raw-video caps require a framerate field. 0/1 denotes VFR,
-    // without inventing a nominal rate when the caller omitted it.
-    raw.framerate = {0, 1};
-    if (config.framerate) {
-        int numerator = 0, denominator = 0;
-        gst_util_double_to_fraction(*config.framerate, &numerator, &denominator);
-        if (numerator <= 0 || denominator <= 0)
-            throw std::invalid_argument("GStreamer framerate is not representable");
-        raw.framerate = {numerator, denominator};
-    }
-    GStreamerPipeline pipeline{std::move(raw), {}, {}, {}, options.cuda_context};
+    GStreamerPipeline pipeline{std::move(raw), {}, {}, options.cuda_context};
     auto properties = options.properties;
     apply_device(properties, plugin, options.device);
     if (!options.pixel_format.empty() && options.pixel_format != "I420" &&
         options.pixel_format != "NV12")
         throw std::invalid_argument("unsupported GStreamer encoder pixel format");
-    const bool v4l2 = plugin == "nvv4l2h264enc" || plugin == "nvv4l2h265enc";
-    const bool native_nv12 = v4l2 || plugin.starts_with("nvh");
+    const auto backend = nvidia_backend(plugin);
+    const bool v4l2 = backend == NvidiaBackend::V4L2;
+    const bool nvcodec = backend == NvidiaBackend::NvCodec;
+    const bool native_nv12 = v4l2 || nvcodec;
     if (native_nv12 && !options.pixel_format.empty() && options.pixel_format != "NV12")
         throw std::invalid_argument("selected hardware encoder requires NV12 input");
-    if (config.bitrate) {
-        // Most GStreamer software/NVENC encoders accept kbit/s; V4L2 uses bit/s.
-        if (!v4l2 && plugin != "x264enc" && plugin != "x265enc" &&
-            !plugin.starts_with("nvh264") && !plugin.starts_with("nvh265"))
-            throw std::invalid_argument("bitrate mapping is unsupported for plugin: " + plugin);
-        const auto value = v4l2 ? *config.bitrate : (*config.bitrate + 999) / 1000;
-        if (value > INT_MAX)
-            throw std::invalid_argument("GStreamer bitrate exceeds plugin integer range");
-        append_property(properties, "bitrate", static_cast<int>(value));
-    }
     const auto* selected_format = native_nv12                    ? "NV12"
                                   : options.pixel_format.empty() ? "I420"
                                                                  : options.pixel_format.c_str();
-    if (plugin.starts_with("nvh")) {
+    if (nvcodec) {
         // cudaupload accepts both system-memory and CUDA-backed frames.
         // cudaconvert handles format negotiation in CUDA memory, allowing
         // the same encoder to consume CPU RGB/Gray and native CUDA RGB/NV12.
@@ -1546,17 +2258,17 @@ GStreamerPipeline decoder_pipeline(const VideoDecoderConfig& config,
         std::move(input),
         {},
         GStreamerCaps{"video/x-raw", {{"format", gst_pixel_format_name(mode)}}},
-        options.direct_input ? GStreamerInputMode::Direct : GStreamerInputMode::Queued,
         options.cuda_context};
     auto properties = options.properties;
     apply_device(properties, plugin, options.device);
-    if (plugin == "nvv4l2decoder") {
+    const auto backend = nvidia_backend(plugin);
+    if (backend == NvidiaBackend::V4L2) {
         pipeline.elements.push_back({plugin, std::move(properties)});
         pipeline.elements.push_back(
             {"nvvidconv", {}, GStreamerCaps{"video/x-raw", {{"format", "I420"}}}});
-    } else if (plugin.starts_with("nvh")) {
+    } else if (backend == NvidiaBackend::NvCodec) {
         // NVDEC requires parsed access units and stream metadata. Unlike
-        // avdec, it does not accept bare MP4 codec_data caps from appsrc.
+        // avdec, it does not accept bare MP4 codec_data caps without parsing.
         if (media == "video/x-h264")
             pipeline.elements.push_back({"h264parse"});
         else if (media == "video/x-h265")
@@ -1584,7 +2296,7 @@ std::unique_ptr<VideoEncoder> make_gstreamer_encoder(std::string_view plugin,
                 negotiated.codec_id =
                     plugin.empty() ? "avc1" : gstreamer_encoder_codec(plugin);
             auto pipeline = encoder_pipeline(negotiated, options, plugin);
-            return std::make_unique<gstreamer_detail::Backend<true>>(std::move(pipeline),
+            return std::make_unique<gstreamer_detail::Pipeline<true>>(std::move(pipeline),
                                                                      negotiated.codec_id);
         });
 }
@@ -1597,8 +2309,8 @@ std::unique_ptr<VideoDecoder> make_gstreamer_decoder(std::string_view plugin,
     return gstreamer_detail::make_decoder(
         std::move(schedule), [options = std::move(options), plugin = std::string(plugin)](
                                  const VideoDecoderConfig& config, PixelFormat mode) {
-            return std::make_unique<gstreamer_detail::Backend<false>>(
-                decoder_pipeline(config, options, plugin, mode));
+            return std::make_unique<gstreamer_detail::Pipeline<false>>(
+                decoder_pipeline(config, options, plugin, mode), std::string{});
         });
 }
 

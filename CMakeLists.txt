@@ -27,8 +27,8 @@ endif()
 add_library(mpds_core ${MPDS_CORE_LIBRARY_TYPE}
   src/codecs/av_codec.cpp
   src/dataset.cpp
-  src/container/mp4_video_reader.cpp
-  src/container/mp4_video_writer.cpp
+  src/container/mp4_video_track_reader.cpp
+  src/container/mp4_video_track_writer.cpp
   src/spec.cpp
   src/datatypes/buffer.cpp
   src/datatypes/image.cpp
@@ -124,7 +124,7 @@ if(MPDS_WITH_GSTREAMER)
   pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET
     gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 gstreamer-pbutils-1.0)
   target_compile_definitions(mpds_core PRIVATE MPDS_WITH_GSTREAMER=1)
-  target_sources(mpds_core PRIVATE src/codecs/av_gstreamer/codec.cpp src/codecs/av_gstreamer/session.cpp)
+  target_sources(mpds_core PRIVATE src/codecs/av_gstreamer/codec.cpp)
   target_link_libraries(mpds_core PRIVATE PkgConfig::GSTREAMER)
   option(MPDS_WITH_GSTREAMER_CUDA "Build shared CUDA context support (requires CUDA headers)" OFF)
   if(MPDS_WITH_GSTREAMER_CUDA)
@@ -224,10 +224,8 @@ if(BUILD_TESTING)
       add_test(NAME mpds_nvenc_rgb_gray_tests COMMAND mpds_gstreamer_tests --nvenc-rgb-gray)
       add_test(NAME mpds_nvenc_cuda_handoff_tests COMMAND mpds_gstreamer_tests --nvenc-cuda-handoff)
       add_test(NAME mpds_nvidia_codec_tests COMMAND mpds_gstreamer_tests --nvidia)
-      add_test(NAME mpds_nvidia_direct_tests COMMAND mpds_gstreamer_tests --nvidia-direct)
       if(MPDS_WITH_GSTREAMER_CUDA)
         add_test(NAME mpds_nvidia_shared_cuda_tests COMMAND mpds_gstreamer_tests --nvidia-shared)
-        add_test(NAME mpds_nvidia_direct_shared_cuda_tests COMMAND mpds_gstreamer_tests --nvidia-direct-shared)
       endif()
     endif()
     if(MPDS_TEST_JETSON_V4L2)
@@ -238,14 +236,12 @@ if(BUILD_TESTING)
       # but reports PTS=DTS despite reordered POC. Gate known-failing B-frame
       # MP4/seek checks until the AV timestamp problem has a validated fix.
       add_test(NAME mpds_jetson_v4l2_tests COMMAND mpds_gstreamer_tests --jetson-v4l2-b0)
-      add_test(NAME mpds_jetson_v4l2_direct_tests COMMAND mpds_gstreamer_tests --jetson-v4l2-direct-b0)
-      set_tests_properties(mpds_jetson_v4l2_tests mpds_jetson_v4l2_direct_tests PROPERTIES
+      set_tests_properties(mpds_jetson_v4l2_tests PROPERTIES
         ENVIRONMENT "G_DEBUG=fatal-criticals" TIMEOUT 60)
       option(MPDS_TEST_JETSON_BFRAMES "Enable known-failing Thor V4L2 B-frame timestamp tests" OFF)
       if(MPDS_TEST_JETSON_BFRAMES)
         add_test(NAME mpds_jetson_v4l2_bframes_tests COMMAND mpds_gstreamer_tests --jetson-v4l2-b2)
-        add_test(NAME mpds_jetson_v4l2_direct_bframes_tests COMMAND mpds_gstreamer_tests --jetson-v4l2-direct-b2)
-        set_tests_properties(mpds_jetson_v4l2_bframes_tests mpds_jetson_v4l2_direct_bframes_tests
+        set_tests_properties(mpds_jetson_v4l2_bframes_tests
           PROPERTIES ENVIRONMENT "G_DEBUG=fatal-criticals" TIMEOUT 60)
       endif()
     endif()
@@ -297,6 +293,16 @@ if(BUILD_TESTING)
   target_link_libraries(mpds_concurrent_reader_tests PRIVATE mpds::core)
   target_compile_definitions(mpds_concurrent_reader_tests PRIVATE MPDS_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
   add_test(NAME mpds_concurrent_reader_tests COMMAND mpds_concurrent_reader_tests)
+endif()
+
+if(BUILD_TESTING AND MPDS_WITH_GSTREAMER)
+  add_executable(mpds_video_track_tests tests/video_track_test.cpp)
+  target_link_libraries(mpds_video_track_tests PRIVATE mpds::core PkgConfig::GSTREAMER)
+  add_test(NAME mpds_video_track_tests COMMAND mpds_video_track_tests)
+
+  add_executable(mpds_dataset_concurrency_tests tests/dataset_concurrency_test.cpp)
+  target_link_libraries(mpds_dataset_concurrency_tests PRIVATE mpds::core PkgConfig::GSTREAMER)
+  add_test(NAME mpds_dataset_concurrency_tests COMMAND mpds_dataset_concurrency_tests)
 endif()
 
 if(BUILD_TESTING)
@@ -388,6 +394,8 @@ if(MPDS_BUILD_BENCHMARKS AND MPDS_WITH_GSTREAMER)
   target_link_libraries(mpds_mp4_compare PRIVATE mpds::core PkgConfig::GSTREAMER)
   add_executable(mpds_mp4_encode_compare benchmarks/mp4_encode_compare.cpp)
   target_link_libraries(mpds_mp4_encode_compare PRIVATE mpds::core PkgConfig::GSTREAMER)
+  add_executable(mpds_dataset_multitrack_bench benchmarks/dataset_multitrack_bench.cpp)
+  target_link_libraries(mpds_dataset_multitrack_bench PRIVATE mpds::core PkgConfig::GSTREAMER)
 endif()
 if((BUILD_TESTING OR MPDS_BUILD_BENCHMARKS) AND MPDS_WITH_GSTREAMER)
   add_executable(mpds_dataset_bench benchmarks/dataset_bench.cpp)

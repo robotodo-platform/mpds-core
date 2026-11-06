@@ -4,6 +4,36 @@
 
 namespace mpds {
 
+void ImageSpec::validate() const {
+    if (pixel_format && *pixel_format != PixelFormat::RGB24 &&
+        *pixel_format != PixelFormat::GRAY8 && *pixel_format != PixelFormat::YUV420P &&
+        *pixel_format != PixelFormat::NV12)
+        throw std::invalid_argument("unsupported image pixel format");
+
+    if (!shape)
+        return;
+
+    const auto& dimensions = *shape;
+    const bool rgb = pixel_format == PixelFormat::RGB24;
+    if ((dimensions.size() != 2 && dimensions.size() != 3) ||
+        (pixel_format && dimensions.size() != (rgb ? 3u : 2u)) || !dimensions[0] ||
+        !dimensions[1] || dimensions[0] > std::numeric_limits<std::uint32_t>::max() ||
+        dimensions[1] > std::numeric_limits<std::uint32_t>::max() ||
+        (dimensions.size() == 3 && dimensions[2] != 3) ||
+        (pixel_format && (*pixel_format == PixelFormat::YUV420P ||
+                          *pixel_format == PixelFormat::NV12) &&
+         (dimensions[0] % 2 || dimensions[1] % 2)))
+        throw std::invalid_argument("invalid image shape or pixel-format combination");
+}
+
+void ImageSpec::validate(const Image& image) const {
+    validate();
+    if ((pixel_format && image.pixel_format() != *pixel_format) ||
+        (shape && (image.height() != (*shape)[0] || image.width() != (*shape)[1] ||
+                   (shape->size() == 3 && image.pixel_format() != PixelFormat::RGB24))))
+        throw std::invalid_argument("image does not match ImageSpec");
+}
+
 TensorImage::TensorImage(std::uint32_t width, std::uint32_t height, PixelFormat format,
                          Buffer data, std::size_t row_stride)
     : data_(std::move(data)), width_(width), height_(height), format_(format),

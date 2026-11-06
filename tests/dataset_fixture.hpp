@@ -67,8 +67,6 @@ class DatasetFixture {
         column.timescale = info.timescale;
         column.encoder = codec->dataset_selector();
         column.encoder_options = codec_options(*codec, true);
-        column.bitrate = config.bitrate;
-        column.framerate = config.framerate;
         encoders_.emplace(std::move(name), std::move(codec));
         co_return;
     }
@@ -191,10 +189,6 @@ class DatasetFixture {
                 column.encoder = codec->dataset_selector();
             if (!column.encoder_options.has_value())
                 column.encoder_options = codec_options(*codec, true);
-            if (!column.bitrate)
-                column.bitrate = codec->config().bitrate;
-            if (!column.framerate)
-                column.framerate = codec->config().framerate;
             encoders_.insert_or_assign(name, std::move(codec));
         }
         dataset_ = co_await Dataset::create(file_, std::move(options));

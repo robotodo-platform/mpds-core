@@ -283,14 +283,14 @@ EM_JS(void, wc_destroy, (unsigned id), {
         Module.mpdsWebCodecs.destroy(id);
 });
 EM_JS(int, wc_encoder_create,
-      (unsigned id, unsigned width, unsigned height, unsigned bitrate, double framerate,
-       int has_framerate, unsigned keyframe_interval, const char* codec),
+      (unsigned id, unsigned width, unsigned height, unsigned keyframe_interval,
+       const char* codec),
       {
     if (!Module.mpdsWebCodecs?.createEncoder)
         return 0;
     try {
-        Module.mpdsWebCodecs.createEncoder(id, width, height, bitrate, framerate, !!has_framerate,
-                                           keyframe_interval, UTF8ToString(codec));
+        Module.mpdsWebCodecs.createEncoder(id, width, height, keyframe_interval,
+                                           UTF8ToString(codec));
         return 1;
     } catch (e) {
         console.error(e);
@@ -326,8 +326,7 @@ class BrowserDecoder {
 };
 
 struct BrowserH264EncoderConfig {
-    std::uint32_t width = 0, height = 0, bitrate = 1'000'000;
-    std::optional<double> framerate;
+    std::uint32_t width = 0, height = 0;
     std::uint32_t keyframe_interval = 30;
     std::string codec_id;
     std::string requested_codec;
@@ -558,15 +557,14 @@ make_browser_decoder_session(PixelFormat mode) {
 
 static std::shared_ptr<WebCodecsCodecBackend<EncoderInput, Packet>>
 make_browser_encoder_session(BrowserH264EncoderConfig config) {
-    if (!config.width || !config.height || !config.bitrate || !config.keyframe_interval ||
+    if (!config.width || !config.height || !config.keyframe_interval ||
         config.width > 16'384 || config.height > 16'384)
-        throw std::invalid_argument("invalid browser H.264 encoder dimensions or bitrate");
+        throw std::invalid_argument("invalid browser H.264 encoder configuration");
     auto state = std::make_shared<BrowserEncoder>();
     state->id = next_id.fetch_add(1);
     state->config = config;
-    if (!wc_encoder_create(state->id, config.width, config.height, config.bitrate,
-                           config.framerate.value_or(0.0), config.framerate.has_value(),
-                           config.keyframe_interval, config.codec_id.c_str()))
+    if (!wc_encoder_create(state->id, config.width, config.height, config.keyframe_interval,
+                           config.codec_id.c_str()))
         throw std::runtime_error("browser VideoEncoder unavailable or configure failed");
     encoder_registry.emplace(state->id, state);
 
@@ -655,17 +653,11 @@ BrowserH264EncoderConfig browser_config(const VideoEncoderConfig& config,
     const std::string codec = config.codec_id.empty() ? "avc1.4d001f" : config.codec_id;
     if (!codec.starts_with("avc1.") || !config.width || !config.height)
         throw std::invalid_argument("WebCodecs encoder requires valid H.264 dimensions");
-    const auto bitrate = config.bitrate.value_or(1'000'000);
-    if (!bitrate || bitrate > UINT32_MAX ||
-        (config.framerate && (!std::isfinite(*config.framerate) || *config.framerate <= 0)))
-        throw std::invalid_argument("unsupported WebCodecs bitrate/framerate");
-    return {config.width,
-            config.height,
-            static_cast<std::uint32_t>(bitrate),
-            config.framerate,
-            options.key_frame_interval,
-            codec,
-            config.codec_id};
+    return {.width = config.width,
+            .height = config.height,
+            .keyframe_interval = options.key_frame_interval,
+            .codec_id = codec,
+            .requested_codec = config.codec_id};
 }
 
 class FlushTicket {

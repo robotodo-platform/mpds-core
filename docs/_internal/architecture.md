@@ -23,16 +23,17 @@ mpds-core/
 ├── src/
 │   ├── codecs/
 │   │   ├── av_codec.cpp      # Backend-selection factories only
-│   │   ├── av_gstreamer/     # Native GStreamer session and pipeline internals
-│   │   │   ├── codec.cpp
-│   │   │   ├── backend.hpp
-│   │   │   ├── session.cpp
-│   │   │   └── pipeline.hpp
+│   │   ├── av_gstreamer/     # Native GStreamer codec and pipeline internals
+│   │   │   ├── codec.cpp     # Pipeline ownership and async codec lifecycle
+│   │   │   ├── image.hpp
+│   │   │   └── pipeline.hpp  # Private graph-construction data
 │   │   └── av_webcodecs/    # WebAssembly-only WebCodecs backend
 │   │       ├── codec.cpp
 │   │       └── webcodecs.mjs  # Browser transport, not a binding
 │   ├── container/
-│   │   └── mp4.cpp
+│   │   ├── mp4.cpp
+│   │   ├── mp4_video_track_reader.*
+│   │   └── mp4_video_track_writer.*
 │   ├── datatypes/
 │   │   ├── buffer.cpp
 │   │   ├── tensor.cpp
@@ -52,9 +53,11 @@ mpds-core/
 ```
 
 `av_codec.cpp` selects the backend without a resolver registry. GStreamer
-owns its serial session and internally assembled pipeline; WebCodecs uses
+owns its pipeline and serial async codec lifecycle in `codec.cpp`; WebCodecs uses
 browser-owned execution and callback delivery, with a local queue only for
 ordered encoder reconfiguration. Neither backend's internal types are installed.
+There is no separate GStreamer backend header, session implementation or
+forwarding driver layer.
 Packet representation conversions live in `container/mp4.cpp`; native I420/NV12
 plane packing is confined to `av_gstreamer/codec.cpp`.
 There are no separate transport, factory or MP4 backend headers.
@@ -89,8 +92,10 @@ and `nv12`; pre-rename strings are intentionally unsupported. Dataset
 specs use logical shape (RGB HWC, others HW).
 GStreamer retains `GstSample` natively; a compatible native source and encoder
 input can share the same `GstMemory` through a shallow `GstBuffer` header copy.
-The GStreamer encoder source forwards each frame with its actual `GstCaps`
-using `gst_app_src_push_sample()` (or a caps event for direct input).
+GStreamer uses one input mechanism for both directions: `gst_pad_push()`
+on an `identity` source with negotiated `GstCaps` events. Encoder graphs
+insert a native GStreamer `queue` after that source so independent streams
+can encode concurrently; decoders omit the queue for low-latency random access.
 GStreamer renegotiates memory features; MPDS has no input-memory setting
 and does not select GPUs based on incoming frames. For NVENC, `cudaupload`
 accepts CPU/CUDA frames and `cudaconvert` handles format conversion on
@@ -106,6 +111,36 @@ A Dataset is an **MPDS dataset backed by MP4**. Generic MP4 inspection belongs
 to MP4Container. Dataset::open parses the persisted V2 DatasetSpec directly
 and rejects files without that schema or with the removed V1 format. There is
 no Metadata / FeatureInfo model, V1 fallback, or automatic migration.
+
+`MP4Container` synchronizes operations on its own GPAC handle, mutable I/O
+cursor and lazily built indexes, so multiple readers may share one instance
+without races (sample I/O on that handle is serialized). `fork_reader()`
+remains available for parallel sample I/O through independent handles and
+shared immutable indexes. `read_video_sample()` does not track a caller's
+position: decoder configuration is returned only when explicitly requested.
+
+`MP4VideoTrackReader` owns one track's decode policy and a bounded pool of up
+to four independent decoder contexts. It creates one context when opened and
+adds up to three more on demand. Each context owns its decoder, seek
+progression, reorder cache and pending flush; overlapping reads never share a
+decoder. Context acquisition is asynchronous, and contexts are reused.
+`MP4VideoTrackWriter` owns one stateful encoder per track. Concurrent
+configuration/write submissions are dispatched through its serial schedule,
+linearized in dispatch order, and checked against strictly increasing
+timestamps. Flush and close drain previously accepted operations. Both track
+components are thread-safe; individual codec instances remain serialized.
+
+Dataset admits overlapping reads and write submissions. Reads acquire
+independent contexts from each track's bounded decoder pool; cancellation
+returns the context and releases the Dataset operation lease. Writes are
+linearized by a FIFO row gate, preserving strict per-track timestamp order
+while MP4Container synchronizes mutations to its GPAC handle. Close rejects
+new operations, drains accepted work, then flushes/finalizes and closes the
+tracks. Concurrent close callers share completion. The Dataset coroutine
+dispatcher remains serial for coordinating schema and lifecycle state; a
+cancelled close leader releases ownership so another caller can take over.
+The GStreamer encoder graph's native bounded queue supplies parallel
+streaming execution across tracks without MPDS-managed encoder threads.
 
 Use native MP4 `trak/udta/name` as the column identity.
 `MP4Container::track_for_title()` resolves names and rejects ambiguity;
@@ -126,8 +161,10 @@ Fraction timestamps; optional decode_timestamp is an explicit native/container
 extension because WebCodecs does not expose DTS. JPEG-in-MP4 uses GPAC's codec
 string `mp4v.6C`; H.264/HEVC/AV1 use their RFC 6381 codec strings.
 
-Configure before decode/encode. Outputs and errors run on the caller-owned,
-asynchronous serial schedule. flush queues immediately and resolves after prior
+Configure before decode/encode. Calls on an individual codec instance are
+serialized; independent decoder/encoder instances may progress concurrently.
+Outputs and errors run on the caller-owned, asynchronous serial schedule.
+flush queues immediately and resolves after prior
 inputs and their output callbacks, retaining configuration. A decoder requires
 a key chunk after configure/flush. reset aborts queued work/flushes and returns
 to Unconfigured; close is final and idempotent. Backend errors close the codec.

@@ -149,9 +149,9 @@ conflated:
   random seeks by ~5–7x; retain this yield.
 
 `read_batch` already avoids a separate initial executor dispatch per read:
-it schedules once, holds the operation guard, and calls `read_impl` with
-`nested=true`. It also sorts/deduplicates requests and retains all returned
-rows until the batch completes. To isolate scheduling from that reordering,
+it acquires one Dataset operation lease, schedules once, and calls
+`read_impl` directly. It also sorts/deduplicates requests and retains all
+returned rows until the batch completes. To isolate scheduling from that reordering,
 an ignored Release harness compared 46 **unique, already sorted** timestamps
 from the same 96-frame 64x64 H.264 fixture, 20 traversals per run, one CPU
 decoder worker, and 11 alternating trials:
@@ -1434,13 +1434,253 @@ MPDS versus 56.6 µs/frame for TorchCodec. Exact latencies fluctuate with
 CPU load; repeat comparisons under matched conditions before drawing
 conclusions from modest differences.
 
-The Dataset benchmark exposes `MPDS_BENCH_DECODER_FEED=direct|queued` for
-paired input-mode profiling. An additional seven-run worker-count comparison
-gave B=2 random-read medians of 487.8 µs (direct, one worker), 376.8 µs
-(direct, two), 344.6 µs (direct, four), and 835.7 µs (queued, four).
-These are **worker counts**, not thread-creation counts. `strace` confirms
-four initial worker creations and zero on the following 64 reads in the
-same session; TorchCodec similarly initializes four workers before the reads.
+**Correction (6 November 2026):** the benchmark's `MPDS_BENCH_DECODER_FEED`
+switch selected `GStreamerPipeline::input_mode`, but `DatasetFixture` did not
+copy that setting into `GStreamerDecoderOptions::direct_input`. Dataset reads
+therefore used the default direct path even when the benchmark label said
+`queued`. The earlier paired figures in this section are not valid direct vs
+queued comparisons. The fixture now propagates the mode, and the comparison
+below was rerun through the real Dataset open/read path.
+
+## Appsrc-only decoder experiment (6 November 2026)
+
+With the corrected fixture, the default appsrc configuration
+(`block=false`) measured one-worker random reads at **420.5 / 484.8 µs**
+(direct, B=0 / B=2) versus **1,062.1 / 1,047.9 µs** (appsrc). This reproduces
+the large random-seek gap when appsrc is allowed to queue input without
+backpressure.
+
+A temporary appsrc configuration using `block=true, max-buffers=2` reduced
+the one-worker appsrc medians to **498.1 / 545.9 µs**. Direct measured
+**428.7 / 516.5 µs** in the same interleaved three-run comparison. With four
+decoder workers, direct measured **283.1 / 291.5 µs** and bounded appsrc
+**349.8 / 344.1 µs**. Thus bounded appsrc retains a **6–24%** random-read
+penalty, depending on B-frames and worker count, rather than the 2.2–2.5x
+penalty of the unbounded queue. Sequential and batch reads were near parity;
+appsrc was slightly faster on sequential reads in these runs.
+
+Queue limits of one, two and four buffers were tested; two was best for this
+workload. Process-wide per-request profiling found median voluntary context
+switches of **8** for unbounded appsrc, **14** for bounded appsrc, and **2**
+for direct input (128 profiled random requests per mode). Median process CPU
+time was about **916 µs** for unbounded appsrc, **524 µs** for bounded
+appsrc, and **430 µs** for direct input. Backpressure therefore improves
+random-read latency and CPU cost despite adding producer blocking/wakeups;
+it does not remove appsrc's separate streaming-task handoff.
+
+The same bounded-appsrc build was exercised with the host NVDEC pipeline at
+720p. Random reads measured **23.0 vs 26.1 ms** (direct vs appsrc) for the
+x264-produced file and **22.3 vs 26.5 ms** for the NVENC-produced file; batch
+read differences were much smaller. The full GStreamer integration suite
+passed with the bounded configuration, including the now-genuine queued
+Dataset path. These hardware results are from the local NVIDIA host, not
+Jetson validation.
+
+The queue tuning was experimental and was not retained in the backend. It
+does not eliminate the direct path's advantage on random reads, and the
+`max-buffers` property has not been established as part of the project's
+minimum GStreamer compatibility contract. **Conclusion:** appsrc is viable
+and correct, but it is not a drop-in performance replacement for direct
+input. Keep direct input for random-access workloads; do not refactor away
+its small synchronous-feed mechanism on the basis of the default queued
+implementation. Reassess only if accepting the remaining 6–24% trade-off is
+more valuable than retaining the direct path.
+
+## Direct decoder submission without the MPDS command pump (6 November 2026)
+
+The native GStreamer direct decoder now submits compressed packets from
+`VideoDecoder::decode()` using synchronous `gst_pad_push()` instead of queuing
+them for the MPDS codec coroutine. `try_receive()` pulls directly from
+appsink, and `wait_for_output()` awaits the backend activity event. The MP4
+reader skips its per-packet executor yield when no dispatch work is queued.
+The existing pump remains as an **on-demand lifecycle barrier** for flush or
+ordered reconfiguration, and continues to serve queued GStreamer input and
+encoders. The normal direct random-read path does not use it.
+
+A test holds the codec executor blocked while submitting a B-frame stream;
+direct input reports zero queued packets, while queued input reports the full
+pending count. The GStreamer integration test and full native CTest suite
+(19/19) passed, including independent FFmpeg picture comparisons.
+
+Matched seven-round alternating A/B on one Release binary, with a temporary
+benchmark-only switch forcing the original pump path (removed afterward),
+measured one-worker B=0/B=2 random seeks at **420.5 / 482.1 µs** (pump) vs
+**413.5 / 474.6 µs** (direct), and four-worker seeks at **298.7 / 293.4 µs**
+(pump) vs **292.0 / 298.2 µs** (direct). Changes are small: this is a
+complexity/scheduling simplification, **not** a demonstrated major speedup.
+Decoder reset, B-frame correctness and multistream behavior remain acceptance
+gates for any subsequent removal of the remaining flush/reconfiguration pump.
+
+## Root cause of the appsrc random-read regression (6 November 2026)
+
+**Located:** unbounded asynchronous packet *overfeeding* during seeks, not
+the MPDS codec command queue. The MP4 reader checks `try_receive()` and, if
+no target frame is available yet, immediately submits another access unit.
+With `appsrc block=false`, `gst_app_src_push_buffer()` returns before the
+GStreamer streaming task decodes that unit. The reader can therefore submit
+the rest of a GOP or even all 96 remaining samples before the target frame
+becomes visible. `gst_pad_push()` inherently paces these submissions by
+executing downstream work synchronously. Configuring `appsrc` with
+`block=true, max-buffers=2` supplies a similar pacing mechanism.
+
+An experiment temporarily bypassed `Codec::commands_` and its pump **for
+appsrc decoder packet submission and normal output retrieval**, retaining
+the pump only on flush/reconfigure, as for the existing direct decoder. The
+normal production code was restored after profiling; the experiment did
+not introduce an additional permanent execution mode.
+
+Six alternating runs of the same one-worker, Release Dataset workload
+(64 random reads per B-frame configuration; median microseconds/read):
+
+| Input path | B=0 | B=2 |
+|---|---:|---:|
+| Direct synchronous pad push | 413.8 | 475.4 |
+| Default appsrc + MPDS pump | 1052.3 | 1050.1 |
+| Default appsrc, no MPDS input pump | 1049.0 | 1053.4 |
+| Bounded appsrc + MPDS pump | 478.7 | 523.0 |
+| Bounded appsrc, no MPDS input pump | 475.7 | 526.9 |
+
+Tracing actual compressed packet submissions per random Dataset read
+(64 requests per B-frame setting, *mean packets/read*):
+
+| Input path | B=0 | B=2 |
+|---|---:|---:|
+| Direct | 6.09 | 7.84 |
+| Default appsrc, no pump | 36.98 | 37.31 |
+| Bounded appsrc, no pump | 8.72 | 10.44 |
+
+A separate native C++ coroutine-only probe (one open, 1000 pseudo-random
+seeks of a 96-frame B=0 file) confirmed the mechanism across a longer run:
+6.48 compressed packets/read with direct input, **32.21** with default
+appsrc, and **9.42** with bounded appsrc; the corresponding read times
+were approximately **412**, **1423**, and **527 µs/read** respectively.
+These results show why an asynchronous source alone does not improve
+the request-driven Dataset reader: it permits large amounts of unnecessary
+decode work to run ahead of the requested timestamp.
+
+`perf stat` on that isolated 1000-read probe (three repeated processes,
+mean values, B=0) reported:
+
+| Input path | Task-clock | Instructions | Context switches |
+|---|---:|---:|---:|
+| Direct | 425 ms | 3.16 billion | 7 |
+| Default appsrc, no pump | 1529 ms | 10.52 billion | 3342 |
+| Bounded appsrc, no pump | 578 ms | 3.80 billion | 11684 |
+
+`perf record` attributed approximately 73% / 79% / 68% of sampled CPU
+cycles respectively to `libavcodec`; in absolute terms, decoder CPU work
+increases sharply when appsrc overfeeds. Interestingly, **bounded appsrc
+causes more context switches yet is far faster**. The primary regression
+is therefore unnecessary decoder work, not context switching alone.
+
+The residual 6–24% penalty of bounded appsrc is consistent with its
+separate streaming-thread handoff and approximately two or three extra
+compressed packets submitted per request. These contributions have not
+been partitioned individually. The principal 2–2.5x regression, however,
+is explained and reproduced by packet overfeeding and its elimination
+through bounded native backpressure.
+
+### Context-switch attribution and rejection gate (6 November 2026)
+
+The bounded appsrc path is **not equivalent in execution cost** to direct
+`gst_pad_push()`. Although the same GStreamer decoder processes the same
+compressed format, appsrc runs a separate source task, and the MP4 reader
+submits more access units before observing its target output. A new
+four-run `perf stat` queue-depth sweep on 1000 random H.264 B=0 reads
+found the following approximate medians (the local isolated native C++
+coroutine benchmark, with inline appsrc submissions and no MPDS input pump):
+
+| Decoder input | Read latency (µs) | Context switches/read | Instructions (billion per 1000 reads) |
+|---|---:|---:|---:|
+| Synchronous direct | 445 | 0.01 | 3.15 |
+| appsrc, unbounded | 1476 | 3.47 | 10.52 |
+| appsrc, max-buffers=1 | 536 | 12.48 | 3.78 |
+| appsrc, max-buffers=2 | 533 | 11.63 | 3.79 |
+| appsrc, max-buffers=3 | 556 | 11.57 | 3.82 |
+| appsrc, max-buffers=4 | 530 | 11.52 | 3.83 |
+
+Simply adjusting the native queue depth between one and four does **not**
+remove the extra wakeups. `perf record -e context-switches -g
+--call-graph dwarf,2048` on a 300-read bounded-appsrc run captured 1221
+sampled context-switch stacks out of approximately 3537 counted switch
+events. Among 695 sampled switch stacks on the Dataset executor thread,
+575 contained `gst_app_src_push_internal → g_cond_wait`; another 331
+sampled switches came from the `appsrc0:src` streaming thread, including
+102 containing `gst_app_src_create → g_cond_wait`. These are real producer/
+consumer condition-variable waits inside GStreamer, not MPDS command-queue
+dispatch. (The samples represent stacks, not exact counts of each call site.)
+
+**Performance acceptance decision:** under a strict requirement that a
+replacement decoder path add no latency or context-switch overhead relative
+to direct input, bounded appsrc **fails**. The transports are equivalent in
+codec algorithm and expected decoded output but not in scheduling or the
+amount of compressed data submitted. Keep direct decoder input. Do not
+conflate the large reduction from bounding appsrc with zero overhead, or
+claim that further queue tuning can guarantee parity.
+
+**Architectural implication:** the MPDS input command queue can be removed
+from an appsrc-based decoder without changing random-read performance
+materially. However, **unifying decoder input around appsrc is rejected
+under the zero-overhead acceptance criterion**: bounded input still adds
+many context switches and measurable latency. Preserve direct decoder
+input and native appsrc encoding. Any future reconsideration would require
+matched latency and context-switch parity plus native B-frame, seek, reset,
+flush, reconfiguration, hardware, and supported-version verification.
+Do not mistake the old unbounded appsrc numbers for an irreducible
+threading penalty, or the bounded result for zero overhead.
+
+### Final single-transport consolidation (6 November 2026)
+
+The native codec now uses **only `identity` + `gst_pad_push()`** for both
+decoders and encoders. The public decoder `direct_input` option, private
+`GStreamerInputMode`, all `appsrc` calls, mode-dependent caps/EOS/flush code
+and duplicate queued/direct test runs were removed. To avoid serializing
+independent encoders on the caller's executor, **encoder pipelines insert
+one GStreamer `queue` element** (four buffers; no byte/time limit) after
+`identity`. Decoder graphs have no such queue and retain their existing
+synchronous low-latency behavior. One transport remains; only the encoder
+needs a native GStreamer streaming task. The MPDS command pump still
+handles encoder input ordering and flush/reconfigure barriers.
+
+On the same Release x86 host, seven full Dataset benchmark runs measured
+random reads at **415/474 µs** (B=0/B=2, one decoder worker) and **282/286
+µs** (four workers), consistent with the earlier direct-mode measurements
+before consolidation. NVIDIA NVENC/NVDEC integration and smoke tests passed
+on the local RTX 4060; this does **not** constitute Jetson verification.
+
+Five-run 720p x264 multistream experiments also confirmed that `queue`
+restores genuine parallel encoding with the **shared** MPDS executor.
+The four-stream cases exercised B=0 and B=2 with all output packets counted.
+Timings vary across runs, so parity must be assessed on comparable repeated
+runs, not one pair of numbers. This removes `appsrc` without creating
+MPDS-managed encoder worker threads.
+
+**Dataset-level queue A/B (6 November 2026):** Added
+`benchmarks/dataset_multitrack_bench.cpp`. On x86_64 (Intel Core i5-12400F),
+Release, 1280×720 RGB24 → x264, encoder `threads=1`, 96 frames per track,
+five runs (median), pinned to CPUs 0–7. The measured interval is Dataset row
+writes plus close and MP4 finalization. Frame generation and post-write
+MP4/readback validation are outside the timed interval. The no-queue variant
+was a temporary local benchmark build only; the shipped implementation
+retains the GStreamer `queue`. The host's perf utility is not installed, so
+these are wall-time measurements rather than hardware-counter profiles.
+
+| B-frames | Tracks | Native queue: ms / aggregate FPS | No queue: ms / aggregate FPS |
+|---:|---:|---:|---:|
+| 0 | 1 | 388 / 247 | 460 / 209 |
+| 0 | 2 | 401 / 479 | 867 / 221 |
+| 0 | 4 | 446 / 860 | 1,736 / 221 |
+| 2 | 1 | 422 / 228 | 462 / 208 |
+| 2 | 2 | 457 / 420 | 930 / 206 |
+| 2 | 4 | 497 / 772 | 1,852 / 207 |
+
+Without the native queue, aggregate throughput remains almost flat as tracks
+are added. With it, four-track throughput reaches **3.7–3.9×** the no-queue
+result; single-track results remain in the same performance range. This
+confirms that the native GStreamer queue—not additional MPDS worker
+threads—is the necessary parallel-execution mechanism. All benchmark cases
+also verify per-track MP4 sample counts, exact PTS, and decoded payload
+markers.
 
 ## P0 direct-decoder hardening: independent frame reference (29 October 2026)
 

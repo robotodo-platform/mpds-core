@@ -82,13 +82,12 @@ int main() {
     rejects([] { (void)(Fraction(INT64_MAX, 1) + Fraction(1, 1)); });
     rejects([] { (void)(Fraction(INT64_MIN, 1) - Fraction(1, 1)); });
 
-    // The encoder's 30000/1001 frame clock and MP4's 30000 timescale preserve
-    // these rational frame timestamps exactly. Nanosecond rounding is rejected.
+    // MP4's 30000 timescale preserves these rational frame timestamps exactly.
+    // Nanosecond rounding is rejected.
     auto file = std::make_shared<mpds::utils::MemoryFile>();
     {
         auto options = video_create_options();
         options.columns["frames"].timescale = 30000;
-        options.columns["frames"].framerate = 30000.0 / 1001.0;
         options.spec = video_schema({"frames"});
         auto writer = create_dataset(file, std::move(options));
         rejects([&] {

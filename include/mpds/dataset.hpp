@@ -9,9 +9,12 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <exception>
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -21,11 +24,12 @@
 
 namespace mpds::av {
 class MP4Container;
-class MP4VideoReader;
-class MP4VideoWriter;
+class MP4VideoTrackReader;
+class MP4VideoTrackWriter;
 } // namespace mpds::av
 
 namespace mpds::utils {
+class AsyncEvent;
 class SerialExecutor;
 } // namespace mpds::utils
 
@@ -49,8 +53,6 @@ struct ColumnCreateOptions {
     std::string encoder;
     std::any encoder_options;
     std::optional<std::uint32_t> timescale;
-    std::optional<std::uint64_t> bitrate;
-    std::optional<double> framerate;
 };
 
 struct CreateOptions {
@@ -96,6 +98,10 @@ class Dataset {
       private:
         friend class Dataset;
 
+        struct NextState {
+            std::atomic_flag active = ATOMIC_FLAG_INIT;
+        };
+
         struct TrackCursor {
             std::size_t track;
             std::string column;
@@ -108,6 +114,7 @@ class Dataset {
         Dataset* owner_;
         std::vector<TrackCursor> tracks_;
         std::optional<Timestamp> end_;
+        std::shared_ptr<NextState> next_state_ = std::make_shared<NextState>();
     };
 
     // Lazily traverses actual samples in [begin, end). Samples from different
@@ -131,17 +138,35 @@ class Dataset {
     utils::Task<std::vector<Row>> read_batch_impl(std::vector<Timestamp> timestamps,
                                                   std::optional<std::vector<std::string>> columns,
                                                   ReadMode mode);
+    class OperationGuard;
+    class CloseGuard;
+    class WriteTicket;
+    class WriteGuard;
+    void begin_operation();
+    void finish_operation();
+    void abandon_close();
+    utils::Task<void> acquire_write();
+    void cancel_write(std::uint64_t ticket);
+    void release_write();
 #ifndef __EMSCRIPTEN__
     std::shared_ptr<utils::SerialExecutor> owned_executor_;
 #endif
     utils::Schedule executor_;
     std::unique_ptr<av::MP4Container> storage_;
-    std::atomic_flag active_ = ATOMIC_FLAG_INIT;
+    mutable std::mutex state_mutex_;
+    std::shared_ptr<utils::AsyncEvent> state_changed_;
+    std::size_t active_operations_ = 0;
+    bool closing_ = false;
+    bool close_in_progress_ = false;
+    bool write_active_ = false;
+    std::uint64_t next_write_ticket_ = 0;
+    std::deque<std::uint64_t> write_waiters_;
+    std::exception_ptr close_error_;
     DatasetSpec spec_;
     std::unordered_map<std::string, ImageSpec> image_specs_;
     std::unordered_map<std::string, std::size_t> columns_;
-    std::unordered_map<std::string, std::unique_ptr<av::MP4VideoWriter>> writers_;
-    std::unordered_map<std::string, std::unique_ptr<av::MP4VideoReader>> readers_;
+    std::unordered_map<std::string, std::unique_ptr<av::MP4VideoTrackWriter>> writers_;
+    std::unordered_map<std::string, std::unique_ptr<av::MP4VideoTrackReader>> readers_;
     bool closed_ = false;
     bool writer_failed_ = false;
 };

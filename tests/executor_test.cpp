@@ -6,6 +6,7 @@
 #include <future>
 #include <memory>
 #include <thread>
+#include <vector>
 
 using mpds::utils::AsyncEvent;
 using mpds::utils::Schedule;
@@ -43,6 +44,36 @@ int main() {
         assert(completed == 1);
         assert(resumed == test_executor().thread_id());
         assert(resumed != std::this_thread::get_id());
+    }
+    {
+        // A shared availability/drain event must wake every concurrent waiter.
+        auto event = std::make_shared<AsyncEvent>();
+        std::atomic<int> completed{0};
+        std::vector<Task<void>> tasks;
+        for (int i = 0; i < 8; ++i)
+            tasks.emplace_back(observe_event(event, executor, completed));
+        for (auto& task : tasks)
+            task.start();
+        event->signal();
+        for (auto& task : tasks)
+            task.get();
+        assert(completed == 8);
+    }
+    {
+        auto event = std::make_shared<AsyncEvent>();
+        std::atomic<int> completed{0};
+        auto cancelled = std::make_unique<Task<void>>(
+            observe_event(event, executor, completed));
+        auto first = observe_event(event, executor, completed);
+        auto second = observe_event(event, executor, completed);
+        cancelled->start();
+        first.start();
+        second.start();
+        cancelled.reset();
+        event->signal();
+        first.get();
+        second.get();
+        assert(completed == 2);
     }
     {
         // Hold the serial executor while the callback is queued, then cancel.

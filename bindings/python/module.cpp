@@ -49,17 +49,12 @@ NB_MODULE(mpds_core, module) {
 
     nb::class_<ColumnCreateOptions>(module, "ColumnCreateOptions")
         .def("__init__", [](ColumnCreateOptions* self, std::string encoder,
-                            std::optional<Device> device,
-                            std::optional<std::uint64_t> bitrate,
-                            std::optional<double> framerate) {
+                            std::optional<Device> device) {
             new (self) ColumnCreateOptions();
             self->encoder = std::move(encoder);
             if (device)
                 self->encoder_options = av::GStreamerEncoderOptions{.device = *device};
-            self->bitrate = bitrate;
-            self->framerate = framerate;
-        }, "encoder"_a = "", "device"_a = nb::none(),
-           "bitrate"_a = nb::none(), "framerate"_a = nb::none());
+        }, "encoder"_a = "", "device"_a = nb::none());
 
     nb::class_<ColumnOpenOptions>(module, "ColumnOpenOptions")
         .def("__init__", [](ColumnOpenOptions* self, std::string decoder,

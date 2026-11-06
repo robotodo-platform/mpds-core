@@ -355,11 +355,10 @@ EMSCRIPTEN_KEEPALIVE int mpds_wasm_verify_decoder(int count, int resets) {
     }
 }
 
-EMSCRIPTEN_KEEPALIVE int mpds_wasm_encoder_open(int width, int height, int bitrate, int fps) {
+EMSCRIPTEN_KEEPALIVE int mpds_wasm_encoder_open(int width, int height) {
     try {
         encoder = mpds::test::make_browser_webcodecs_encoder(
-            {static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height),
-             static_cast<std::uint32_t>(bitrate), static_cast<std::uint32_t>(fps), 30});
+            {static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height), 30});
         encoded_packets.clear();
         encoded_parameters.reset();
         encoded_seen.clear();
@@ -441,12 +440,12 @@ EMSCRIPTEN_KEEPALIVE int mpds_wasm_encoder_drain() {
     }
 }
 
-EMSCRIPTEN_KEEPALIVE int mpds_wasm_encoder_reconfigure(int bitrate) {
+EMSCRIPTEN_KEEPALIVE int mpds_wasm_encoder_reconfigure() {
     try {
-        if (!encoder || bitrate <= 0)
+        if (!encoder)
             throw std::logic_error("encoder reconfiguration requires an active encoder");
         encoder->reconfigure_encoder(
-            {"avc1.4d001f", 64, 64, static_cast<std::uint64_t>(bitrate), 25.0});
+            {"avc1.42001f", 64, 64, mpds::PixelFormat::RGB24});
         return 0;
     } catch (const std::exception& e) {
         return fail("encoder reconfigure", e);

@@ -38,9 +38,8 @@ class GStreamerProperty {
 
 using GStreamerProperties = std::vector<std::pair<std::string, GStreamerProperty>>;
 
-// Optional advanced controls. The backend owns pipeline assembly, caps, and
-// parser/color-conversion elements. Common bitrate/framerate/size settings
-// belong to VideoEncoderConfig, not these options.
+// Backend-specific controls. The backend owns pipeline assembly, caps,
+// parser/color-conversion elements, and plugin property interpretation.
 struct GStreamerEncoderOptions {
     GStreamerProperties properties;
     std::optional<Device> device;
@@ -51,7 +50,6 @@ struct GStreamerEncoderOptions {
 
 struct GStreamerDecoderOptions {
     GStreamerProperties properties;
-    bool direct_input = true;
     std::optional<Device> device;
     std::shared_ptr<GStreamerCudaContext> cuda_context;
 };

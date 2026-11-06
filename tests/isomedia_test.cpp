@@ -429,12 +429,14 @@ int main() {
         // Encoded packets are preserved and unsupported configuration changes are rejected.
         {
             auto source = mp4.video_config(1);
-            auto typed = mp4.read_video_sample(1, 0);
+            auto unconfigured = mp4.read_video_sample(1, 0);
+            assert(!unconfigured.config && unconfigured.packet);
+            auto typed = mp4.read_video_sample(1, 0, true);
             assert(typed.config == source);
             assert(typed.packet);
             auto next = mp4.read_video_sample(1, 1);
             assert(!next.config && next.packet);
-            auto jumped = mp4.read_video_sample(1, 0);
+            auto jumped = mp4.read_video_sample(1, 0, true);
             assert(jumped.config == typed.config && jumped.packet);
             auto native = std::move(*typed.packet);
             const auto sample = mp4.read_sample(1, 0);
@@ -715,6 +717,35 @@ int main() {
             ambiguous = true;
         }
         assert(ambiguous);
+    }
+    // Regression: GPAC's constant-size/duration path must not combine samples
+    // from distinct source chunks when small samples are interleaved.
+    {
+        constexpr int tracks = 4;
+        constexpr int samples = 16;
+        auto file = std::make_shared<mpds::utils::MemoryFile>();
+        {
+            mpds::av::MP4Container writer(file, mpds::av::MP4Container::Mode::Write);
+            for (int track = 0; track < tracks; ++track)
+                writer.add_data_track(1000);
+            for (int sample = 0; sample < samples; ++sample)
+                for (int track = 0; track < tracks; ++track)
+                    writer.write_data_sample(
+                        track, mpds::utils::Fraction(sample, 1000),
+                        {static_cast<std::uint8_t>(track), static_cast<std::uint8_t>(sample)});
+            writer.finalize();
+        }
+        mpds::av::MP4Container reader(file);
+        for (int track = 0; track < tracks; ++track) {
+            assert(reader.count(track) == samples);
+            for (int sample = 0; sample < samples; ++sample) {
+                const auto actual = reader.read_sample(track, sample);
+                assert(actual.timestamp == sample);
+                assert((actual.payload == mpds::av::Bytes{
+                                              static_cast<std::uint8_t>(track),
+                                              static_cast<std::uint8_t>(sample)}));
+            }
+        }
     }
     std::cout << "GPAC memory file roundtrip passed\n";
 }

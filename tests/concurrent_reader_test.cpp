@@ -135,8 +135,60 @@ int main() {
             }
     assert(io->bytes_read() == before);
 
+    // A single container is also safe to read from multiple threads. Unlike
+    // forks, its GPAC handle/cursor and lazy indexes must be serialized.
+    auto shared = std::make_shared<MP4Container>(io);
     io->enable_delay();
     std::atomic<bool> correct{true};
+    std::barrier same_handle_start(workers);
+    std::vector<std::thread> same_handle_threads;
+    for (int w = 0; w < workers; ++w) {
+        same_handle_threads.emplace_back([&, w] {
+            try {
+                same_handle_start.arrive_and_wait();
+                for (int i = 0; i < 20; ++i) {
+                    const auto track = static_cast<std::size_t>((w + i) % 5);
+                    const auto index =
+                        static_cast<std::size_t>((w + 3 * i) % expected[track].size());
+                    const auto& want = expected[track][index];
+                    const auto actual = shared->read_sample(track, index);
+                    if (actual.payload != want.payload || actual.timestamp != want.timestamp ||
+                        actual.dts != want.dts || actual.keyframe != want.keyframe)
+                        correct = false;
+                    if (!shared->find_sample_index(track, want.timestamp,
+                                                   MP4Container::SearchMode::Exact) ||
+                        shared->count(track) != expected[track].size())
+                        correct = false;
+                    (void)shared->find_sync_sample_index(track, index);
+                    if (shared->metadata("sample_todo") != primary->metadata("sample_todo"))
+                        correct = false;
+                    if (track < 4) {
+                        const auto video = shared->read_video_sample(track, index, true);
+                        if (!video.config || !video.packet || video.packet->data != want.payload)
+                            correct = false;
+                        const auto packet_only = shared->read_video_sample(track, index);
+                        if (packet_only.config || !packet_only.packet ||
+                            packet_only.packet->data != want.payload)
+                            correct = false;
+                    }
+                    if (w == 0 && i == 5) {
+                        auto fork = shared->fork_reader();
+                        if (fork->read_sample(track, index).payload != want.payload)
+                            correct = false;
+                    }
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "same-container concurrent read failed: %s\n", e.what());
+                correct = false;
+            } catch (...) {
+                correct = false;
+            }
+        });
+    }
+    for (auto& thread : same_handle_threads)
+        thread.join();
+    assert(correct);
+
     std::barrier start(workers);
     std::vector<std::thread> threads;
     for (int w = 0; w < workers; ++w) {

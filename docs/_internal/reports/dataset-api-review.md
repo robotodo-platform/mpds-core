@@ -53,16 +53,15 @@ be sparse under `Exact` and filled independently per column under `Previous`.
 The latter is an as-of/zero-order-hold lookup. It is not used by `read_range`,
 which only returns stored samples.
 
-## Dataset::Impl
+## Dataset ownership
 
-Keep the private implementation object. It owns the MP4Container, serial
-executor, encoder/decoder lifetimes, per-column decoder reorder/seek state,
-writer clock state, operation guard and close/failure state. Putting these
-members in Dataset's header would expose backend/container dependencies and
-make the class layout depend on implementation details. The Pimpl is one
-indirection and one allocation per Dataset, not an additional runtime
-dispatch layer. It does not justify splitting these fields into more
-headers/classes without a separate responsibility boundary.
+The earlier Pimpl proposal was not retained. Dataset owns its schema,
+operation/lifecycle coordination and per-column track readers/writers
+directly; MP4Container and track types remain private implementation details
+behind forward declarations. This avoids an extra allocation and indirection
+without exposing GPAC or GStreamer types in the Dataset header. Seek/reorder
+state belongs to MP4VideoTrackReader, encoder/timestamp state belongs to
+MP4VideoTrackWriter, and MP4 persistence/indexing belongs to MP4Container.
 
 ## Construction and runtime codec configuration
 

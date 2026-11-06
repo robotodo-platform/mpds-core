@@ -148,13 +148,13 @@ replace the latest audit snapshot rather than accumulating a diary.
   WebCodecs for browsers. Address random-seek performance within the
   existing implementation, prioritizing native frame layout, strides,
   buffer ownership and avoiding implicit packing/host copies.
-- **Concurrent Dataset I/O:** Same-Dataset overlapping reads and concurrent
-  write submissions are non-P0 goals. Reads require independent codec/seek
-  state; writes retain serialized MP4 mutations and ordered commits.
-  **Live reads of an unfinished MP4 are out of scope.** Readers use finalized
-  datasets; no MP4 snapshot/fragment publication design is required now.
-  Implement overlapping reads first, concurrent write submissions second,
-  and parallel direct encoding only after both.
+- **Concurrent Dataset I/O (M4 complete 6 November 2026):** Same-Dataset
+  overlapping reads use independent per-track decoder contexts; concurrent
+  write submissions are ordered by a FIFO row gate, with MP4 mutations
+  serialized by MP4Container. GStreamer-native encoder queues provide
+  parallel execution across tracks without MPDS worker threads. Close drains
+  accepted operations and rejects new ones. **Live reads of an unfinished
+  MP4 remain out of scope.**
 - **Data model:** Dataset is an MP4-backed **MPDS** dataset; generic
   MP4 inspection belongs to the container. V2 `DatasetSpec` column names
   resolve through native MP4 track titles. Physical track indexes and IDs
@@ -225,28 +225,39 @@ the data-path transformations. Reassess it during graph/lifecycle cleanup.
 
 ### Findings by priority
 
-1. **P0 — The GStreamer implementation has excessive structural complexity.**
-   `src/codecs/av_gstreamer/codec.cpp` (~1,500 lines) mixes codec-ID/caps
-   handling, dynamic GObject properties, pixel mapping, timestamp restoration,
-   GStreamer graph construction and destruction, direct/queued input,
-   encode/decode transport, and backend factories. Its `Backend<Encoding>`
-   combines two materially different directions behind `if constexpr`.
-   `session.cpp` (~600 lines) then layers a second generic
-   `Driver<Input, Output>` over `Backend`, with `Core`, `Reconfigure`,
-   a command variant, a coroutine pump, flush barriers, restart/spare
-   sessions, generation tracking and decoder-only state. A simple Dataset
-   write or decode has to cross this entire structure. These are
-   responsibility/ownership problems, not formatting defects.
+1. **P0 — GStreamer backend/session layering: resolved 6 November 2026.**
+   Removed `av_gstreamer/backend.hpp` and `session.cpp` and their CMake entry.
+   The templated `Backend<Encoding>`, generic `Driver`, separate `Core` and
+   `Session` alias are gone. `codec.cpp` now owns the concrete GStreamer
+   `Pipeline` and one shared `Codec` lifecycle implementation. The latter
+   owns command ordering, flush/reconfigure barriers, coroutine scheduling,
+   output delivery, reset and cancellation; the pipeline owns the Gst graph,
+   caps, timestamps and native resource lifetime. No public codec contract or
+   runtime behavior was changed in this consolidation.
 
-   **Refactor gate:** Preserve the existing `VideoEncoder`/`VideoDecoder`
-   interfaces; prefer concrete direction-specific internal implementations
-   with visibly owned state and a *small* shared GStreamer graph/lifetime
-   mechanism only where it genuinely eliminates duplication. Avoid a new
-   transport framework or a file split done merely to reduce line counts.
-   First resolve whether midstream reconfiguration remains in scope.
-   Retain direct/queued modes until measured evidence justifies removing
-   either, and preserve exact PTS/DTS, seek/rewind, B-frame, cancellation,
-   error propagation and CUDA ownership behavior.
+   **Remaining review item:** `codec.cpp` still combines graph construction,
+   encoder/decoder pipeline behavior and shared lifecycle code, with direction-specific
+   behavior selected by `if constexpr`. Do not split it into more files or
+   add another abstraction by default. Only separate direction-specific code
+   if a concrete reduction in complexity is demonstrated. Preserve exact
+   PTS/DTS, seek/rewind, B-frame, cancellation, error propagation and CUDA
+   ownership behavior.
+
+   The 6 November appsrc-only experiment (see
+   [random-seek profile](reports/video-random-seek-profile.md)) found that
+   **unbounded appsrc overfeeds compressed packets during random seeks**.
+   Removing MPDS's decoder command pump does not change the latency; native
+   appsrc backpressure eliminates most of the excess decoder work. Bounded
+   appsrc retains a smaller 6–24% random-read gap and about 11–12
+   context switches/read versus nearly zero for direct input. `perf`
+   attributes producer stalls to `gst_app_src_push_internal → g_cond_wait`.
+   **Resolution — single transport:** Both codec directions now use
+   `identity` + `gst_pad_push()`. Only the encoder inserts GStreamer's native
+   `queue` to preserve parallel execution; decoding uses synchronous
+   downstream backpressure. `appsrc`, input-mode flags and duplicated
+   queued/direct test variants have been removed. The remaining MPDS codec
+   command pump handles encoder submissions and codec flush/reconfigure barriers,
+   not a second GStreamer input mechanism.
 
 2. **P0 — Hardware frames still cross a CPU boundary.**
    `src/codecs/av_gstreamer/codec.cpp`:
@@ -264,8 +275,8 @@ the data-path transformations. Reassess it during graph/lifecycle cleanup.
    failure persistence needs an explicit I/O policy decision, not an
    unreviewed Dataset workaround.
 
-4. **P1 — Reconfiguration machinery survives the proposed deferral.**
-   `src/codecs/av_gstreamer/session.cpp` implements ordered `Change`
+4. **P1 — Reconfiguration machinery remains in the native codec lifecycle.**
+   `src/codecs/av_gstreamer/codec.cpp` implements ordered `Change`
    commands, drain/reconfigure barriers and generation tracking;
    `av_webcodecs/codec.cpp` independently supports runtime reconfiguration.
    GStreamer and browser tests exercise it. Ordinary Dataset writes
@@ -288,8 +299,7 @@ the data-path transformations. Reassess it during graph/lifecycle cleanup.
    and private GStreamer pipelines. Do not treat their output as proof
    of normal `Dataset::create/open` performance against PyAV/TorchCodec.
    Consolidate benchmark setup onto the normal API before the M2 gate;
-   preserve targeted direct/queued pipeline microbenchmarks separately if
-   they are still needed.
+   preserve historical direct/queued comparison findings as dated evidence.
 
 7. **P2 cleanup — Some reports describe retired interfaces.**
    `docs/_internal/reports/public-header-audit.md` still lists deleted
@@ -317,10 +327,10 @@ NVIDIA and Jetson tests are disabled; Emscripten is unavailable. No
 real-browser, Jetson, ASAN rerun or comparative throughput benchmark was
 performed for this audit. Existing uncommitted work was preserved.
 
-**Next decision:** Set the GStreamer lifecycle scope (especially midstream
-reconfiguration), then simplify the current `Backend<Encoding>` /
-`Driver<Input, Output>` stack without adding replacement abstraction
-layers. Check correctness after each self-contained refactor and measure
-direct/queued and seek performance before removing existing paths.
+**Next decision:** Decide whether externally exposed midstream GStreamer
+reconfiguration remains necessary. Then review the remaining
+`Pipeline<Encoding>` direction sharing and encoder command-pump lifecycle;
+remove an indirection only when its ordering/cancellation boundary is established.
+Do not recreate the removed backend/session layers under new names.
 Separately prioritize backend-native memory, non-destructive file creation,
 browser/Jetson validation and representative Dataset-level benchmarks.

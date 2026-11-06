@@ -270,11 +270,11 @@ async function nativeTest({ mode, input }) {
   }
   if (mode === "encode" || mode === "encode_image" || mode === "encode_negative" ||
       mode === "encode_reconfigure") {
-    ok(wasm._mpds_wasm_encoder_open(64, 64, 500000, 25), "encoder open");
+    ok(wasm._mpds_wasm_encoder_open(64, 64), "encoder open");
     try {
       for (let i = 0; i < input.reference.length; ++i) {
         if (mode === "encode_reconfigure" && i === 24)
-          ok(wasm._mpds_wasm_encoder_reconfigure(850000), "ordered bitrate reconfigure");
+          ok(wasm._mpds_wasm_encoder_reconfigure(), "ordered codec reconfigure");
         ok(transfer(input.reference[i], mode === "encode_image" ?
           "_mpds_wasm_encoder_submit_image" : "_mpds_wasm_encoder_submit",
           i * 40000 + referenceOffset, Number(i === 0)), "encoder submit");
@@ -436,7 +436,7 @@ for (const [label, mode, bframes] of [
   ["destroy pending decoder", "destroy", 2],
   ["encode C++ and decode C++", "encode", 0],
   ["typed Image encode and decode", "encode_image", 0],
-  ["encoder ordered bitrate reconfiguration", "encode_reconfigure", 0],
+  ["encoder ordered codec reconfiguration", "encode_reconfigure", 0],
   ["encoder and decoder with signed negative timestamps", "encode_negative", 0],
   ["Dataset mixed tracks open-GOP seeks", "dataset", 2],
 ]) {

@@ -23,7 +23,6 @@ using Bytes = std::vector<std::uint8_t>;
 // quantization belongs only to the browser transport, never the public API.
 enum class CodecState { Unconfigured, Configured, Closed };
 enum class PacketType { Key, Delta };
-struct GStreamerCudaContext;
 
 struct Packet {
     Bytes data;
@@ -55,8 +54,6 @@ struct VideoEncoderConfig {
     std::string codec_id;
     std::uint32_t width = 0;
     std::uint32_t height = 0;
-    std::optional<std::uint64_t> bitrate;
-    std::optional<double> framerate;
     PixelFormat input_pixel_format = PixelFormat::RGB24;
 };
 
@@ -77,6 +74,8 @@ class VideoDecoder {
   public:
     virtual ~VideoDecoder() = default;
     virtual CodecState state() const noexcept = 0;
+    // Pending inputs awaiting backend dispatch; synchronous submission has no
+    // dispatch queue and returns zero.
     virtual std::size_t decode_queue_size() const noexcept = 0;
     // A sample's configuration is applied before its packet. A config-only
     // sample starts/reconfigures the decoder without submitting a packet.

@@ -1,8 +1,9 @@
 #include "mpds/dataset.hpp"
+#include "container/mp4_video_track_reader.hpp"
+#include "container/mp4_video_track_writer.hpp"
 #include "mpds/codecs/av_codec.hpp"
 #include "mpds/container/mp4.hpp"
-#include "container/mp4_video_reader.hpp"
-#include "container/mp4_video_writer.hpp"
+#include "utils/async_event.hpp"
 #ifndef __EMSCRIPTEN__
 #include "mpds/utils/executor.hpp"
 #endif
@@ -16,69 +17,100 @@
 namespace mpds {
 using utils::Fraction;
 
-namespace {
-class OperationGuard {
+class Dataset::OperationGuard {
   public:
-    explicit OperationGuard(std::atomic_flag& flag) : flag(flag) {
-        if (flag.test_and_set())
-            throw std::logic_error("concurrent Dataset operations are not supported");
+    explicit OperationGuard(Dataset& owner) : owner_(&owner) {
+        owner_->begin_operation();
     }
 
+    OperationGuard(const OperationGuard&) = delete;
+    OperationGuard& operator=(const OperationGuard&) = delete;
+
     ~OperationGuard() {
-        flag.clear();
+        if (owner_)
+            owner_->finish_operation();
     }
 
   private:
-    std::atomic_flag& flag;
+    Dataset* owner_;
 };
 
-ImageSpec require_image_spec(const DType& dtype, std::string_view name) {
+class Dataset::CloseGuard {
+  public:
+    explicit CloseGuard(Dataset& owner) : owner_(&owner) {}
+
+    CloseGuard(const CloseGuard&) = delete;
+    CloseGuard& operator=(const CloseGuard&) = delete;
+
+    ~CloseGuard() {
+        if (armed_ && !complete_)
+            owner_->abandon_close();
+    }
+
+    void arm() noexcept {
+        armed_ = true;
+    }
+
+    void complete() noexcept {
+        complete_ = true;
+    }
+
+  private:
+    Dataset* owner_;
+    bool armed_ = false;
+    bool complete_ = false;
+};
+
+class Dataset::WriteTicket {
+  public:
+    WriteTicket(Dataset& owner, std::uint64_t ticket) : owner_(&owner), ticket_(ticket) {}
+
+    WriteTicket(const WriteTicket&) = delete;
+    WriteTicket& operator=(const WriteTicket&) = delete;
+
+    ~WriteTicket() {
+        if (owner_ && !acquired_)
+            owner_->cancel_write(ticket_);
+    }
+
+    void mark_acquired() noexcept {
+        acquired_ = true;
+    }
+
+  private:
+    Dataset* owner_;
+    std::uint64_t ticket_;
+    bool acquired_ = false;
+};
+
+class Dataset::WriteGuard {
+  public:
+    explicit WriteGuard(Dataset& owner) : owner_(&owner) {}
+
+    WriteGuard(const WriteGuard&) = delete;
+    WriteGuard& operator=(const WriteGuard&) = delete;
+
+    ~WriteGuard() {
+        if (owner_)
+            owner_->release_write();
+    }
+
+  private:
+    Dataset* owner_;
+};
+
+namespace {
+const ImageSpec& require_image_spec(const DType& dtype, std::string_view name) {
     const auto* image = std::get_if<ImageSpec>(&dtype);
     if (!image)
         throw std::invalid_argument("Dataset supports video columns only: " + std::string(name));
-    if (image->pixel_format && *image->pixel_format != PixelFormat::RGB24 &&
-        *image->pixel_format != PixelFormat::GRAY8 &&
-        *image->pixel_format != PixelFormat::YUV420P &&
-        *image->pixel_format != PixelFormat::NV12)
-        throw std::invalid_argument("unsupported image pixel format for Dataset column: " +
-                                    std::string(name));
-    if (image->shape) {
-        const auto& shape = *image->shape;
-        const auto rgb = image->pixel_format == PixelFormat::RGB24;
-        if ((shape.size() != 2 && shape.size() != 3) ||
-            (image->pixel_format && shape.size() != (rgb ? 3u : 2u)) ||
-            !shape[0] || !shape[1] || shape[0] > UINT32_MAX || shape[1] > UINT32_MAX ||
-            (shape.size() == 3 && shape[2] != 3) ||
-            (image->pixel_format &&
-             (*image->pixel_format == PixelFormat::YUV420P ||
-              *image->pixel_format == PixelFormat::NV12) &&
-             (shape[0] % 2 || shape[1] % 2)))
-            throw std::invalid_argument("invalid image dimensions for Dataset column: " +
-                                        std::string(name));
-    }
     return *image;
-}
-
-void validate_video_spec(const DatasetSpec& spec) {
-    (void)spec.serialize();
-    for (const auto& [name, dtype] : spec.columns)
-        (void)require_image_spec(dtype, name);
-}
-
-void validate_image(const ImageSpec& spec, const std::shared_ptr<const Image>& image,
-                    std::string_view name) {
-    if (!image || (spec.pixel_format && image->pixel_format() != *spec.pixel_format) ||
-        (spec.shape && (image->height() != (*spec.shape)[0] ||
-                        image->width() != (*spec.shape)[1] ||
-                        (spec.shape->size() == 3 &&
-                         image->pixel_format() != PixelFormat::RGB24))))
-        throw std::invalid_argument("image does not match Dataset column specification: " +
-                                    std::string(name));
 }
 
 } // namespace
 
-Dataset::Dataset(utils::Schedule schedule) : executor_(std::move(schedule)) {
+Dataset::Dataset(utils::Schedule schedule)
+    : executor_(std::move(schedule)), state_changed_(std::make_shared<utils::AsyncEvent>()) {
     if (!executor_) {
 #ifndef __EMSCRIPTEN__
         owned_executor_ = std::make_shared<utils::SerialExecutor>();
@@ -98,6 +130,86 @@ Dataset::Dataset(utils::Schedule schedule) : executor_(std::move(schedule)) {
 }
 
 Dataset::~Dataset() = default;
+
+void Dataset::begin_operation() {
+    std::lock_guard lock(state_mutex_);
+    if (closing_ || closed_)
+        throw std::logic_error("Dataset is closing or closed");
+    ++active_operations_;
+}
+
+void Dataset::finish_operation() {
+    bool drained = false;
+    {
+        std::lock_guard lock(state_mutex_);
+        if (active_operations_ == 0)
+            std::terminate();
+        drained = --active_operations_ == 0;
+    }
+    if (drained)
+        state_changed_->signal();
+}
+
+void Dataset::abandon_close() {
+    bool wake = false;
+    {
+        std::lock_guard lock(state_mutex_);
+        if (close_in_progress_) {
+            close_in_progress_ = false;
+            wake = true;
+        }
+    }
+    if (wake)
+        state_changed_->signal();
+}
+
+utils::Task<void> Dataset::acquire_write() {
+    std::uint64_t ticket;
+    {
+        std::lock_guard lock(state_mutex_);
+        ticket = next_write_ticket_++;
+        write_waiters_.push_back(ticket);
+    }
+    WriteTicket queued(*this, ticket);
+
+    for (;;) {
+        const auto observed = state_changed_->version();
+        {
+            std::lock_guard lock(state_mutex_);
+            if (!write_active_ && !write_waiters_.empty() && write_waiters_.front() == ticket) {
+                write_waiters_.pop_front();
+                write_active_ = true;
+                queued.mark_acquired();
+                co_return;
+            }
+        }
+        co_await state_changed_->wait(observed, executor_);
+    }
+}
+
+void Dataset::cancel_write(std::uint64_t ticket) {
+    bool wake = false;
+    {
+        std::lock_guard lock(state_mutex_);
+        const auto found = std::find(write_waiters_.begin(), write_waiters_.end(), ticket);
+        if (found != write_waiters_.end()) {
+            wake = found == write_waiters_.begin();
+            write_waiters_.erase(found);
+        }
+    }
+    if (wake)
+        state_changed_->signal();
+}
+
+void Dataset::release_write() {
+    {
+        std::lock_guard lock(state_mutex_);
+        if (!write_active_)
+            std::terminate();
+        write_active_ = false;
+    }
+    state_changed_->signal();
+}
 
 void Dataset::set_schema(DatasetSpec spec) {
     for (const auto& [name, dtype] : spec.columns) {
@@ -120,7 +232,6 @@ utils::Task<std::unique_ptr<Dataset>> Dataset::create(std::shared_ptr<utils::Fil
                                                       CreateOptions options) {
     if (!file)
         throw std::invalid_argument("Dataset requires a non-null FileIO");
-    validate_video_spec(options.spec);
     // Validate every option before creating an MP4 track.
     for (const auto& [name, setting] : options.columns) {
         const auto entry = std::find_if(options.spec.columns.begin(), options.spec.columns.end(),
@@ -173,18 +284,19 @@ utils::Task<std::unique_ptr<Dataset>> Dataset::open(std::shared_ptr<utils::FileI
         const auto found = options.columns.find(name);
         const ColumnOpenOptions defaults;
         const auto& setting = found == options.columns.end() ? defaults : found->second;
-        dataset->readers_.emplace(name, std::make_unique<av::MP4VideoReader>(
-                                            *dataset->storage_, *index, setting.decoder,
-                                            setting.decoder_options,
-                                            dataset->image_specs_.at(name).pixel_format,
-                                            dataset->executor_));
+        dataset->readers_.emplace(
+            name, std::make_unique<av::MP4VideoTrackReader>(
+                      *dataset->storage_, *index, setting.decoder, setting.decoder_options,
+                      dataset->image_specs_.at(name).pixel_format, dataset->executor_));
     }
     co_return dataset;
 }
 
 utils::Task<void> Dataset::write(Timestamp timestamp, Row values) {
+    OperationGuard operation(*this);
     co_await utils::schedule_on(executor_);
-    OperationGuard guard(active_);
+    co_await acquire_write();
+    WriteGuard write_guard(*this);
     if (closed_ || writer_failed_ || storage_->mode() != av::MP4Container::Mode::Write)
         throw std::logic_error("dataset is not writable");
     // Preflight the complete row before any codec or storage side effect.
@@ -193,16 +305,18 @@ utils::Task<void> Dataset::write(Timestamp timestamp, Row values) {
         if (writer == writers_.end())
             throw std::out_of_range("unknown column: " + name);
         writer->second->validate_timestamp(timestamp);
-        validate_image(image_specs_.at(name), value, name);
+        if (!value)
+            throw std::invalid_argument("Dataset image cannot be null: " + name);
+        image_specs_.at(name).validate(*value);
     }
     try {
         // All encoders use the same first-frame configuration path. Schema fields
         // constrain images but never introduce implicit defaults into metadata.
         for (const auto& [name, value] : values) {
-            writers_.at(name)->configure(*value);
+            co_await writers_.at(name)->configure(*value);
         }
         for (auto& [name, value] : values) {
-            writers_.at(name)->write(timestamp, std::move(value));
+            co_await writers_.at(name)->write(timestamp, std::move(value));
         }
     } catch (...) {
         writer_failed_ = true;
@@ -221,13 +335,14 @@ utils::Task<Row> Dataset::read(Timestamp timestamp,
 utils::Task<Row> Dataset::read_scheduled(Timestamp timestamp,
                                          std::optional<std::vector<std::string>> columns,
                                          ReadMode mode) {
+    OperationGuard operation(*this);
     co_await utils::schedule_on(executor_);
-    OperationGuard guard(active_);
     co_return co_await read_impl(timestamp, std::move(columns), mode);
 }
 
 utils::Task<Row> Dataset::read_impl(Timestamp timestamp,
-                                    std::optional<std::vector<std::string>> columns, ReadMode mode) {
+                                    std::optional<std::vector<std::string>> columns,
+                                    ReadMode mode) {
     if (closed_ || storage_->mode() != av::MP4Container::Mode::Read)
         throw std::logic_error("dataset is not readable");
     if (columns)
@@ -241,7 +356,9 @@ utils::Task<Row> Dataset::read_impl(Timestamp timestamp,
         if (columns && std::find(columns->begin(), columns->end(), name) == columns->end())
             continue;
         if (auto image = co_await readers_.at(name)->read(timestamp, search)) {
-            validate_image(image_specs_.at(name), image, name);
+            if (!image)
+                throw std::runtime_error("video decoder returned a null image: " + name);
+            image_specs_.at(name).validate(*image);
             result.emplace(name, std::move(image));
         }
     }
@@ -253,8 +370,20 @@ Dataset::AsyncIterator::AsyncIterator(Dataset* owner, std::vector<TrackCursor> t
     : owner_(owner), tracks_(std::move(tracks)), end_(end) {}
 
 utils::Task<std::optional<DatasetSample>> Dataset::AsyncIterator::next() {
+    const auto next_state = next_state_;
+    if (next_state->active.test_and_set(std::memory_order_acquire))
+        throw std::logic_error("concurrent next() calls on one Dataset iterator are not supported");
+
+    struct NextGuard {
+        std::shared_ptr<NextState> state;
+
+        ~NextGuard() {
+            state->active.clear(std::memory_order_release);
+        }
+    } next_guard{next_state};
+
+    OperationGuard operation(*owner_);
     co_await utils::schedule_on(owner_->executor_);
-    OperationGuard guard(owner_->active_);
     if (owner_->closed_ || owner_->storage_->mode() != av::MP4Container::Mode::Read)
         throw std::logic_error("dataset is not readable");
 
@@ -281,8 +410,7 @@ utils::Task<std::optional<DatasetSample>> Dataset::AsyncIterator::next() {
     const auto column = cursor.column;
     std::vector<std::string> selected_columns;
     selected_columns.push_back(column);
-    auto row =
-        co_await owner_->read_impl(*earliest, std::move(selected_columns), ReadMode::Exact);
+    auto row = co_await owner_->read_impl(*earliest, std::move(selected_columns), ReadMode::Exact);
     auto value = row.find(column);
     if (value == row.end())
         throw std::runtime_error("MPDS sample is missing at its indexed presentation time");
@@ -294,6 +422,7 @@ utils::Task<std::optional<DatasetSample>> Dataset::AsyncIterator::next() {
 Dataset::AsyncIterator Dataset::read_range(std::optional<Timestamp> begin,
                                            std::optional<Timestamp> end,
                                            std::optional<std::span<const std::string>> columns) {
+    OperationGuard operation(*this);
     if (closed_ || storage_->mode() != av::MP4Container::Mode::Read)
         throw std::logic_error("dataset is not readable");
     std::vector<AsyncIterator::TrackCursor> tracks;
@@ -303,8 +432,7 @@ Dataset::AsyncIterator Dataset::read_range(std::optional<Timestamp> begin,
             throw std::out_of_range("unknown column: " + name);
         const auto track = it->second;
         const auto count = storage_->count(track);
-        const auto first = begin ? storage_->lower_bound_presentation_index(track, *begin)
-                                 : 0;
+        const auto first = begin ? storage_->lower_bound_presentation_index(track, *begin) : 0;
         if (first < count)
             tracks.push_back({track, name, first, count});
     };
@@ -329,8 +457,8 @@ Dataset::read_batch(std::span<const Timestamp> timestamps,
 utils::Task<std::vector<Row>>
 Dataset::read_batch_impl(std::vector<Timestamp> timestamps,
                          std::optional<std::vector<std::string>> columns, ReadMode mode) {
+    OperationGuard operation(*this);
     co_await utils::schedule_on(executor_);
-    OperationGuard guard(active_);
     if (closed_ || storage_->mode() != av::MP4Container::Mode::Read)
         throw std::logic_error("dataset is not readable");
     std::vector<std::size_t> order(timestamps.size());
@@ -352,7 +480,6 @@ Dataset::read_batch_impl(std::vector<Timestamp> timestamps,
 
 void Dataset::initialize(DatasetSpec spec,
                          const std::map<std::string, ColumnCreateOptions>& options) {
-    OperationGuard guard(active_);
     if (closed_ || writer_failed_ || storage_->mode() != av::MP4Container::Mode::Write)
         throw std::logic_error("dataset is not writable");
     if (!storage_->tracks().empty())
@@ -364,12 +491,11 @@ void Dataset::initialize(DatasetSpec spec,
             const auto found = options.find(name);
             const ColumnCreateOptions defaults;
             const auto& setting = found == options.end() ? defaults : found->second;
-            auto encoder = av::make_video_encoder(setting.encoder, setting.encoder_options,
-                                                  executor_);
+            auto encoder =
+                av::make_video_encoder(setting.encoder, setting.encoder_options, executor_);
             const auto track = storage_->add_video_track(setting.timescale, 0, name);
-            writers_.emplace(name, std::make_unique<av::MP4VideoWriter>(
-                                       *storage_, track, std::move(encoder), setting.bitrate,
-                                       setting.framerate));
+            writers_.emplace(name, std::make_unique<av::MP4VideoTrackWriter>(
+                                       *storage_, track, std::move(encoder), executor_));
         }
         storage_->set_metadata("mpds_metadata", spec_.serialize());
     } catch (...) {
@@ -381,13 +507,60 @@ void Dataset::initialize(DatasetSpec spec,
 }
 
 utils::Task<void> Dataset::close() {
+    CloseGuard progress(*this);
+    bool leader = false;
+    {
+        std::lock_guard lock(state_mutex_);
+        if (closed_)
+            co_return;
+        if (close_error_)
+            std::rethrow_exception(close_error_);
+        if (!close_in_progress_) {
+            closing_ = true;
+            close_in_progress_ = true;
+            leader = true;
+            progress.arm();
+        }
+    }
+
     co_await utils::schedule_on(executor_);
-    OperationGuard guard(active_);
-    if (writer_failed_)
-        throw std::logic_error("dataset writer failed; cannot finalize");
-    if (closed_)
-        co_return;
+
+    if (!leader) {
+        for (;;) {
+            const auto observed = state_changed_->version();
+            std::exception_ptr error;
+            {
+                std::lock_guard lock(state_mutex_);
+                if (closed_)
+                    co_return;
+                if (close_error_)
+                    error = close_error_;
+                else if (!close_in_progress_) {
+                    close_in_progress_ = true;
+                    leader = true;
+                    progress.arm();
+                }
+            }
+            if (error)
+                std::rethrow_exception(error);
+            if (leader)
+                break;
+            co_await state_changed_->wait(observed, executor_);
+        }
+    }
+
     try {
+        for (;;) {
+            const auto observed = state_changed_->version();
+            {
+                std::lock_guard lock(state_mutex_);
+                if (active_operations_ == 0)
+                    break;
+            }
+            co_await state_changed_->wait(observed, executor_);
+        }
+        if (writer_failed_)
+            throw std::logic_error("dataset writer failed; cannot finalize");
         if (storage_->mode() == av::MP4Container::Mode::Write) {
             for (auto& [name, writer] : writers_)
                 co_await writer->flush();
@@ -397,15 +570,28 @@ utils::Task<void> Dataset::close() {
             storage_->finalize();
         }
         for (auto& [name, writer] : writers_)
-            writer->close();
+            co_await writer->close();
         for (auto& [name, reader] : readers_)
-            reader->close();
+            co_await reader->close();
+        {
+            std::lock_guard lock(state_mutex_);
+            closed_ = true;
+            close_in_progress_ = false;
+        }
+        state_changed_->signal();
+        progress.complete();
     } catch (...) {
         if (storage_->mode() == av::MP4Container::Mode::Write)
             writer_failed_ = true;
+        {
+            std::lock_guard lock(state_mutex_);
+            close_error_ = std::current_exception();
+            close_in_progress_ = false;
+        }
+        state_changed_->signal();
+        progress.complete();
         throw;
     }
-    closed_ = true;
 }
 
 } // namespace mpds

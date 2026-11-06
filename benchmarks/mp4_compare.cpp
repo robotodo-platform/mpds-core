@@ -71,8 +71,7 @@ std::unique_ptr<mpds::test::CodecCollector> decoder(bool cuda) {
                        : std::vector<mpds::av::detail::GStreamerElement>{{"avdec_h264",
                                                                           {{"max-threads", 1},
                                                                            {"thread-type", 2}}}},
-        mpds::av::detail::GStreamerCaps{"video/x-raw", {{"format", "I420"}}},
-        mpds::av::detail::GStreamerInputMode::Direct};
+        mpds::av::detail::GStreamerCaps{"video/x-raw", {{"format", "I420"}}}};
     config.image_output = std::getenv("MPDS_COMPARE_NATIVE_IMAGE") != nullptr;
     return mpds::test::make_gstreamer_codec(std::move(config));
 }

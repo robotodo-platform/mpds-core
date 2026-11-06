@@ -98,8 +98,9 @@ Expose a small synchronous Python wrapper over the C++ coroutine API:
 The current Python API is synchronous, so Task.get() is an appropriate
 initial bridge. Release the GIL while waiting for native work. Do not expose
 the custom C++ Task type as an apparent asyncio coroutine. The C++ Dataset
-currently rejects overlapping operations on one instance; the Python wrapper
-must serialize calls per Dataset until native concurrent-read support lands.
+admits overlapping reads and ordered concurrent write submissions. The
+synchronous wrapper can continue to use Task.get() at the Python boundary;
+do not add Python-side serialization or a second scheduling layer.
 
 Start with filesystem paths. A Python file-object adapter is feasible because
 FileIO is offset-based, but it must implement seek/read/write/truncate/flush
@@ -179,9 +180,11 @@ access remain deferred.
 the current Python-facing use case. The wrapper invokes C++ `Task::get()`
 only on the calling Python thread, releases the GIL while waiting and uses
 Dataset's existing native serial executor. Do not add another queue,
-thread pool, coroutine adapter or duplicate Dataset path. Preserve native
-rejection of overlapping same-Dataset operations; do not invent Python
-locking/parallelism. Returned Image planes must outlive Dataset close.
+thread pool, coroutine adapter or duplicate Dataset path. Native Dataset
+supports overlapping reads and ordered concurrent write submissions;
+the Python wrapper remains a synchronous boundary and adds no separate
+Python-side locking or scheduling policy. Returned Image planes must outlive
+Dataset close.
 Close deterministically; never finalize an unfinished writer silently in
 destructors.
 

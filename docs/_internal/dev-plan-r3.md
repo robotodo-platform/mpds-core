@@ -39,7 +39,7 @@ ownership must be correct. [Architecture and test plan](reports/image-tensor-int
 | **M1 — P0** | Verify video/MP4 correctness and persistence | Independent frame/PTS/DTS, seeking, EOS, error and resource-lifetime tests on the supported native/browser/hardware paths; explicitly agreed file/empty-writer policies |
 | **M2 — P0** | Establish Dataset performance parity | Matched PyAV/TorchCodec baselines on x86 and Jetson; identify and address measured overhead without relaxing correctness or adding libavcodec |
 | **M3b — P1** | Integrate the video engine with mpds-python | Thin V2 native binding and Python facade preserve supported video Dataset behavior; demonstrate measured end-to-end benefit |
-| **M4 — P1** | Add Dataset concurrency where needed | Overlapping reads on one Dataset, then concurrent write submissions, then parallel direct encoders; no live read/write of unfinished MP4 |
+| **M4 — P1 — completed 6 November 2026** | Add Dataset concurrency where needed | Overlapping reads on one Dataset, ordered concurrent write submissions, parallel direct encoders; no live read/write of unfinished MP4 |
 | **Deferred** | Wider features and deployment | Scalar/JSON/NPY/ArrayCodec, generic codec registration, nonvideo columns, provider switching and broader packaging, each behind a separate justification |
 
 ### M0 — Current consolidation and API gate
@@ -63,10 +63,10 @@ ownership must be correct. [Architecture and test plan](reports/image-tensor-int
   `pending_zero`, `Dataset::Impl`, the duplicated ordered-column list, and
   `read_impl(..., nested)`. Put presentation-index searches and decode-start
   selection in MP4Container; keep decoder progression, reordered output and
-  cancellation in one private per-track `MP4VideoReader`
-  (`src/container/mp4_video_reader.*`). Extract per-track encoder configuration,
-  timestamp ordering, sample draining and flush into `MP4VideoWriter`
-  (`src/container/mp4_video_writer.*`); remove Dataset's duplicate encoder,
+  cancellation in one private per-track `MP4VideoTrackReader`
+  (`src/container/mp4_video_track_reader.*`). Extract per-track encoder configuration,
+  timestamp ordering, sample draining and flush into `MP4VideoTrackWriter`
+  (`src/container/mp4_video_track_writer.*`); remove Dataset's duplicate encoder,
   encoder-options and last-written maps. Keep MP4Container responsible for
   sample persistence and indexing. No generic A/V/data reader framework is warranted
   while Dataset only supports video. Image validation stays in `dataset.cpp`,
@@ -374,12 +374,37 @@ Detailed PoC boundary and sequence: [Python binding evaluation](reports/python-d
 
 ### M4 — Dataset concurrency (after the performance baseline)
 
-1. Overlapping reads on the **same** Dataset: independent seek/decoder state
-   and cancellation, with concurrent access to shared immutable MP4 indexes.
-2. Concurrent write submissions: serialized MP4 mutation, per-column
-   ordering, writer failure and close semantics.
-3. Parallel direct encoding across columns, only after (1) and (2), with
-   measured improvements against queued processing.
+**Completed 6 November 2026.** Dataset now admits overlapping operations and
+tracks their lifetime independently of the serial coroutine dispatcher.
+
+1. **Reads:** concurrent reads on one Dataset acquire independent contexts
+   from each track's bounded decoder pool (up to four contexts per track).
+   Contexts own seek, reorder, flush and cancellation state; immutable MP4
+   indexes are shared, while the GPAC handle remains synchronized by
+   MP4Container. Cancelling a read releases both its context and Dataset
+   operation lease.
+2. **Writes:** concurrent submissions receive FIFO row tickets. A single row
+   owns the Dataset write gate until every selected column has been written,
+   preserving each track's strict timestamp order. MP4Container serializes
+   GPAC mutations. Cancelling a queued row removes its ticket. Close rejects
+   new work, drains accepted operations, then flushes/finalizes and closes
+   tracks; concurrent close callers share completion, and a cancelled close
+   leader releases ownership so a waiting caller can take over.
+3. **Parallel encoding:** retain one GStreamer input path
+   (identity + gst_pad_push()). Encoder graphs use GStreamer's native bounded
+   queue element to run independent tracks concurrently; no MPDS-managed
+   per-track worker or second queued/direct transport is needed. A
+   Dataset-level x86 Release benchmark below verifies the queue's effect.
+
+Validation: native CTest **21/21**, selected ASan tests **3/3**, and the
+Dataset concurrency/cancellation stress test **30/30**. A matching,
+fully TSan-instrumented GLib/GStreamer/FFmpeg/x264 build exposed and
+resolved an MPDS codec task/codec-mutex lock-order inversion. All three
+focused TSan tests passed 10/10 runs when explicitly suppressing
+dependency-only reports. The **unsuppressed dependency stack is not
+TSan-clean** (x264, GStreamer and GObject reports); these have not been
+modified, dismissed, or submitted upstream. See the
+[M4 TSan investigation](reports/dataset-concurrency-tsan.md).
 
 Finalized MP4 readers are in scope. Live reading of an MP4 while it is still
 being written is not.
