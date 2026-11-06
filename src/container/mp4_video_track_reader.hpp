@@ -36,14 +36,12 @@ class MP4VideoTrackReader final {
   private:
     struct Context;
     class ContextLease;
-    class ReadGuard;
 
     static constexpr std::size_t MaxDecoderContexts = 4;
 
     std::unique_ptr<Context> make_context();
     utils::Task<ContextLease> acquire_context();
-    utils::Task<std::shared_ptr<const Image>> read_context(Context& context,
-                                                           std::size_t target);
+    utils::Task<std::shared_ptr<const Image>> read_context(Context& context, std::size_t target);
     void release_context(Context* context);
     void finish_read();
     static void clear_progress(Context& context);

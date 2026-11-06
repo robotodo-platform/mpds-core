@@ -1,30 +1,13 @@
 #include "mp4_video_track_writer.hpp"
 
 #include "../utils/async_event.hpp"
+#include "../utils/scope_exit.hpp"
 
 #include <exception>
 #include <stdexcept>
 #include <utility>
 
 namespace mpds::av {
-
-class MP4VideoTrackWriter::OperationGuard {
-  public:
-    explicit OperationGuard(MP4VideoTrackWriter& writer) : writer_(&writer) {
-        writer_->begin_operation();
-    }
-
-    OperationGuard(const OperationGuard&) = delete;
-    OperationGuard& operator=(const OperationGuard&) = delete;
-
-    ~OperationGuard() {
-        if (writer_)
-            writer_->finish_operation();
-    }
-
-  private:
-    MP4VideoTrackWriter* writer_;
-};
 
 MP4VideoTrackWriter::MP4VideoTrackWriter(MP4Container& storage, TrackIndex track,
                                          std::unique_ptr<VideoEncoder> encoder,
@@ -92,12 +75,13 @@ void MP4VideoTrackWriter::configure_locked(const Image& image) {
     if (closed_ || failed_)
         throw std::logic_error("video track writer is not configurable");
     if (encoder_->state() == CodecState::Unconfigured)
-        encoder_->configure(VideoEncoderConfig{"", image.width(), image.height(),
-                                               image.pixel_format()});
+        encoder_->configure(
+            VideoEncoderConfig{"", image.width(), image.height(), image.pixel_format()});
 }
 
 utils::Task<void> MP4VideoTrackWriter::configure(const Image& image) {
-    OperationGuard operation{*this};
+    begin_operation();
+    utils::ScopeExit operation([this] { finish_operation(); });
     co_await utils::schedule_on(executor_);
     std::lock_guard lock(mutex_);
     try {
@@ -115,7 +99,8 @@ void MP4VideoTrackWriter::write_outputs_locked() {
 
 utils::Task<void> MP4VideoTrackWriter::write(utils::Fraction timestamp,
                                              std::shared_ptr<const Image> image) {
-    OperationGuard operation{*this};
+    begin_operation();
+    utils::ScopeExit operation([this] { finish_operation(); });
     co_await utils::schedule_on(executor_);
     std::lock_guard lock(mutex_);
     validate_timestamp_value_locked(timestamp);
@@ -153,40 +138,26 @@ utils::Task<void> MP4VideoTrackWriter::flush() {
         flushing_ = true;
     }
 
-    struct FlushProgress {
-        MP4VideoTrackWriter& writer;
-        bool complete = false;
-        ~FlushProgress() {
-            if (!complete)
-                writer.finish_flush(true);
-        }
-    } progress{*this};
-
-    try {
-        co_await utils::schedule_on(executor_);
-        for (;;) {
-            const auto observed = state_changed_->version();
-            {
-                std::lock_guard lock(mutex_);
-                if (active_operations_ == 0)
-                    break;
-            }
-            co_await state_changed_->wait(observed, executor_);
-        }
-
-        co_await encoder_->flush();
+    utils::ScopeExit failed([this] { finish_flush(true); });
+    co_await utils::schedule_on(executor_);
+    for (;;) {
+        const auto observed = state_changed_->version();
         {
             std::lock_guard lock(mutex_);
-            write_outputs_locked();
-            flushing_ = false;
+            if (active_operations_ == 0)
+                break;
         }
-        progress.complete = true;
-        state_changed_->signal();
-    } catch (...) {
-        progress.complete = true;
-        finish_flush(true);
-        throw;
+        co_await state_changed_->wait(observed, executor_);
     }
+
+    co_await encoder_->flush();
+    {
+        std::lock_guard lock(mutex_);
+        write_outputs_locked();
+        flushing_ = false;
+    }
+    failed.dismiss();
+    state_changed_->signal();
 }
 
 bool MP4VideoTrackWriter::configured() const {

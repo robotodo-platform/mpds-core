@@ -138,10 +138,6 @@ class Dataset {
     utils::Task<std::vector<Row>> read_batch_impl(std::vector<Timestamp> timestamps,
                                                   std::optional<std::vector<std::string>> columns,
                                                   ReadMode mode);
-    class OperationGuard;
-    class CloseGuard;
-    class WriteTicket;
-    class WriteGuard;
     void begin_operation();
     void finish_operation();
     void abandon_close();

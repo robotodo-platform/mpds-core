@@ -406,6 +406,15 @@ TSan-clean** (x264, GStreamer and GObject reports); these have not been
 modified, dismissed, or submitted upstream. See the
 [M4 TSan investigation](reports/dataset-concurrency-tsan.md).
 
+**7 November cleanup:** Replaced seven custom guard classes and two
+read/flush progress wrappers with one internal, allocation-free
+`utils::ScopeExit`. Dataset operation counts, ordered write tickets,
+per-track lifecycle tracking, and cancellation cleanup retain their
+original ownership boundaries; no logic was moved into MP4Container.
+Verified by CTest 21/21, selected ASan/UBSan 3/3, Dataset concurrency
+stress 30/30, and focused TSan tests 5/5 each with the existing
+dependency-only suppressions.
+
 Finalized MP4 readers are in scope. Live reading of an MP4 while it is still
 being written is not.
 

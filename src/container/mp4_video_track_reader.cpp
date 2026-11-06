@@ -1,6 +1,7 @@
 #include "mp4_video_track_reader.hpp"
 
 #include "../utils/async_event.hpp"
+#include "../utils/scope_exit.hpp"
 
 #include <exception>
 #include <map>
@@ -58,28 +59,13 @@ class MP4VideoTrackReader::ContextLease {
     Context* context_;
 };
 
-class MP4VideoTrackReader::ReadGuard {
-  public:
-    explicit ReadGuard(MP4VideoTrackReader& owner) : owner_(&owner) {}
-    ReadGuard(const ReadGuard&) = delete;
-    ReadGuard& operator=(const ReadGuard&) = delete;
-    ~ReadGuard() {
-        if (owner_)
-            owner_->finish_read();
-    }
-
-  private:
-    MP4VideoTrackReader* owner_;
-};
-
 MP4VideoTrackReader::MP4VideoTrackReader(MP4Container& storage, TrackIndex track,
                                          std::string decoder, std::any options,
                                          std::optional<PixelFormat> output_format,
                                          utils::Schedule executor)
     : storage_(storage), track_(track), decoder_name_(std::move(decoder)),
       decoder_options_(std::move(options)), output_format_(output_format),
-      executor_(std::move(executor)),
-      context_available_(std::make_shared<utils::AsyncEvent>()),
+      executor_(std::move(executor)), context_available_(std::make_shared<utils::AsyncEvent>()),
       reads_drained_(std::make_shared<utils::AsyncEvent>()) {
     if (!executor_)
         throw std::invalid_argument("video track reader requires an executor");
@@ -185,15 +171,15 @@ void MP4VideoTrackReader::clear_progress(Context& context) {
     context.interrupted = false;
 }
 
-utils::Task<std::shared_ptr<const Image>>
-MP4VideoTrackReader::read(utils::Fraction timestamp, MP4Container::SearchMode mode) {
+utils::Task<std::shared_ptr<const Image>> MP4VideoTrackReader::read(utils::Fraction timestamp,
+                                                                    MP4Container::SearchMode mode) {
     {
         std::lock_guard lock(mutex_);
         if (closing_ || closed_)
             throw std::logic_error("video track reader is closed");
         ++active_reads_;
     }
-    ReadGuard guard{*this};
+    utils::ScopeExit operation([this] { finish_read(); });
     const auto target = storage_.find_sample_index(track_, timestamp, mode);
     if (!target)
         co_return nullptr;
@@ -201,8 +187,8 @@ MP4VideoTrackReader::read(utils::Fraction timestamp, MP4Container::SearchMode mo
     co_return co_await read_context(context.get(), *target);
 }
 
-utils::Task<std::shared_ptr<const Image>>
-MP4VideoTrackReader::read_context(Context& context, std::size_t target) {
+utils::Task<std::shared_ptr<const Image>> MP4VideoTrackReader::read_context(Context& context,
+                                                                            std::size_t target) {
     auto& decoder = *context.decoder;
     const bool interrupted = context.interrupted;
     if (interrupted)
@@ -216,22 +202,14 @@ MP4VideoTrackReader::read_context(Context& context, std::size_t target) {
     if (!sync)
         throw std::runtime_error("no preceding sync sample");
     const bool backwards = context.last && target_pts < context.last->timestamp;
-    const bool jump = context.next && *sync > *context.next &&
-                      !context.future.contains(target_pts);
+    const bool jump = context.next && *sync > *context.next && !context.future.contains(target_pts);
     if (interrupted || !context.next || backwards || jump) {
         clear_progress(context);
         decoder.reset();
         context.next = *sync;
     }
 
-    struct ReadProgress {
-        Context& context;
-        bool complete = false;
-        ~ReadProgress() {
-            if (!complete)
-                context.interrupted = true;
-        }
-    } progress{context};
+    utils::ScopeExit interrupted_read([&context] { context.interrupted = true; });
 
     try {
         decoder.set_output_timestamp_threshold(target_pts);
@@ -260,13 +238,11 @@ MP4VideoTrackReader::read_context(Context& context, std::size_t target) {
                     if (context.flush && context.flush->ready()) {
                         co_await std::move(*context.flush);
                         context.flush.reset();
-                        throw std::runtime_error(
-                            "decoder did not produce requested MPDS sample");
+                        throw std::runtime_error("decoder did not produce requested MPDS sample");
                     }
                     if (*context.next < storage_.count(track_)) {
                         auto sample = storage_.read_video_sample(
-                            track_, *context.next,
-                            decoder.state() == CodecState::Unconfigured);
+                            track_, *context.next, decoder.state() == CodecState::Unconfigured);
                         decoder.decode(std::move(sample));
                         ++*context.next;
                         if (decoder.decode_queue_size() != 0)
@@ -280,12 +256,10 @@ MP4VideoTrackReader::read_context(Context& context, std::size_t target) {
                 }
             }
         }
-        progress.complete = true;
+        interrupted_read.dismiss();
         co_return context.last ? context.last->image : nullptr;
     } catch (...) {
         clear_progress(context);
-        context.interrupted = true;
-        progress.complete = true;
         throw;
     }
 }

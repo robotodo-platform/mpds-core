@@ -35,8 +35,6 @@ class MP4VideoTrackWriter final {
     utils::Task<void> close();
 
   private:
-    class OperationGuard;
-
     void begin_operation();
     void finish_operation();
     void validate_timestamp_locked(utils::Fraction timestamp) const;
