@@ -130,7 +130,10 @@ if(MPDS_WITH_GSTREAMER)
   if(MPDS_WITH_GSTREAMER_CUDA)
     pkg_check_modules(GSTREAMER_CUDA REQUIRED IMPORTED_TARGET gstreamer-cuda-1.0)
     find_package(CUDAToolkit REQUIRED)
-    target_link_libraries(mpds_core PRIVATE PkgConfig::GSTREAMER_CUDA CUDA::toolkit)
+    # CUDA::cuda_driver links against the toolkit's driver stub, whose RPATH
+    # must not precede real toolkit libraries (notably NVRTC) at runtime.
+    list(PREPEND CMAKE_BUILD_RPATH "${CUDAToolkit_LIBRARY_DIR}")
+    target_link_libraries(mpds_core PRIVATE PkgConfig::GSTREAMER_CUDA CUDA::cuda_driver)
     target_compile_definitions(mpds_core PRIVATE MPDS_HAS_GSTREAMER_CUDA=1)
   endif()
 endif()
@@ -305,6 +308,15 @@ if(BUILD_TESTING AND MPDS_WITH_GSTREAMER)
   add_test(NAME mpds_dataset_concurrency_tests COMMAND mpds_dataset_concurrency_tests)
 endif()
 
+if(BUILD_TESTING AND MPDS_WITH_GSTREAMER_CUDA AND MPDS_TEST_NVIDIA)
+  add_executable(mpds_cuda_interop_tests tests/cuda_interop_test.cpp)
+  target_link_libraries(mpds_cuda_interop_tests PRIVATE mpds::core PkgConfig::GSTREAMER_CUDA
+    CUDA::cuda_driver)
+  add_test(NAME mpds_cuda_interop_tests COMMAND mpds_cuda_interop_tests)
+  set_tests_properties(mpds_cuda_interop_tests PROPERTIES
+    ENVIRONMENT "G_DEBUG=fatal-criticals" TIMEOUT 120)
+endif()
+
 if(BUILD_TESTING)
   add_executable(mpds_spec_tests tests/spec_test.cpp)
   target_link_libraries(mpds_spec_tests PRIVATE mpds::core)
@@ -362,6 +374,11 @@ if(MPDS_BUILD_PYTHON)
   nanobind_add_module(mpds_python bindings/python/module.cpp)
   set_target_properties(mpds_python PROPERTIES OUTPUT_NAME mpds_core)
   target_link_libraries(mpds_python PRIVATE mpds::core)
+  if(MPDS_WITH_GSTREAMER_CUDA)
+    target_include_directories(mpds_python PRIVATE src)
+    target_link_libraries(mpds_python PRIVATE CUDA::cuda_driver)
+    target_compile_definitions(mpds_python PRIVATE MPDS_HAS_GSTREAMER_CUDA=1)
+  endif()
   nanobind_add_stub(mpds_python_stubs MODULE mpds_core
     OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/mpds_core.pyi"
     DEPENDS mpds_python)
@@ -387,9 +404,24 @@ if(MPDS_BUILD_PYTHON)
               "${CMAKE_CURRENT_BINARY_DIR}/python-dataset-demo.mp4")
     set_tests_properties(mpds_python_dataset_demo PROPERTIES
       ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:mpds_python>")
+    if(MPDS_WITH_GSTREAMER_CUDA AND MPDS_TEST_NVIDIA)
+      add_test(NAME mpds_python_cuda_interop_tests
+        COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python_cuda_interop_test.py"
+                "${CMAKE_CURRENT_BINARY_DIR}/python-cuda-test.mp4")
+      set_tests_properties(mpds_python_cuda_interop_tests PROPERTIES
+        ENVIRONMENT_MODIFICATION "PYTHONPATH=path_list_prepend:$<TARGET_FILE_DIR:mpds_python>"
+        ENVIRONMENT "G_DEBUG=fatal-criticals"
+        SKIP_RETURN_CODE 77 TIMEOUT 120)
+    endif()
   endif()
 endif()
 if(MPDS_BUILD_BENCHMARKS AND MPDS_WITH_GSTREAMER)
+  add_executable(mpds_torchcodec_parity benchmarks/torchcodec_parity.cpp)
+  target_link_libraries(mpds_torchcodec_parity PRIVATE mpds::core PkgConfig::GSTREAMER)
+  if(MPDS_WITH_GSTREAMER_CUDA)
+    target_compile_definitions(mpds_torchcodec_parity PRIVATE MPDS_BENCH_CUDA=1)
+    target_link_libraries(mpds_torchcodec_parity PRIVATE CUDA::cuda_driver)
+  endif()
   add_executable(mpds_mp4_compare benchmarks/mp4_compare.cpp)
   target_link_libraries(mpds_mp4_compare PRIVATE mpds::core PkgConfig::GSTREAMER)
   add_executable(mpds_mp4_encode_compare benchmarks/mp4_encode_compare.cpp)

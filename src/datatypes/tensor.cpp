@@ -62,8 +62,8 @@ std::shared_ptr<DLManagedTensorVersioned> adopt(DLManagedTensorVersioned* ptr) {
 
 } // namespace
 
-Tensor::Tensor(std::shared_ptr<DLManagedTensorVersioned> managed)
-    : managed_(std::move(managed)) {
+Tensor::Tensor(std::shared_ptr<DLManagedTensorVersioned> managed, std::optional<CudaStream> stream)
+    : managed_(std::move(managed)), stream_(std::move(stream)) {
     validate(view());
 }
 
@@ -71,6 +71,7 @@ Tensor::Tensor(Buffer buffer, DLDataType dtype, std::vector<std::int64_t> shape,
                std::vector<std::int64_t> strides, std::size_t offset) {
     auto owned = std::make_unique<Owned>();
     owned->buffer = std::move(buffer);
+    stream_ = owned->buffer.stream();
     if (owned->buffer.device().type != DeviceType::CPU &&
         owned->buffer.device().type != DeviceType::CUDA)
         throw std::invalid_argument("unsupported tensor storage device");
@@ -85,8 +86,7 @@ Tensor::Tensor(Buffer buffer, DLDataType dtype, std::vector<std::int64_t> shape,
         std::int64_t stride = 1;
         for (std::size_t i = owned->shape.size(); i-- > 0;) {
             strides[i] = stride;
-            if (owned->shape[i] < 0 ||
-                (owned->shape[i] && stride > INT64_MAX / owned->shape[i]))
+            if (owned->shape[i] < 0 || (owned->shape[i] && stride > INT64_MAX / owned->shape[i]))
                 throw std::overflow_error("DLPack tensor stride overflow");
             stride *= owned->shape[i];
         }
@@ -97,16 +97,18 @@ Tensor::Tensor(Buffer buffer, DLDataType dtype, std::vector<std::int64_t> shape,
     auto& handle = owned->handle;
     handle.version = {DLPACK_MAJOR_VERSION, DLPACK_MINOR_VERSION};
     handle.manager_ctx = owned.get();
-    handle.deleter = [](DLManagedTensorVersioned* p) { delete static_cast<Owned*>(p->manager_ctx); };
-    handle.flags = DLPACK_FLAG_BITMASK_READ_ONLY;
-    handle.dl_tensor = {
-        const_cast<void*>(owned->buffer.opaque_address()),
-        {owned->buffer.device().type == DeviceType::CUDA ? kDLCUDA : kDLCPU,
-         owned->buffer.device().index},
-        static_cast<std::int32_t>(owned->shape.size()), dtype,
-        owned->shape.data(), owned->strides.empty() ? nullptr : owned->strides.data(),
-        offset
+    handle.deleter = [](DLManagedTensorVersioned* p) {
+        delete static_cast<Owned*>(p->manager_ctx);
     };
+    handle.flags = DLPACK_FLAG_BITMASK_READ_ONLY;
+    handle.dl_tensor = {const_cast<void*>(owned->buffer.opaque_address()),
+                        {owned->buffer.device().type == DeviceType::CUDA ? kDLCUDA : kDLCPU,
+                         owned->buffer.device().index},
+                        static_cast<std::int32_t>(owned->shape.size()),
+                        dtype,
+                        owned->shape.data(),
+                        owned->strides.empty() ? nullptr : owned->strides.data(),
+                        offset};
     validate(handle.dl_tensor);
 
     // The buffer bounds-check applies to owned views; external DLPack
@@ -121,13 +123,13 @@ Tensor::Tensor(Buffer buffer, DLDataType dtype, std::vector<std::int64_t> shape,
     managed_ = adopt(&owned.release()->handle);
 }
 
-Tensor Tensor::from_dlpack(DLManagedTensorVersioned* handle) {
+Tensor Tensor::from_dlpack(DLManagedTensorVersioned* handle, std::optional<CudaStream> stream) {
     if (!handle)
         throw std::invalid_argument("null DLPack managed tensor");
     auto owner = adopt(handle);
     if (handle->version.major != DLPACK_MAJOR_VERSION)
         throw std::invalid_argument("incompatible DLPack major version");
-    return Tensor(std::move(owner));
+    return Tensor(std::move(owner), std::move(stream));
 }
 
 DLManagedTensorVersioned* Tensor::to_dlpack() const {

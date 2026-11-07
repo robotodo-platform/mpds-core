@@ -2,10 +2,10 @@
 
 **Goal:** Deliver `mpds-core` as the C++ video/MP4 correctness and performance
 engine for `mpds-python`, including native NVIDIA/Jetson and real
-WebAssembly/WebCodecs backends. The current Dataset accepts **video columns
-only**. The V2 `DatasetSpec` is the sole metadata model; V1 compatibility,
-scalar/array codecs, generic handlers and custom codec registration are **not
-part of the active implementation path**.
+WebAssembly/WebCodecs backends. The current Dataset implementation accepts
+**video columns only**; nonvideo Dataset formats are an active P0 milestone,
+not deferred. The V2 `DatasetSpec` is the sole metadata model. V1 compatibility,
+generic handler registries and custom codec registration remain out of scope.
 
 **Status — 5 November 2026:** M0 consolidation is active; M3a's minimal
 Python Dataset/Image proof of concept passes a real MP4 round-trip using
@@ -22,7 +22,7 @@ browser test. **Jetson/NVMM validation is deferred by decision**, and prior
 results in [platforms.md](platforms.md) are historical, configuration-specific
 evidence. Performance reports were checkpointed before the Dataset cleanup.
 
-**New P0 gate — Image/tensor interoperability:** Replace the bespoke C++
+**P1.5 — Image/tensor interoperability:** Replace the bespoke C++
 `Tensor` implementation with a thin DLPack-capable storage/view wrapper for
 both Images and future tensor-valued Dataset columns. `Image::tensor()` returns
 **one** tensor: it may convert pixel formats and allocate when needed, but
@@ -31,16 +31,17 @@ ownership must be correct. [Architecture and test plan](reports/image-tensor-int
 
 ## Milestones
 
-| Order | Milestone | Exit criterion |
+| Priority / milestone | Scope | Exit criterion |
 | --- | --- | --- |
-| **M0 — active** | Consolidate API, implementation and lifetime ownership | One video-only Dataset path; simple codec selection; compiler/coroutine safety explained; redundant glue removed; native correctness and targeted sanitizers pass |
-| **M0.5 — P0** | Replace DIY Tensor; implement Image/tensor interop | Thin Tensor over standard DLPack CPU/CUDA exchange; `Image::tensor()` returns one tensor with conversion when needed, zero-copy for compatible layouts; correct GPU stream/lifetime ownership |
-| **M3a — initial PoC passed** | Python Dataset proof of concept | Runnable Python video create/write/close/open/read round-trip using the C++ Dataset and Image; focused binding test |
+| **P0 — M0, active** | Consolidate API, implementation and lifetime ownership | One current video Dataset path; simple codec selection; compiler/coroutine safety explained; redundant glue removed; native correctness and targeted sanitizers pass |
 | **M1 — P0** | Verify video/MP4 correctness and persistence | Independent frame/PTS/DTS, seeking, EOS, error and resource-lifetime tests on the supported native/browser/hardware paths; explicitly agreed file/empty-writer policies |
 | **M2 — P0** | Establish Dataset performance parity | Matched PyAV/TorchCodec baselines on x86 and Jetson; identify and address measured overhead without relaxing correctness or adding libavcodec |
+| **M5 — P0, planned** | Add nonvideo Dataset formats | Standard-compliant scalar, array/tensor and structured-data columns through V2 Dataset/MP4, with explicit format contracts and round-trip validation |
+| **M3a — P1, PoC passed** | Python Dataset proof of concept | Runnable Python video create/write/close/open/read round-trip using the C++ Dataset and Image; focused binding test |
 | **M3b — P1** | Integrate the video engine with mpds-python | Thin V2 native binding and Python facade preserve supported video Dataset behavior; demonstrate measured end-to-end benefit |
 | **M4 — P1 — completed 6 November 2026** | Add Dataset concurrency where needed | Overlapping reads on one Dataset, ordered concurrent write submissions, parallel direct encoders; no live read/write of unfinished MP4 |
-| **Deferred** | Wider features and deployment | Scalar/JSON/NPY/ArrayCodec, generic codec registration, nonvideo columns, provider switching and broader packaging, each behind a separate justification |
+| **M6 — P1, planned** | Packaging and distribution | Reproducible native/Python/WASM artifacts, supported runtime dependencies (including Orc-enabled GStreamer), and installation/integration checks |
+| **M0.5 — P1.5, CUDA stream path implemented 7 November 2026** | DLPack Image/tensor interop | CPU/CUDA RGB24 tensors and NVDEC → GPU RGB24; standard Python DLPack stream handshake, native GStreamer CUDA event dependencies, and allocation lifetime validated on RTX 4060; broader backend/framework verification remains |
 
 ### M0 — Current consolidation and API gate
 
@@ -103,7 +104,7 @@ ownership must be correct. [Architecture and test plan](reports/image-tensor-int
 - [ ] Remove stale contracts/docs as part of every affected change. Avoid
   additional legacy, compatibility, or workaround paths.
 
-### M0.5 — P0 Image ↔ tensor interop (zero-copy when compatible)
+### M0.5 — P1.5 Image ↔ tensor interop (zero-copy when compatible)
 
 - [x] Retain a thin runtime `Tensor` type for Image interop **and future
   tensor-valued Dataset columns**, backed by DLPack 1.0 metadata and managed
@@ -115,19 +116,40 @@ ownership must be correct. [Architecture and test plan](reports/image-tensor-int
   backend, not generic Tensor or Dataset; zero-copy is not universal.
 - [x] Implement CPU DLPack import/export with retained allocation ownership,
   including read-only Python buffer views and NumPy zero-copy roundtrips.
-- [ ] Implement **CUDA** import/export with correct producer/consumer stream
-  synchronization and GStreamer native allocation handoff. C++ DLPack
-  descriptors can represent CUDA pointers, but a safe Python CUDA interop
-  path is **not yet implemented**; it currently rejects unsynchronized use.
-  No implicit device changes, automatic GPU selection or `input_memory` field.
-- [ ] Preserve native NVDEC CUDA output when explicitly requested, rather
-  than always applying `cudadownload`. Wrap external CUDA inputs using the
-  GStreamer backend's native allocation and context/stream mechanisms.
-- [ ] Complete Python Torch/CuPy CUDA interop. NumPy CPU memoryview and
-  DLPack roundtrips are verified. Validate CUDA pointer identity,
-  conversion correctness for I420/NV12, after-close lifetimes, concurrent
-  CUDA streams, wrong-device failures, and exact Dataset picture/timestamp
-  identity. Jetson/NVMM is deferred; WASM must not acquire a CUDA/torch dependency.
+- [x] Implement CUDA RGB24 DLPack import/export with retained ownership and
+  native `GstCudaMemory` handoff. Verified C++ and CuPy input to NVENC without
+  MPDS CPU staging. The Python input boundary calls the producer's standard
+  `__dlpack__(stream=...)` and retains the consumer stream; the codec queues a
+  cross-context CUDA event dependency on its own GStreamer stream. GStreamer
+  CUDA input context, allocator and stream are reused per codec pipeline.
+- [x] Preserve native NVDEC CUDA output on the explicitly selected GPU.
+  Use GStreamer's `cudaconvert` for RGB24 output in CUDA memory,
+  `GST_MAP_CUDA` for DLPack mapping, and retained GstSample ownership.
+  **Decoder device/output contract (7 November 2026):**
+  `GStreamerDecoderOptions.device` selects both decoding device and decoded
+  output memory domain. Explicit CPU means CPU-resident frames; explicit CUDA
+  means CUDA-resident frames on the selected GPU. Without an explicit device,
+  retain the default CPU output behavior. No separate `output_device` option.
+  Reject unsupported CUDA output negotiation rather than silently downloading
+  to CPU. Verified on RTX 4060 with CPU default behavior unchanged.
+- [x] Python CuPy CUDA RGB24 import/export through nanobind and DLPack.
+  Real NVENC/NVDEC Dataset round-trips verify CUDA pointer identity,
+  non-default CuPy producer streams, mixed CPU/GPU input, and after-close
+  tensor ownership. The CUDA export implements `__dlpack__(stream=...)`
+  explicitly because nanobind's default ndarray exporter ignores the
+  consumer stream. CUDA events replace context-wide host synchronization.
+  A consumer omitting `stream` retains a stream-local blocking fallback.
+  CuPy is an optional test dependency.
+- [ ] Validate PyTorch CUDA (unavailable locally), multi-GPU/cross-device
+  behavior, and end-to-end transfer/throughput overhead. Synthetic stream
+  benchmarks on RTX 4060: event handoff 0.365 µs/call vs idle
+  `cuCtxSynchronize()` 0.160 µs/call (3000 iterations); with an unrelated
+  128 MiB GPU transfer, event submission 4.82 µs vs a context barrier
+  blocking 12.35 ms (5 iterations). These are **not** Dataset FPS comparisons.
+  Standalone native CUDA
+  NV12/I420 `Image::tensor()` one-shot conversion is not supported;
+  NVDEC's GPU-output pipeline performs RGB24 conversion via `cudaconvert`.
+  Jetson/NVMM remains deferred; WASM must not acquire CUDA/Torch dependencies.
 
 Source-level contract, evaluated alternatives, feasibility blockers and
 acceptance tests: [P0 interop review](reports/image-tensor-interop.md).
@@ -160,6 +182,46 @@ acceptance tests: [P0 interop review](reports/image-tensor-interop.md).
   remain deferred.
 
 ### M2 — Performance and independent comparison
+
+- [x] **7 November 2026: attribute and reduce 720p CUDA lifecycle overhead.**
+  A four-run, same-file TorchCodec 0.10 CUDA comparison found 82 ms
+  fresh open+read and 54 ms close on the original MPDS path. Controlled
+  context reuse and a small production default per-device
+  `GStreamerCudaContext` cache reduce this to **17.4/17.0 ms** fresh
+  open+read (B=0/B=2), and **~6.1 ms** close; warm random reads remain
+  **6.95/7.15 ms**. Against TorchCodec's native beta decoder, fresh
+  open+read remains ~1.36–1.39× slower; its beta backend fails the tested
+  non-monotonic random read, so the working FFmpeg CUDA baseline is
+  reported separately. Native GStreamer `gst_object_unref` and
+  NVDEC/parser initialization explain the remaining GPU lifecycle cost;
+  removing it by retaining full decoder pipelines across Dataset
+  instances requires an explicit architecture decision, **not**
+  an unapproved custom pool.
+- [x] **Repeat 720p CPU comparison with verified Orc acceleration.**
+  The managed Pixi GStreamer runtime still lacks Orc. With a temporary
+  separately built Orc-enabled GStreamer 1.28.8 (properly preloaded
+  to override the benchmark's old-style RPATH), MPDS B=0/B=2
+  steady RGB decode is **2.04/2.74 ms** versus TorchCodec
+  **1.51/2.26 ms**; the unaccelerated MPDS baseline was
+  **5.23/5.94 ms**. `perf` identifies the missing Orc conversion
+  implementation as the dominant avoidable CPU cost, and libavcodec
+  as the main remaining hotspot. Runtime packaging and exact FFmpeg
+  version matching remain separate verification gaps. See
+  [7 November 720p CUDA/CPU benchmark](reports/torchcodec-parity-2026-11-07.md).
+- [x] **Isolate the remaining 720p CPU sequential gap.** A standalone
+  GStreamer decoder→RGB converter pipeline, with MPDS completely removed,
+  reproduces MPDS's ~2.04/2.74 ms steady B=0/B=2 throughput. Inserting
+  the native GStreamer `queue` with one-buffer capacity overlaps decode
+  and conversion and improves MPDS sequential reads to ~1.31/2.0 ms,
+  but **regresses warm random access 11–16%** and increases teardown;
+  the change was reverted. Using the existing `videoconvert n-threads=4`
+  property instead improves MPDS sequential reads to ~1.63/2.40 ms
+  with little random change, at the cost of 12–17% more total CPU
+  time per frame in standalone GStreamer. This was also
+  reverted: a hardcoded four converter threads for every stream and
+  platform is not a justified default. These are native GStreamer
+  pipeline concurrency tradeoffs, not evidence that MPDS needs a
+  second execution implementation or a custom decoder pool.
 
 - [x] Reproduce and profile the Python two-column first read
   (`python_dataset.ipynb`) on the exact 96x64, eight-frame, two-track H.264
@@ -417,6 +479,35 @@ dependency-only suppressions.
 
 Finalized MP4 readers are in scope. Live reading of an MP4 while it is still
 being written is not.
+
+### M5 — P0 Nonvideo Dataset formats
+
+**Planned, not yet implemented.** Extend the existing V2 Dataset path beyond
+video columns; do not revive V1, add a parallel Dataset engine, or introduce a
+generic codec registry merely to accommodate new types.
+
+- [ ] Specify scalar, array/tensor, and structured-data representations
+  (including JSON/NPY where appropriate) against existing MP4/ISO BMFF
+  sample-entry and metadata standards before choosing concrete encodings.
+  Preserve standards-compliant track and sample-description flexibility;
+  do not invent a hardcoded MPDS-only interpretation.
+- [ ] Add nonvideo read/write, timestamp and schema validation to the same
+  Dataset/MP4 lifecycle and concurrency model used by video.
+- [ ] Test round-trips, mixed video/data tracks, multiple sample descriptions,
+  empty tracks, error propagation and resource ownership. Expand the Python
+  facade on top of the same core rather than maintaining a separate path.
+
+### M6 — P1 Packaging and distribution
+
+**Planned, not yet completed.** Treat deployable artifacts as an active
+milestone, distinct from codec/performance implementation.
+
+- [ ] Define supported C++ library, Python extension/wheel and WASM outputs
+  with reproducible build and installation checks.
+- [ ] Resolve GStreamer/Orc runtime distribution and native CUDA dependency
+  boundaries without shipping benchmark-only replacements as production.
+- [ ] Validate packaged artifacts on each claimed platform; keep unverified
+  browsers/hardware explicitly marked as such.
 
 ## Platform and implementation evidence
 

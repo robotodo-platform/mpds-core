@@ -96,8 +96,8 @@ int main() {
     // CUDA pointers remain opaque: their metadata can be exchanged without
     // a CPU read or implicit staging copy.
     auto gpu_owner = std::make_shared<int>(1);
-    auto cuda = Buffer::wrap(gpu_owner, reinterpret_cast<void*>(0x1000), 128,
-                             Device{DeviceType::CUDA, 0});
+    auto cuda =
+        Buffer::wrap(gpu_owner, reinterpret_cast<void*>(0x1000), 128, Device{DeviceType::CUDA, 0});
     Tensor gpu(cuda, u8, {4, 8});
     assert(gpu.view().device.device_type == kDLCUDA);
     assert(gpu.view().data == reinterpret_cast<void*>(0x1000));
@@ -105,5 +105,11 @@ int main() {
     assert(gpu_export->dl_tensor.device.device_type == kDLCUDA);
     gpu_export->deleter(gpu_export);
     rejects([&] { (void)cuda.bytes(); });
-    rejects([&] { (void)TensorImage(gpu, PixelFormat::GRAY8); });
+    auto gpu_image = TensorImage(gpu, PixelFormat::GRAY8);
+    auto gpu_roundtrip = gpu_image.tensor();
+    assert(gpu_roundtrip.view().device.device_type == kDLCUDA);
+    assert(gpu_roundtrip.view().device.device_id == 0);
+    assert(gpu_roundtrip.view().data == reinterpret_cast<void*>(0x1000));
+    assert(gpu_roundtrip.view().shape[0] == 4 && gpu_roundtrip.view().shape[1] == 8);
+    rejects([&] { (void)gpu_image.buffer().bytes(); });
 }

@@ -8,8 +8,11 @@
 #include <gst/pbutils/pbutils.h>
 #include <gst/video/video.h>
 #ifdef MPDS_HAS_GSTREAMER_CUDA
+#include "../../utils/cuda_sync.hpp"
 #include <gst/cuda/gstcudacontext.h>
 #include <gst/cuda/gstcudaloader.h>
+#include <gst/cuda/gstcudamemory.h>
+#include <gst/cuda/gstcudastream.h>
 #include <gst/cuda/gstcudautils.h>
 #endif
 #include <atomic>
@@ -39,19 +42,23 @@ namespace mpds::av::detail {
 Tensor GStreamerImage::tensor() const {
     auto* caps = gst_sample_get_caps(sample_.get());
     const auto* features = caps ? gst_caps_get_features(caps, 0) : nullptr;
-    if (!features || gst_caps_features_is_any(features) ||
-        !gst_caps_features_contains(features, GST_CAPS_FEATURE_MEMORY_SYSTEM_MEMORY))
+    const bool cuda = features && !gst_caps_features_is_any(features) &&
+                      gst_caps_features_contains(features, "memory:CUDAMemory");
+    if (!cuda && (!features || gst_caps_features_is_any(features) ||
+                  !gst_caps_features_contains(features, GST_CAPS_FEATURE_MEMORY_SYSTEM_MEMORY)))
         throw std::logic_error("tensor() cannot implicitly download hardware video memory");
 
     if (format_ == PixelFormat::YUV420P || format_ == PixelFormat::NV12) {
+        if (cuda)
+            throw std::logic_error("CUDA planar tensor conversion requires GStreamer cudaconvert");
         auto target = std::unique_ptr<GstCaps, decltype(&gst_caps_unref)>(
-            gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, "RGB",
-                                "width", G_TYPE_INT, static_cast<int>(width()),
-                                "height", G_TYPE_INT, static_cast<int>(height()), nullptr),
+            gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, "RGB", "width", G_TYPE_INT,
+                                static_cast<int>(width()), "height", G_TYPE_INT,
+                                static_cast<int>(height()), nullptr),
             gst_caps_unref);
         GError* error = nullptr;
-        auto* converted = gst_video_convert_sample(sample_.get(), target.get(),
-                                                   5 * GST_SECOND, &error);
+        auto* converted =
+            gst_video_convert_sample(sample_.get(), target.get(), 5 * GST_SECOND, &error);
         if (!converted) {
             const std::string reason = error ? error->message : "unknown error";
             if (error)
@@ -69,27 +76,65 @@ Tensor GStreamerImage::tensor() const {
         std::shared_ptr<GstSample> sample;
         GstVideoFrame frame{};
         bool mapped = false;
+
         explicit Mapping(std::shared_ptr<GstSample> owner) : sample(std::move(owner)) {}
+
         ~Mapping() {
             if (mapped)
                 gst_video_frame_unmap(&frame);
         }
     };
+
     auto owner = std::make_shared<Mapping>(sample_);
+    std::optional<CudaStream> gpu_stream;
+#ifdef MPDS_HAS_GSTREAMER_CUDA
+    int cuda_device = -1;
+    if (cuda) {
+        auto* buffer = gst_sample_get_buffer(sample_.get());
+        if (!buffer || gst_buffer_n_memory(buffer) != 1)
+            throw std::runtime_error("CUDA Image requires one GStreamer CUDA allocation");
+        auto* memory = gst_buffer_peek_memory(buffer, 0);
+        if (!gst_is_cuda_memory(memory))
+            throw std::runtime_error("CUDA Image caps do not match its allocation");
+        auto* gpu = GST_CUDA_MEMORY_CAST(memory);
+        g_object_get(gpu->context, "cuda-device-id", &cuda_device, nullptr);
+        if (cuda_device < 0)
+            throw std::runtime_error("GStreamer CUDA allocation has no device identity");
+        auto* stream = gst_cuda_memory_get_stream(gpu);
+        gpu_stream = CudaStream{
+            reinterpret_cast<std::uintptr_t>(gst_cuda_context_get_handle(gpu->context)),
+            stream ? reinterpret_cast<std::uintptr_t>(gst_cuda_stream_get_handle(stream)) : 0,
+            owner};
+    }
+#else
+    if (cuda)
+        throw std::logic_error("GStreamer CUDA memory support was not built");
+#endif
     if (!gst_video_frame_map(&owner->frame, &info_, gst_sample_get_buffer(sample_.get()),
-                             GST_MAP_READ))
+                             static_cast<GstMapFlags>(GST_MAP_READ
+#ifdef MPDS_HAS_GSTREAMER_CUDA
+                                                      | (cuda ? GST_MAP_CUDA : 0)
+#endif
+                                                          )))
         throw std::runtime_error("unable to map GStreamer image pixels");
     owner->mapped = true;
     const auto stride = GST_VIDEO_FRAME_PLANE_STRIDE(&owner->frame, 0);
-    const auto width_bytes = static_cast<std::size_t>(width()) *
-                             (format_ == PixelFormat::RGB24 ? 3u : 1u);
+    const auto width_bytes =
+        static_cast<std::size_t>(width()) * (format_ == PixelFormat::RGB24 ? 3u : 1u);
     if (stride <= 0 || static_cast<std::size_t>(stride) < width_bytes)
         throw std::runtime_error("invalid GStreamer RGB/Gray frame stride");
     const auto size = static_cast<std::size_t>(height() - 1) * stride + width_bytes;
-    auto buffer = Buffer::wrap(owner, GST_VIDEO_FRAME_PLANE_DATA(&owner->frame, 0), size);
+    auto buffer = Buffer::wrap(owner, GST_VIDEO_FRAME_PLANE_DATA(&owner->frame, 0), size,
+                               {cuda ? DeviceType::CUDA : DeviceType::CPU,
+#ifdef MPDS_HAS_GSTREAMER_CUDA
+                                cuda ? cuda_device : 0
+#else
+                                0
+#endif
+                               },
+                               std::move(gpu_stream));
     if (format_ == PixelFormat::RGB24)
-        return Tensor(std::move(buffer), {kDLUInt, 8, 1}, {height(), width(), 3},
-                      {stride, 3, 1});
+        return Tensor(std::move(buffer), {kDLUInt, 8, 1}, {height(), width(), 3}, {stride, 3, 1});
     return Tensor(std::move(buffer), {kDLUInt, 8, 1}, {height(), width()}, {stride, 1});
 }
 } // namespace mpds::av::detail
@@ -355,7 +400,44 @@ GstVideoInfo cpu_video_info(mpds::PixelFormat format, std::uint32_t width,
     return info;
 }
 
-GstBuffer* wrap_image(const mpds::Image& image) {
+#ifdef MPDS_HAS_GSTREAMER_CUDA
+struct CudaInput {
+    int device;
+    GstCudaContext* context;
+    GstCudaStream* stream;
+    GstCudaAllocator* allocator;
+
+    explicit CudaInput(int index)
+        : device(index), context(gst_cuda_context_new(index)), stream(nullptr), allocator(nullptr) {
+        if (!context)
+            throw std::runtime_error("GStreamer CUDA input context creation failed");
+        stream = gst_cuda_stream_new(context);
+        if (!stream) {
+            gst_object_unref(context);
+            throw std::runtime_error("GStreamer CUDA input stream creation failed");
+        }
+        allocator = GST_CUDA_ALLOCATOR(g_object_new(GST_TYPE_CUDA_ALLOCATOR, nullptr));
+        if (!allocator) {
+            gst_cuda_stream_unref(stream);
+            gst_object_unref(context);
+            throw std::bad_alloc();
+        }
+    }
+
+    ~CudaInput() {
+        gst_object_unref(allocator);
+        gst_cuda_stream_unref(stream);
+        gst_object_unref(context);
+    }
+
+    CudaInput(const CudaInput&) = delete;
+    CudaInput& operator=(const CudaInput&) = delete;
+};
+#else
+struct CudaInput {};
+#endif
+
+GstBuffer* wrap_image(const mpds::Image& image, [[maybe_unused]] CudaInput* cuda_input) {
     if (auto* native = detail::native_image_sample(image))
         // Copy only the GstBuffer header: timestamp fields must be writable,
         // while the original GstSample keeps ownership of the pixel memory.
@@ -365,14 +447,63 @@ GstBuffer* wrap_image(const mpds::Image& image) {
         throw std::invalid_argument("GStreamer encoder requires CPU Image or native GstSample");
     const auto& pixels = cpu->buffer();
 
-    auto info = cpu_video_info(image.pixel_format(), image.width(), image.height(),
-                               cpu->row_stride());
+    auto info =
+        cpu_video_info(image.pixel_format(), image.width(), image.height(), cpu->row_stride());
+    if (pixels.device().type == DeviceType::CUDA) {
+#ifdef MPDS_HAS_GSTREAMER_CUDA
+        // A plain C++ tensor must already be ready for consumption. Python
+        // DLPack inputs carry their consumer stream from __dlpack__(stream=).
+        CUcontext pointer_context = nullptr;
+        int pointer_device = -1;
+        const auto address =
+            static_cast<CUdeviceptr>(reinterpret_cast<std::uintptr_t>(pixels.opaque_address()));
+        if (cuPointerGetAttribute(&pointer_context, CU_POINTER_ATTRIBUTE_CONTEXT, address) !=
+                CUDA_SUCCESS ||
+            cuPointerGetAttribute(&pointer_device, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, address) !=
+                CUDA_SUCCESS ||
+            pointer_device != pixels.device().index)
+            throw std::invalid_argument("CUDA Image pointer does not belong to its device");
+
+        if (!cuda_input || cuda_input->device != pixels.device().index)
+            throw std::invalid_argument("CUDA Image device does not match the encoder input");
+        auto* context = cuda_input->context;
+        auto* stream = cuda_input->stream;
+        if (pixels.stream())
+            utils::wait_cuda_stream(
+                *pixels.stream(),
+                {reinterpret_cast<std::uintptr_t>(gst_cuda_context_get_handle(context)),
+                 reinterpret_cast<std::uintptr_t>(gst_cuda_stream_get_handle(stream))});
+        auto* allocator = cuda_input->allocator;
+        auto* owner = new std::shared_ptr<const void>(pixels.owner());
+        auto* memory = gst_cuda_allocator_alloc_wrapped(
+            allocator, context, stream, &info, address, owner,
+            [](gpointer value) { delete static_cast<std::shared_ptr<const void>*>(value); });
+        if (!memory) {
+            delete owner;
+            throw std::runtime_error("GStreamer cannot wrap external CUDA Image");
+        }
+        auto* buffer = gst_buffer_new();
+        if (!buffer) {
+            gst_memory_unref(memory);
+            throw std::bad_alloc();
+        }
+        gst_buffer_append_memory(buffer, memory);
+        if (!gst_buffer_add_video_meta_full(
+                buffer, GST_VIDEO_FRAME_FLAG_NONE, GST_VIDEO_INFO_FORMAT(&info), image.width(),
+                image.height(), GST_VIDEO_INFO_N_PLANES(&info), info.offset, info.stride)) {
+            gst_buffer_unref(buffer);
+            throw std::runtime_error("unable to attach CUDA Image layout");
+        }
+        return buffer;
+#else
+        throw std::logic_error("GStreamer CUDA memory support was not built");
+#endif
+    }
     auto* owner = new std::shared_ptr<const void>(pixels.owner());
     auto* buffer = gst_buffer_new_wrapped_full(
         GST_MEMORY_FLAG_READONLY, const_cast<std::uint8_t*>(pixels.data()), pixels.size(), 0,
-        info.size, owner, [](gpointer data) {
-            delete static_cast<std::shared_ptr<const void>*>(data);
-        });
+        info.size, owner,
+        [](gpointer data) { delete static_cast<std::shared_ptr<const void>*>(data); });
     if (!buffer) {
         delete owner;
         throw std::bad_alloc();
@@ -485,6 +616,9 @@ template <bool Encoding> class Pipeline {
     std::optional<VideoDecoderConfig> output_config_;
     std::shared_ptr<utils::AsyncEvent> activity_ =
         std::make_shared<utils::AsyncEvent>();
+#ifdef MPDS_HAS_GSTREAMER_CUDA
+    std::unique_ptr<CudaInput> cuda_input_;
+#endif
 
   public:
     Pipeline(GStreamerPipeline c, std::string codec)
@@ -869,13 +1003,29 @@ void submit(Input input) {
     const auto dts =
         to_gst(decode_timestamp ? std::optional(*decode_timestamp + shift) : std::nullopt);
     const auto gst_duration = to_gst(duration);
-    const auto [it, inserted] = timestamp_remap.try_emplace(
-        pts, TimestampMapping{timestamp + shift, 0});
+    const auto [it, inserted] =
+        timestamp_remap.try_emplace(pts, TimestampMapping{timestamp + shift, 0});
     if (!inserted && it->second.exact != timestamp + shift)
         throw std::invalid_argument("distinct presentation times collide on GstClockTime");
     ++it->second.pending;
-    auto* buffer =
-        image ? wrap_image(*image) : gst_buffer_new_allocate(nullptr, bytes->size(), nullptr);
+#ifdef MPDS_HAS_GSTREAMER_CUDA
+    if constexpr (Encoding) {
+        if (auto* tensor = dynamic_cast<const TensorImage*>(image);
+            tensor && tensor->buffer().device().type == DeviceType::CUDA) {
+            const int device = tensor->buffer().device().index;
+            if (!cuda_input_)
+                cuda_input_ = std::make_unique<CudaInput>(device);
+            else if (cuda_input_->device != device)
+                throw std::invalid_argument("encoder received CUDA frames from multiple devices");
+        }
+    }
+#endif
+    CudaInput* input_context = nullptr;
+#ifdef MPDS_HAS_GSTREAMER_CUDA
+    input_context = cuda_input_.get();
+#endif
+    auto* buffer = image ? wrap_image(*image, input_context)
+                         : gst_buffer_new_allocate(nullptr, bytes->size(), nullptr);
     if (!buffer)
         throw std::bad_alloc();
     std::unique_ptr<GstBuffer, decltype(&gst_buffer_unref)> pending(buffer, &gst_buffer_unref);
@@ -905,7 +1055,12 @@ void submit(Input input) {
     if constexpr (Encoding) {
         if (auto* native = detail::native_image_sample(*image))
             frame_caps.reset(gst_caps_ref(gst_sample_get_caps(native)), gst_caps_unref);
-        else
+        else if (auto* tensor = dynamic_cast<const TensorImage*>(image);
+                 tensor && tensor->buffer().device().type == DeviceType::CUDA) {
+            frame_caps.reset(gst_caps_copy(input_caps.get()), gst_caps_unref);
+            gst_caps_set_features(frame_caps.get(), 0,
+                                  gst_caps_features_new("memory:CUDAMemory", nullptr));
+        } else
             frame_caps = input_caps;
     }
     auto* pad = gst_element_get_static_pad(source, "src");
@@ -2153,6 +2308,31 @@ void apply_device(GStreamerProperties& properties, std::string_view plugin,
         append_property(properties, "gpu-id", device->index);
 }
 
+#ifdef MPDS_HAS_GSTREAMER_CUDA
+std::shared_ptr<GStreamerCudaContext> default_cuda_context(int device) {
+    static std::mutex mutex;
+    static std::map<int, std::shared_ptr<GStreamerCudaContext>> contexts;
+    std::lock_guard lock(mutex);
+    auto& context = contexts[device];
+    if (!context)
+        context = make_gstreamer_cuda_context(static_cast<unsigned int>(device));
+    return context;
+}
+#endif
+
+template <typename Options>
+std::shared_ptr<GStreamerCudaContext> selected_cuda_context(const Options& options,
+                                                            std::string_view plugin) {
+#ifdef MPDS_HAS_GSTREAMER_CUDA
+    if (!options.cuda_context && options.device && options.device->type == DeviceType::CUDA &&
+        nvidia_backend(plugin) == NvidiaBackend::NvCodec)
+        return default_cuda_context(options.device->index);
+#else
+    (void)plugin;
+#endif
+    return options.cuda_context;
+}
+
 GStreamerPipeline encoder_pipeline(const VideoEncoderConfig& config,
                                    const GStreamerEncoderOptions& options,
                                    const std::string& requested_plugin) {
@@ -2169,7 +2349,8 @@ GStreamerPipeline encoder_pipeline(const VideoEncoderConfig& config,
         "video/x-raw",
         {{"format", format}},
         {{"width", static_cast<int>(config.width)}, {"height", static_cast<int>(config.height)}}};
-    GStreamerPipeline pipeline{std::move(raw), {}, {}, options.cuda_context};
+    GStreamerPipeline pipeline{std::move(raw), {}, {},
+                               selected_cuda_context(options, plugin)};
     auto properties = options.properties;
     apply_device(properties, plugin, options.device);
     if (!options.pixel_format.empty() && options.pixel_format != "I420" &&
@@ -2238,8 +2419,7 @@ GStreamerPipeline decoder_pipeline(const VideoDecoderConfig& config,
     validate_cuda_context(options);
     const auto media = encoded_media_type(config.codec_id);
     const auto plugin = select_device_plugin(
-        requested_plugin.empty() ? default_decoder(media, options.device)
-                                 : requested_plugin,
+        requested_plugin.empty() ? default_decoder(media, options.device) : requested_plugin,
         options.device);
     GStreamerCaps input{media};
     if (media == "video/x-h264")
@@ -2258,10 +2438,13 @@ GStreamerPipeline decoder_pipeline(const VideoDecoderConfig& config,
         std::move(input),
         {},
         GStreamerCaps{"video/x-raw", {{"format", gst_pixel_format_name(mode)}}},
-        options.cuda_context};
+        selected_cuda_context(options, plugin)};
     auto properties = options.properties;
     apply_device(properties, plugin, options.device);
     const auto backend = nvidia_backend(plugin);
+    const bool cuda_output = options.device && options.device->type == DeviceType::CUDA;
+    if (cuda_output && backend != NvidiaBackend::NvCodec)
+        throw std::invalid_argument("CUDA output requires a CUDA-backed decoder");
     if (backend == NvidiaBackend::V4L2) {
         pipeline.elements.push_back({plugin, std::move(properties)});
         pipeline.elements.push_back(
@@ -2274,11 +2457,28 @@ GStreamerPipeline decoder_pipeline(const VideoDecoderConfig& config,
         else if (media == "video/x-h265")
             pipeline.elements.push_back({"h265parse"});
         pipeline.elements.push_back({plugin, std::move(properties)});
-        pipeline.elements.push_back({"cudadownload"});
+        if (cuda_output) {
+            // The selected decoder device is also the output memory domain.
+            pipeline.elements.push_back({"cudaconvert",
+                                         {},
+                                         GStreamerCaps{"video/x-raw",
+                                                       {{"format", gst_pixel_format_name(mode)}},
+                                                       {},
+                                                       {},
+                                                       "memory:CUDAMemory"}});
+            pipeline.output_caps = GStreamerCaps{"video/x-raw",
+                                                 {{"format", gst_pixel_format_name(mode)}},
+                                                 {},
+                                                 {},
+                                                 "memory:CUDAMemory"};
+        } else {
+            pipeline.elements.push_back({"cudadownload"});
+        }
     } else {
         pipeline.elements.push_back({plugin, std::move(properties)});
     }
-    pipeline.elements.push_back({"videoconvert"});
+    if (!cuda_output)
+        pipeline.elements.push_back({"videoconvert"});
     return pipeline;
 }
 } // namespace
@@ -2293,11 +2493,10 @@ std::unique_ptr<VideoEncoder> make_gstreamer_encoder(std::string_view plugin,
                               plugin = std::string(plugin)](const VideoEncoderConfig& config) {
             auto negotiated = config;
             if (negotiated.codec_id.empty())
-                negotiated.codec_id =
-                    plugin.empty() ? "avc1" : gstreamer_encoder_codec(plugin);
+                negotiated.codec_id = plugin.empty() ? "avc1" : gstreamer_encoder_codec(plugin);
             auto pipeline = encoder_pipeline(negotiated, options, plugin);
             return std::make_unique<gstreamer_detail::Pipeline<true>>(std::move(pipeline),
-                                                                     negotiated.codec_id);
+                                                                      negotiated.codec_id);
         });
 }
 

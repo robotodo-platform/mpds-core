@@ -5,15 +5,16 @@
 
 namespace mpds {
 Buffer::Buffer(std::shared_ptr<const void> owner, const void* address, std::size_t length,
-               Device device)
-    : owner_(std::move(owner)), address_(address), size_(length), device_(device) {
+               Device device, std::optional<CudaStream> stream)
+    : owner_(std::move(owner)), address_(address), size_(length), device_(device),
+      stream_(std::move(stream)) {
     if (device.index < 0 || (length && (!owner_ || !address_)))
         throw std::invalid_argument("nonempty Buffer requires an owner and address");
 }
 
 Buffer Buffer::wrap(std::shared_ptr<const void> owner, const void* address, std::size_t length,
-                    Device device) {
-    return Buffer(std::move(owner), address, length, device);
+                    Device device, std::optional<CudaStream> stream) {
+    return Buffer(std::move(owner), address, length, device, std::move(stream));
 }
 
 Buffer Buffer::from_vector(std::vector<std::uint8_t> bytes) {
@@ -33,7 +34,7 @@ Buffer Buffer::slice(std::size_t start, std::size_t length) const {
     if (device_.type != DeviceType::CPU)
         throw std::logic_error("device Buffer slicing needs a device adapter");
     const auto* first = static_cast<const std::uint8_t*>(address_);
-    return Buffer(owner_, first ? first + start : nullptr, length, device_);
+    return Buffer(owner_, first ? first + start : nullptr, length, device_, stream_);
 }
 
 const std::uint8_t* Buffer::data() const {

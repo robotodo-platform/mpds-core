@@ -1572,19 +1572,26 @@ void test_nvenc_native_cuda_handoff() {
             GstVideoInfo info{};
             auto* buffer = gst_sample_get_buffer(sample);
             if (!features || !gst_caps_features_contains(features, "memory:CUDAMemory") ||
-                !gst_video_info_from_caps(&info, caps) ||
-                !buffer || gst_buffer_n_memory(buffer) != 1 ||
+                !gst_video_info_from_caps(&info, caps) || !buffer ||
+                gst_buffer_n_memory(buffer) != 1 ||
                 !gst_memory_is_type(gst_buffer_peek_memory(buffer, 0), "gst.cuda.memory"))
                 throw std::runtime_error("CUDA fixture was not backed by actual CUDA memory");
             auto image = std::make_shared<detail::GStreamerImage>(owner, info, format);
-            bool rejected = false;
-            try {
-                (void)image->tensor();
-            } catch (const std::logic_error&) {
-                rejected = true;
+            if (rgb) {
+                const auto tensor = image->tensor();
+                if (tensor.view().device.device_type != kDLCUDA ||
+                    tensor.view().device.device_id != 0)
+                    throw std::runtime_error("native CUDA RGB frame lost its device");
+            } else {
+                bool rejected = false;
+                try {
+                    (void)image->tensor();
+                } catch (const std::logic_error&) {
+                    rejected = true;
+                }
+                if (!rejected)
+                    throw std::runtime_error("CUDA NV12 requires GPU format conversion first");
             }
-            if (!rejected)
-                throw std::runtime_error("native CUDA frame unexpectedly exposed as CPU tensor");
             images.push_back(std::move(image));
         }
         source.reset(); // Retained GstSamples must survive their source pipeline.
@@ -1599,8 +1606,8 @@ void test_nvenc_native_cuda_handoff() {
                 rgb ? std::shared_ptr<const mpds::Image>(std::make_shared<mpds::TensorImage>(
                           width, height, format,
                           mpds::Buffer::from_vector(mpds::Bytes(width * height * 3, 170))))
-                    : mpds::test::native_planar_image(
-                          width, height, format, mpds::Bytes(width * height * 3 / 2, 170));
+                    : mpds::test::native_planar_image(width, height, format,
+                                                      mpds::Bytes(width * height * 3 / 2, 170));
             encoder->encode({i % 2 == 0 ? std::move(cpu) : std::move(images[i]),
                              mpds::utils::Fraction(i, 25)});
         }

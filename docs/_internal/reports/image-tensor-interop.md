@@ -1,15 +1,18 @@
 # P0 — Image / tensor interoperability
 
-**Status (4 November 2026):** CPU phase implemented and verified; CUDA
-framework interop remains P0 and unfinished. `Tensor` is now a thin value
-over DLPack 1.0 managed metadata/ownership, without tensor operations.
+**Status (7 November 2026):** CPU interop and native CUDA RGB24 input/output
+are implemented and verified on RTX 4060, including CuPy DLPack import,
+NVENC, CUDA NVDEC output and retained after-close ownership. `Tensor` is a
+thin value over DLPack 1.0 managed metadata/ownership, without tensor operations.
 `Image` is the virtual interface, with `TensorImage` as its tensor-backed
 implementation and GStreamer/WebCodecs native implementations. There is no
 `Image::from_tensor()` factory. `Image::tensor()` returns one tensor and converts planar CPU images to RGB24;
 zero-copy applies only when the pixel layout is compatible. The Python
-binding exposes CPU DLPack and read-only buffer views. The existing NVIDIA
-NVENC/NVDEC tests still pass; those tests do **not** prove CUDA DLPack
-import/export or stream safety. See [R3](../dev-plan-r3.md).
+binding exposes NumPy CPU views and CUDA DLPack arrays through nanobind.
+GStreamer wraps external CUDA allocations without MPDS host staging;
+NVDEC produces CUDA-backed RGB24 using `cudaconvert`. This is **not** proof
+of an entirely zero-copy pipeline across distinct CUDA contexts.
+See [R3](../dev-plan-r3.md).
 
 ## Existing solutions
 
@@ -23,8 +26,9 @@ import/export or stream safety. See [R3](../dev-plan-r3.md).
 
 **Important limitation:** DLPack describes memory, not synchronization or
 format conversion. A `DLManagedTensorVersioned` must retain its original
-allocation until its deleter is called. DLPack strides are **in elements**,
-whereas current MPDS `Tensor` uses **byte strides**. Python's
+allocation until its deleter is called. DLPack strides are **in elements**;
+MPDS `Tensor` uses the same convention (for uint8 they equal byte strides).
+Python's
 `__dlpack__(stream=...)` must coordinate CUDA producers/consumers; a bare
 capsule alone cannot establish stream ordering. CUDA tensors may be mutable
 even when the source image was immutable, so exports must declare/read and
@@ -32,18 +36,23 @@ test consumer behavior instead of promising enforced immutability.
 
 ## Remaining implementation work
 
-1. CUDA DLPack ownership and stream synchronization are not implemented or
-   validated; `TensorImage(Tensor, PixelFormat)` currently accepts CPU tensors.
-2. CPU planar formats produce one RGB tensor; native CUDA planar conversion
-   still needs a GPU-resident conversion path.
-3. `decoder_pipeline()` unconditionally appends `cudadownload` for NVDEC.
-   The current native Dataset decoder therefore **cannot expose GPU frames**
-   without a codec-side change, regardless of the tensor API.
-4. `TensorImage` currently wraps CPU `Buffer`; GPU input from a Torch/CuPy tensor does
-   not yet create a native `GstSample` / CUDA allocation with correct ownership.
-5. `Buffer::wrap()` can mark device pointers but does not carry producer
-   stream ordering, CUDA context lifetime or an allocator protocol. Treating
-   a pointer and a `Device` as sufficient would be unsafe.
+1. CUDA RGB24 DLPack ownership and CuPy import/export are verified on RTX
+   4060. Python input uses the standard producer `__dlpack__(stream=...)`
+   handshake and stores backend stream ownership alongside the Buffer.
+   Native GStreamer CUDA memory is wrapped with a codec-owned stream;
+   CUDA events connect producer and consumer without context-wide
+   synchronization. Python export implements `__dlpack__` explicitly because
+   nanobind does not synchronize its default ndarray exporter. Omitted
+   consumer streams use a stream-specific blocking fallback.
+2. CPU planar inputs still convert to a single RGB tensor. Direct CUDA
+   NV12/I420 `GStreamerImage::tensor()` one-shot conversion is unsupported:
+   GStreamer's helper fails CUDA caps negotiation. The NVDEC pipeline
+   **does** convert GPU-resident NV12 to GPU-resident RGB24 before returning.
+3. PyTorch CUDA interop and cross-device tests with multiple GPUs are not
+   verified yet; CuPy on the RTX 4060 is the tested framework.
+4. A raw CUDA device pointer and Device metadata do not establish access
+   ordering. External allocation context/device identity, synchronization
+   and owner lifetime are enforced at the GStreamer and Python handoff.
 
 ## Proposed minimal ownership boundary
 
@@ -113,17 +122,29 @@ test consumer behavior instead of promising enforced immutability.
    WebCodecs, Python and CUDA each have focused tests before old interfaces
    are deleted. Do not claim Jetson/NVMM support without testing it.
 
-**Decision gate before breaking source edits:** keep one thin `Tensor` runtime
-value and DLPack as its interchange contract; `Image::tensor()` returns one
-tensor, converting planar formats to RGB24. Decide whether decoder
-`device=CUDA` implies GPU-resident output or needs a separate explicit output
-device (not `input_memory`). The current API cannot claim GPU-output parity.
+**Decision (7 November 2026):** Keep one thin `Tensor` runtime value and
+DLPack as its interchange contract; `Image::tensor()` returns one tensor,
+converting planar formats to RGB24 on the selected device. Decoder output
+follows `GStreamerDecoderOptions.device`: explicit CPU produces CPU-resident
+frames; explicit CUDA produces CUDA-resident frames on that GPU. Unspecified
+device preserves the default CPU output behavior. Do not introduce a second
+output-device or input-memory option. Unsupported CUDA output/conversion must
+fail explicitly, never silently download. The native NVDEC pipeline
+now returns GPU-resident RGB24 without `cudadownload` when CUDA is
+selected; this contract was verified on RTX 4060.
 
-**Feasibility:** RTX 4060 has GStreamer 1.28.8 and CUDA headers on this host;
-the installed GStreamer CUDA header supplies `GST_MAP_CUDA`,
-`gst_cuda_memory_get_stream`, `gst_cuda_memory_sync`, and
-`gst_cuda_allocator_alloc_wrapped`. A standalone CUDA map prototype could
-not be built in the currently installed development environment because the
-CUDA headers require missing `GL/gl.h`; this is a development-header blocker,
-not evidence that runtime interop fails. No GPU zero-copy interop test has
-yet passed.
+**Verification:** CUDA 12.9, GStreamer 1.28.8 and RTX 4060 native Debug
+tests cover external CUDA allocation wrapping, mixed CPU/CUDA input,
+NVENC, CUDA NVDEC RGB output, retained DLPack data after Dataset close,
+and an optional CuPy 13.6.0 round-trip with non-default producer streams.
+Recording producer/consumer adapters assert the `stream` argument was passed,
+including nested CUDA TensorImage round-trips and read-only versioned
+capsule lifetime handling. A temporary CUDA driver microbenchmark measured
+event record/wait/destroy at 0.365 µs vs idle context sync at 0.160 µs
+(3000 iterations), and under an unrelated 128 MiB GPU transfer recorded
+4.82 µs event enqueue vs 12.35 ms context barrier (5 iterations). These
+measure synchronization calls, **not** Dataset throughput.
+The missing OpenGL development headers were supplied in a temporary
+**build-only prefix**; no project dependencies were modified.
+Cross-GPU behavior, complete Dataset GPU transfer counts and matched
+end-to-end throughput have not been independently benchmarked.

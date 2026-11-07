@@ -50,8 +50,8 @@ TensorImage::TensorImage(std::uint32_t width, std::uint32_t height, PixelFormat 
         stride_ = row_bytes;
     if (stride_ < row_bytes || stride_ > std::numeric_limits<int>::max())
         throw std::invalid_argument("invalid Image row stride");
-    if (data_.device().type != DeviceType::CPU)
-        throw std::invalid_argument("CPU Image requires CPU storage");
+    if (data_.device().type != DeviceType::CPU && data_.device().type != DeviceType::CUDA)
+        throw std::invalid_argument("TensorImage requires CPU or CUDA storage");
     if (row_bytes > SIZE_MAX / height_)
         throw std::overflow_error("Image size exceeds addressable memory");
     if (static_cast<std::size_t>(height_ - 1) > (SIZE_MAX - row_bytes) / stride_)
@@ -64,8 +64,8 @@ TensorImage::TensorImage(std::uint32_t width, std::uint32_t height, PixelFormat 
 TensorImage::TensorImage(const Tensor& tensor, PixelFormat format)
     : width_(0), height_(0), format_(format), stride_(0) {
     const auto& view = tensor.view();
-    if (view.device.device_type != kDLCPU)
-        throw std::invalid_argument("TensorImage requires CPU storage");
+    if (view.device.device_type != kDLCPU && view.device.device_type != kDLCUDA)
+        throw std::invalid_argument("TensorImage requires CPU or CUDA storage");
     if (view.dtype.code != kDLUInt || view.dtype.bits != 8 || view.dtype.lanes != 1)
         throw std::invalid_argument("TensorImage requires uint8 pixels");
     const bool rgb = format == PixelFormat::RGB24;
@@ -93,9 +93,13 @@ TensorImage::TensorImage(const Tensor& tensor, PixelFormat format)
 
     const auto handle = std::shared_ptr<DLManagedTensorVersioned>(
         tensor.to_dlpack(), [](DLManagedTensorVersioned* p) { p->deleter(p); });
-    const auto* first = static_cast<const std::uint8_t*>(view.data) + view.byte_offset;
+    const auto* first = reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(view.data) +
+                                                      view.byte_offset);
     const auto size = (static_cast<std::size_t>(height) - 1) * row_stride + row_bytes;
-    data_ = Buffer::wrap(handle, first, size);
+    data_ = Buffer::wrap(handle, first, size,
+                         {view.device.device_type == kDLCUDA ? DeviceType::CUDA : DeviceType::CPU,
+                          view.device.device_id},
+                         tensor.stream());
     width_ = width;
     height_ = height;
     stride_ = row_stride;
