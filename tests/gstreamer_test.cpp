@@ -927,7 +927,8 @@ void test_direct_ffmpeg_reference(const std::string& filename = std::string(MPDS
     auto storage = std::make_shared<mpds::av::MP4Container>(io);
     const auto track = storage->tracks().at(track_index);
     const auto ticks = storage->timestamps(track_index);
-    const std::size_t frame_size = track.width * track.height * 3;
+    const std::size_t frame_size = track.descriptions.front().width *
+                                   track.descriptions.front().height * 3;
     if (ticks.size() < 12 || bytes.size() != ticks.size() * frame_size)
         throw std::runtime_error("independent FFmpeg reference is incomplete");
 
@@ -1055,8 +1056,6 @@ void test_dataset_h264_write(int bframes, int first_frame = 0, bool minimal = fa
         mpds::av::TrackInfo track;
         track.timescale = 30000;
         // Dimensions arrive with the negotiated encoder parameters.
-        track.width = 0;
-        track.height = 0;
         dataset
             .add_track("camera", track,
                        std::shared_ptr<mpds::test::CodecCollector>(
@@ -1074,7 +1073,8 @@ void test_dataset_h264_write(int bframes, int first_frame = 0, bool minimal = fa
     }
     mpds::av::MP4Container check(file);
     if (check.count(0) != frames || !is_avc_codec(check.video_config(0).codec_id) ||
-        check.tracks().at(0).width != 64 || check.tracks().at(0).height != 64)
+        check.tracks().at(0).descriptions.at(0).width != 64 ||
+        check.tracks().at(0).descriptions.at(0).height != 64)
         throw std::runtime_error("Dataset deferred H264 track creation failed");
     const auto times = check.timestamps(0);
     for (std::size_t i = 0; i < times.size(); ++i)

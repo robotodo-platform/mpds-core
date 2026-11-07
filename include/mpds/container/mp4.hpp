@@ -21,20 +21,44 @@ struct Sample {
     Bytes payload;
     bool keyframe = true;
     std::optional<Timestamp> dts;
+    // ISO BMFF stsd index (1-based); zero selects the sole description when unambiguous.
+    std::uint32_t description_index = 0;
 };
 
 using TrackIndex = std::size_t;
 
+constexpr std::uint32_t fourcc(char a, char b, char c, char d) noexcept {
+    return std::uint32_t(static_cast<unsigned char>(a)) << 24 |
+           std::uint32_t(static_cast<unsigned char>(b)) << 16 |
+           std::uint32_t(static_cast<unsigned char>(c)) << 8 |
+           std::uint32_t(static_cast<unsigned char>(d));
+}
+
+// One entry in an MP4 track's stsd. Formats with known ISO BMFF fields use
+// their corresponding members; other formats retain their opaque extension.
+struct SampleDescription {
+    std::uint32_t format = 0;
+    Bytes codec_privdata; // avcC / hvcC / av1C decoder configuration
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t object_type = 0;
+    std::string mime_type;                    // mett
+    std::string content_encoding;             // mett / metx
+    std::string text_config;                  // optional mett txtC
+    std::string xml_namespace;                // metx
+    std::string schema_location;              // metx
+    std::string uri;                          // urim's uri  box
+    std::optional<Bytes> initialization_data; // optional urim uriI box (may be empty)
+    Bytes extension;                          // opaque entry contents / child boxes
+    std::uint32_t extension_box_type = 0;     // GPAC generic wrapped extension, when present
+};
+
 struct TrackInfo {
     std::uint32_t id = 0; // Original MP4 track ID, metadata only
     std::uint32_t media_type = 0;
-    std::uint32_t sample_entry = 0;
     std::uint32_t timescale = 0;
-    Bytes codec_privdata; // MP4 decoder configuration record (avcC / hvcC / av1C)
-    std::uint32_t width = 0;
-    std::uint32_t height = 0;
-    std::uint32_t object_type = 0; // MPEG-4 ObjectTypeIndication (e.g., JPEG in mp4v)
-    std::string title;             // Native trak/udta/name, logical dataset column identity
+    std::string title; // Native trak/udta/name, logical dataset column identity
+    std::vector<SampleDescription> descriptions;
 };
 
 } // namespace mpds::av
@@ -65,17 +89,19 @@ class MP4Container final {
     MP4Container& operator=(const MP4Container&) = delete;
     // Returns the zero-based index; ISO track_ID remains in TrackInfo::id.
     TrackIndex add_track(const TrackInfo&);
-    // Data tracks are ready immediately; video tracks retain their stable
-    // index while waiting for the encoder's decoder configuration.
-    TrackIndex add_data_track(std::optional<std::uint32_t> timescale = {}, std::uint32_t track_id = 0,
-                              std::string_view title = {});
-    TrackIndex add_video_track(std::optional<std::uint32_t> timescale = {}, std::uint32_t track_id = 0,
-                               std::string_view title = {});
+    // Tracks can acquire one or more sample descriptions after reservation.
+    TrackIndex add_data_track(std::optional<std::uint32_t> timescale = {},
+                              std::uint32_t track_id = 0, std::string_view title = {});
+    TrackIndex add_video_track(std::optional<std::uint32_t> timescale = {},
+                               std::uint32_t track_id = 0, std::string_view title = {});
+    // Returns the new 1-based stsd index; no media format is implied by track type.
+    std::uint32_t add_sample_description(TrackIndex track, SampleDescription description);
     bool track_configured(TrackIndex index) const;
     static void validate_timebases(std::span<const utils::Fraction> timebases);
     void validate_timestamp(TrackIndex index, utils::Fraction timestamp) const;
     // Write an opaque data sample using the track's native MP4 timebase.
-    void write_data_sample(TrackIndex index, utils::Fraction timestamp, Bytes payload);
+    void write_data_sample(TrackIndex index, utils::Fraction timestamp, Bytes payload,
+                           std::uint32_t description_index = 0);
     // A config precedes its packet; config-only samples install a description
     // without creating an MP4 media sample. At least one field must be present.
     void write_video_sample(TrackIndex index, VideoSample sample);
@@ -83,7 +109,8 @@ class MP4Container final {
     // when starting/restarting a decoder; another reader's progress is irrelevant.
     VideoSample read_video_sample(TrackIndex index, std::size_t sample_index,
                                   bool include_configuration = false);
-    VideoDecoderConfig video_config(TrackIndex track) const;
+    // A zero index is accepted only when the track has a single description.
+    VideoDecoderConfig video_config(TrackIndex track, std::uint32_t description_index = 0) const;
     std::vector<TrackInfo> tracks() const;
     TrackKind track_kind(TrackIndex track) const;
     // Exact native trak/udta/name lookup. Missing titles do not match;
@@ -138,8 +165,8 @@ class MP4Container final {
     std::unique_ptr<Backend> backend_;
     Mode mode_;
     bool finalized_ = false;
-    std::vector<std::uint32_t> description_ids_;
-    mutable std::vector<std::optional<std::string>> codec_strings_;
+    std::vector<std::uint32_t> active_video_descriptions_;
+    mutable std::vector<std::vector<std::optional<std::string>>> codec_strings_;
     std::vector<std::vector<std::pair<Timestamp, std::uint32_t>>> indices_;
     std::vector<TrackInfo> infos_;
     std::vector<std::optional<Timestamp>> last_dts_;

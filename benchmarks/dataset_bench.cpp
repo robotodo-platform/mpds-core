@@ -270,7 +270,8 @@ void measure_video(std::vector<Measurement>& metrics, bool smoke) {
         const auto elapsed = elapsed_ns_per_frame(timestamps.size(), [&] {
             for (auto t : timestamps) {
                 const auto row = reader.read(t).get();
-                verify_video_frame(row, track.width, track.height);
+                verify_video_frame(row, track.descriptions.at(0).width,
+                                   track.descriptions.at(0).height);
             }
         });
         metrics.push_back({"video_read_decode_sequential", elapsed, timestamps.size()});
@@ -287,7 +288,8 @@ void measure_video(std::vector<Measurement>& metrics, bool smoke) {
         const auto elapsed = elapsed_ns_per_frame(queries, [&] {
             for (std::size_t i = 0; i < queries; ++i) {
                 const auto row = reader.read(timestamps[draw(rng)]).get();
-                verify_video_frame(row, track.width, track.height);
+                verify_video_frame(row, track.descriptions.at(0).width,
+                                   track.descriptions.at(0).height);
             }
         });
         metrics.push_back({"video_read_decode_random_seek", elapsed, queries});

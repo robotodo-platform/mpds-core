@@ -122,6 +122,8 @@ int main() {
     {
         mpds::av::MP4Container writer(file, mpds::av::MP4Container::Mode::Write);
         const auto track = writer.add_data_track(2'000'000'000, 0, "fraction");
+        writer.add_sample_description(track, {.format = mpds::av::fourcc('m', 'e', 't', 't'),
+                                              .mime_type = "application/json"});
         writer.write_data_sample(track, Fraction(1, 2'000'000'000), mpds::Bytes{1});
         writer.write_data_sample(track, Fraction(1, 1'000'000'000), mpds::Bytes{2});
         writer.finalize();

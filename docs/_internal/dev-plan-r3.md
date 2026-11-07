@@ -486,6 +486,27 @@ being written is not.
 video columns; do not revive V1, add a parallel Dataset engine, or introduce a
 generic codec registry merely to accommodate new types.
 
+**7 November 2026 MP4 foundation implemented:** `MP4Container` now models
+multiple standard sample descriptions per track and preserves the effective
+1-based description index for each sample. GPAC handles the `stsc` mapping;
+`mett` MIME, `metx` XML, `urim` URI and opaque generic entries round-trip,
+including switching, independent forked reads and remuxing. Metadata tracks
+are reserved without an invented default MIME/format. Video decoder
+configuration is resolved per description. This is a *container capability*,
+not completion of runtime JSON/tensor/array Dataset serialization. The
+current pinned GPAC submodule has a pre-existing interleaved-sample fix;
+native validation required rebuilding its previously stale static library.
+The local configured non-CUDA-memory suite passed 24/24; one separately
+configured CUDA-handoff test was inapplicable with
+`MPDS_WITH_GSTREAMER_CUDA=OFF` and is not counted as passing.
+
+**Source-breaking container API:** `TrackInfo::sample_entry` and the former
+track-level codec fields move into `TrackInfo::descriptions[]`;
+`add_data_track()` now reserves an unconfigured metadata track, requiring an
+explicit `add_sample_description()` before writes/finalization. `Sample`
+exposes `description_index` and writers select it per sample. The V2
+`Dataset` API itself is unchanged.
+
 - [ ] Specify scalar, array/tensor, and structured-data representations
   (including JSON/NPY where appropriate) against existing MP4/ISO BMFF
   sample-entry and metadata standards before choosing concrete encodings.

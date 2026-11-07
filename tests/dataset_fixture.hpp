@@ -86,11 +86,13 @@ class DatasetFixture {
             if (source_->metadata("mpds_metadata"))
                 throw std::invalid_argument("source track is not declared in the MPDS spec: " +
                                             name);
-            if (!track.width || !track.height)
+            if (track.descriptions.empty() || !track.descriptions.front().width ||
+                !track.descriptions.front().height)
                 throw std::invalid_argument("source video track has no dimensions");
-            spec.columns.emplace_back(name,
-                                      ImageSpec{std::vector<std::size_t>{track.height, track.width, 3},
-                                                PixelFormat::RGB});
+            const auto& description = track.descriptions.front();
+            spec.columns.emplace_back(
+                name, ImageSpec{std::vector<std::size_t>{description.height, description.width, 3},
+                                PixelFormat::RGB});
         } else {
             const auto expected =
                 std::find_if(spec.columns.begin(), spec.columns.end(),

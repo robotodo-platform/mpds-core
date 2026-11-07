@@ -196,6 +196,8 @@ int main() {
         {
             av::MP4Container writer(legacy, av::MP4Container::Mode::Write);
             const auto track = writer.add_data_track(1000, 1, "legacy");
+            writer.add_sample_description(track, {.format = mpds::av::fourcc('m', 'e', 't', 't'),
+                                                  .mime_type = "application/json"});
             writer.write_data_sample(track, Timestamp(0, 1), Bytes{1});
             writer.set_metadata(
                 "mpds_metadata",

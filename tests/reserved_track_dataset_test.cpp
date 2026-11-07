@@ -70,7 +70,9 @@ int main() {
     {
         auto data_track_file = std::make_shared<utils::MemoryFile>();
         av::MP4Container container(data_track_file, av::MP4Container::Mode::Write);
-        container.add_data_track(1000, 0, "video");
+        const auto track = container.add_data_track(1000, 0, "video");
+        container.add_sample_description(track, {.format = mpds::av::fourcc('m', 'e', 't', 't'),
+                                                  .mime_type = "application/json"});
         container.set_metadata("mpds_metadata", video_schema({"video"}).serialize());
         container.finalize();
         rejects([&] { Dataset::open(data_track_file).get(); });

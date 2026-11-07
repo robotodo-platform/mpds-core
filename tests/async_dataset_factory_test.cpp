@@ -71,7 +71,9 @@ utils::Task<void> event_loop_round_trip(utils::Schedule schedule,
     auto invalid = std::make_shared<utils::MemoryFile>();
     {
         av::MP4Container container(invalid, av::MP4Container::Mode::Write);
-        container.add_data_track(25, 0, "not-mpds");
+        const auto track = container.add_data_track(25, 0, "not-mpds");
+        container.add_sample_description(track, {.format = mpds::av::fourcc('m', 'e', 't', 't'),
+                                                  .mime_type = "application/json"});
         container.finalize();
     }
     bool open_failed = false;

@@ -1,6 +1,7 @@
 #include "mpds/container/mp4.hpp"
 #include "mpds/dataset.hpp"
 #include "test_executor.hpp"
+#include <array>
 #include <atomic>
 #include <barrier>
 #include <cassert>
@@ -66,13 +67,36 @@ class FailOnReadFile final : public mpds::utils::FileIO {
     std::shared_ptr<mpds::utils::MemoryFile> source_;
 };
 
+// Explicit test-only sample format; MP4Container does not invent one.
+static mpds::av::SampleDescription opaque_description() {
+    mpds::av::SampleDescription description;
+    description.format = GF_4CC('m', 'e', 't', 't');
+    description.mime_type = "application/octet-stream";
+    return description;
+}
+
+static mpds::av::TrackInfo opaque_track(std::uint32_t timescale, std::uint32_t id = 0) {
+    return {.id = id,
+            .media_type = GF_4CC('m', 'e', 't', 'a'),
+            .timescale = timescale,
+            .descriptions = {opaque_description()}};
+}
+
+static mpds::av::TrackIndex opaque_data_track(mpds::av::MP4Container& writer,
+                                              std::uint32_t timescale, std::uint32_t id = 0,
+                                              std::string_view title = {}) {
+    const auto track = writer.add_data_track(timescale, id, title);
+    writer.add_sample_description(track, opaque_description());
+    return track;
+}
+
 int main() {
-    // Data tracks are configured on reservation, without synthetic codec parameters.
+    // Data tracks are configured explicitly, without synthetic codec parameters.
     {
         auto file = std::make_shared<mpds::utils::MemoryFile>();
         {
             mpds::av::MP4Container writer(file, mpds::av::MP4Container::Mode::Write);
-            const auto track = writer.add_data_track(1000, 17);
+            const auto track = opaque_data_track(writer, 1000, 17);
             assert(writer.track_configured(track));
             bool rejected = false;
             try {
@@ -87,7 +111,7 @@ int main() {
         }
         mpds::av::MP4Container reader(file);
         assert(reader.tracks().at(0).id == 17);
-        assert(reader.tracks().at(0).sample_entry == GF_4CC('m', 'e', 't', 't'));
+        assert(reader.tracks().at(0).descriptions.at(0).format == GF_4CC('m', 'e', 't', 't'));
         assert((reader.read_sample(0, 0).payload == mpds::Bytes{1, 2, 3}));
         bool rejected_video_packet = false;
         try {
@@ -96,6 +120,78 @@ int main() {
             rejected_video_packet = true;
         }
         assert(rejected_video_packet);
+    }
+
+    // Independent descriptions share one track; GPAC owns the stsc mapping.
+    {
+        auto file = std::make_shared<mpds::utils::MemoryFile>();
+        {
+            mpds::av::MP4Container writer(file, mpds::av::MP4Container::Mode::Write);
+            const auto track = writer.add_data_track(1000, 47, "mixed");
+            assert(!writer.track_configured(track));
+            mpds::av::SampleDescription json;
+            json.format = GF_4CC('m', 'e', 't', 't');
+            json.mime_type = "application/json";
+            json.text_config = "json test configuration";
+            mpds::av::SampleDescription binary;
+            binary.format = GF_4CC('u', 'r', 'i', 'm');
+            binary.uri = "urn:uuid:00000000-0000-4000-8000-000000000001";
+            binary.initialization_data = mpds::Bytes{0, 1, 2, 3};
+            mpds::av::SampleDescription xml;
+            xml.format = GF_4CC('m', 'e', 't', 'x');
+            xml.xml_namespace = "urn:example:xml";
+            mpds::av::SampleDescription unknown;
+            unknown.format = GF_4CC('x', 'm', 'p', '1');
+            unknown.extension = {0x21, 0x22, 0x23};
+            assert(writer.add_sample_description(track, json) == 1);
+            assert(writer.add_sample_description(track, binary) == 2);
+            assert(writer.add_sample_description(track, xml) == 3);
+            assert(writer.add_sample_description(track, unknown) == 4);
+            bool ambiguous = false;
+            try {
+                writer.write_sample(track, {0, {0x11}});
+            } catch (const std::invalid_argument&) {
+                ambiguous = true;
+            }
+            assert(ambiguous && writer.count(track) == 0);
+            for (std::uint32_t i = 0; i < 5; ++i) {
+                const auto description = std::array<std::uint32_t, 5>{1, 2, 1, 3, 4}[i];
+                writer.write_data_sample(track, mpds::utils::Fraction(i, 100),
+                                         {static_cast<std::uint8_t>(i)}, description);
+            }
+            writer.finalize();
+        }
+        mpds::av::MP4Container reader(file);
+        const auto info = reader.tracks().at(0);
+        assert(info.descriptions.size() == 4 && info.title == "mixed");
+        assert(info.descriptions[0].mime_type == "application/json");
+        assert(info.descriptions[0].text_config == "json test configuration");
+        assert(info.descriptions[1].uri == "urn:uuid:00000000-0000-4000-8000-000000000001");
+        assert(info.descriptions[1].initialization_data == mpds::Bytes({0, 1, 2, 3}));
+        assert(info.descriptions[2].xml_namespace == "urn:example:xml");
+        assert(info.descriptions[3].extension == mpds::Bytes({0x21, 0x22, 0x23}));
+        const auto fork = reader.fork_reader();
+        for (std::size_t i = 0; i < 5; ++i) {
+            const auto expected = std::array<std::uint32_t, 5>{1, 2, 1, 3, 4}[i];
+            const auto a = reader.read_sample(0, i);
+            const auto b = fork->read_sample(0, i);
+            assert(a.description_index == expected && b.description_index == expected);
+            assert(a.payload == b.payload && a.timestamp == b.timestamp);
+        }
+        auto remuxed = std::make_shared<mpds::utils::MemoryFile>();
+        {
+            mpds::av::MP4Container writer(remuxed, mpds::av::MP4Container::Mode::Write);
+            const auto track = writer.add_track(info);
+            for (std::size_t i = 0; i < 5; ++i)
+                writer.write_sample(track, reader.read_sample(0, i));
+            writer.finalize();
+        }
+        mpds::av::MP4Container remux(remuxed);
+        assert(remux.tracks()[0].descriptions[1].uri == info.descriptions[1].uri);
+        assert(remux.tracks()[0].descriptions[3].extension == info.descriptions[3].extension);
+        for (std::size_t i = 0; i < 5; ++i)
+            assert(remux.read_sample(0, i).description_index ==
+                   reader.read_sample(0, i).description_index);
     }
 
     // FileIO callback failures are checked through the supported container API.
@@ -113,7 +209,7 @@ int main() {
         auto backing = std::make_shared<mpds::utils::MemoryFile>();
         {
             mpds::av::MP4Container writer(backing, mpds::av::MP4Container::Mode::Write);
-            writer.add_data_track(1000);
+            opaque_data_track(writer, 1000);
             writer.write_sample(0, {0, {1, 2, 3, 4}});
             writer.finalize();
         }
@@ -146,7 +242,7 @@ int main() {
         reused->write_at(0, mpds::Bytes(4096, 0xaa));
         {
             mpds::av::MP4Container writer(reused, mpds::av::MP4Container::Mode::Write);
-            writer.add_data_track(1000);
+            opaque_data_track(writer, 1000);
             writer.write_sample(0, {0, {7, 8}});
             writer.finalize();
         }
@@ -162,7 +258,7 @@ int main() {
     auto file = std::make_shared<mpds::utils::MemoryFile>();
     {
         mpds::av::MP4Container writer(file, mpds::av::MP4Container::Mode::Write);
-        assert(writer.add_track({37, 0x6d657461, 0x6d657474, 1000}) == 0);
+        assert(writer.add_track(opaque_track(1000, 37)) == 0);
         writer.set_metadata("mpds_metadata", "{\"test\":true}");
         writer.write_sample(0, {0, {1, 2, 3}});
         writer.write_sample(0, {10, {4, 5}});
@@ -184,6 +280,8 @@ int main() {
         source_file->write_at(0, fixture_bytes);
         mpds::av::MP4Container source(source_file);
         auto h264 = source.video_config(1);
+        auto changed = h264;
+        ++changed.coded_width;
         const auto timescale = source.tracks().at(1).timescale;
         const auto first_video = source.read_sample(1, 0);
         // The reference MP4 marks an open-GOP H.264 recovery picture as
@@ -196,13 +294,13 @@ int main() {
         {
             mpds::av::MP4Container writer(output, mpds::av::MP4Container::Mode::Write);
             const auto video = writer.add_video_track(timescale, 23);
-            const auto label = writer.add_data_track(1000, 44);
+            const auto label = opaque_data_track(writer, 1000, 44);
             assert(video == 0 && label == 1);
             assert(!writer.track_configured(video) && writer.track_configured(label));
             assert(writer.tracks()[video].id == 23 && writer.tracks()[label].id == 44);
             bool duplicate_id = false;
             try {
-                (void)writer.add_data_track(1000, 23);
+                (void)opaque_data_track(writer, 1000, 23);
             } catch (const std::invalid_argument&) {
                 duplicate_id = true;
             }
@@ -249,25 +347,31 @@ int main() {
             assert(writer.track_configured(video));
             // Repeating the current description is harmless.
             writer.write_video_sample(video, {h264, {}});
-            rejected = false;
-            try {
-                auto changed = h264;
-                ++changed.coded_width;
-                writer.write_video_sample(video, {std::move(changed), {}});
-            } catch (const std::logic_error&) {
-                rejected = true;
-            }
-            assert(rejected);
+            writer.write_video_sample(video, {changed, {}});
+            assert(writer.tracks()[video].descriptions.size() == 2);
+            writer.write_video_sample(video, {h264, {}}); // select original description
             assert(writer.count(video) == 0);
             writer.write_video_sample(video, {{}, source.read_video_sample(1, 0).packet});
+            // Exercise a real sample-description transition in stsc. The
+            // second description deliberately differs only in declared
+            // dimensions; no decoder is invoked on these sample bytes.
+            writer.write_video_sample(video, {changed, source.read_video_sample(1, 1).packet});
+            writer.write_video_sample(video, {h264, source.read_video_sample(1, 2).packet});
             writer.finalize();
         }
         mpds::av::MP4Container check(output);
         assert(check.tracks().size() == 2);
-        assert(check.tracks()[0].sample_entry == GF_4CC('a', 'v', 'c', '1'));
-        assert(check.tracks()[1].sample_entry == GF_4CC('m', 'e', 't', 't'));
+        assert(check.tracks()[0].descriptions.at(0).format == GF_4CC('a', 'v', 'c', '1'));
+        assert(check.tracks()[1].descriptions.at(0).format == GF_4CC('m', 'e', 't', 't'));
         assert(check.tracks()[0].id == 23 && check.tracks()[1].id == 44);
-        assert(check.video_config(0).codec_privdata == h264.codec_privdata);
+        assert(check.video_config(0, 1).codec_privdata == h264.codec_privdata);
+        assert(check.video_config(0, 2).coded_width == h264.coded_width + 1);
+        assert(check.read_sample(0, 0).description_index == 1);
+        assert(check.read_sample(0, 1).description_index == 2);
+        assert(check.read_sample(0, 2).description_index == 1);
+        assert(check.read_video_sample(0, 1).config == changed);
+        assert(check.read_video_sample(0, 2).config == h264);
+        assert(check.read_video_sample(0, 1, true).config == changed);
         assert(check.read_sample(0, 0).payload == first_video.payload);
         assert(check.read_sample(1, 0).payload == mpds::av::Bytes{55});
         assert(check.read_sample(1, 0).timestamp == 2000);
@@ -276,7 +380,7 @@ int main() {
     assert(tracks.size() == 1);
     assert(tracks[0].id == 37);
     assert(tracks[0].media_type == 0x6d657461);
-    assert(tracks[0].sample_entry == 0x6d657474);
+    assert(tracks[0].descriptions.at(0).format == 0x6d657474);
     assert(tracks[0].timescale == 1000);
     assert(reader.find_sample_index(0, 0, mpds::av::MP4Container::SearchMode::Before).value() == 0);
     assert(reader.find_sample_index(0, 5, mpds::av::MP4Container::SearchMode::Before).value() == 0);
@@ -288,8 +392,8 @@ int main() {
     {
         auto overflow_file = std::make_shared<mpds::utils::MemoryFile>();
         mpds::av::MP4Container writer(overflow_file, mpds::av::MP4Container::Mode::Write);
-        writer.add_track({0, 0x6d657461, 0x6d657474, 1000});
-        writer.add_track({0, 0x6d657461, 0x6d657474, 1000000});
+        writer.add_track(opaque_track(1000));
+        writer.add_track(opaque_track(1000000));
         bool rejected = false;
         try {
             writer.write_sample(0, {INT64_MAX, {42}});
@@ -306,7 +410,7 @@ int main() {
     auto bframe_file = std::make_shared<mpds::utils::MemoryFile>();
     {
         mpds::av::MP4Container writer(bframe_file, mpds::av::MP4Container::Mode::Write);
-        writer.add_track({0, 0x6d657461, 0x6d657474, 1000});
+        writer.add_track(opaque_track(1000));
         writer.write_sample(0, {0, {1}, true, 0});
         writer.write_sample(0, {20, {3}, false, 10});
         writer.write_sample(0, {10, {2}, false, 20});
@@ -326,7 +430,7 @@ int main() {
     auto negative_dts_file = std::make_shared<mpds::utils::MemoryFile>();
     {
         mpds::av::MP4Container writer(negative_dts_file, mpds::av::MP4Container::Mode::Write);
-        writer.add_track({0, 0x6d657461, 0x6d657474, 1000});
+        writer.add_track(opaque_track(1000));
         writer.write_sample(0, {0, {1}, true, -80});
         writer.write_sample(0, {120, {4}, false, -40});
         writer.write_sample(0, {40, {2}, false, 0});
@@ -380,7 +484,7 @@ int main() {
     auto duplicate_file = std::make_shared<mpds::utils::MemoryFile>();
     {
         mpds::av::MP4Container writer(duplicate_file, mpds::av::MP4Container::Mode::Write);
-        writer.add_track({0, 0x6d657461, 0x6d657474, 1000});
+        writer.add_track(opaque_track(1000));
         writer.write_sample(0, {0, {1}, true, 0});
         writer.write_sample(0, {10, {2}, true, 10});
         writer.write_sample(0, {10, {3}, true, 20});
@@ -407,16 +511,16 @@ int main() {
         assert(marker.has_value() && marker.value().starts_with("samplevalue"));
         const auto info = mp4.tracks();
         assert(info.size() == 5);
-        assert(info[0].sample_entry == GF_4CC('M', 'P', 'E', 'G'));
+        assert(info[0].descriptions.at(0).format == GF_4CC('M', 'P', 'E', 'G'));
         assert(mp4.video_config(0).codec_id == "mp4v.6C");
-        assert(info[1].sample_entry == GF_4CC('a', 'v', 'c', '1'));
-        assert(info[2].sample_entry == GF_4CC('h', 'e', 'v', '1'));
-        assert(info[3].sample_entry == GF_4CC('a', 'v', '0', '1'));
-        assert(info[4].sample_entry == GF_4CC('m', 'e', 't', 't'));
+        assert(info[1].descriptions.at(0).format == GF_4CC('a', 'v', 'c', '1'));
+        assert(info[2].descriptions.at(0).format == GF_4CC('h', 'e', 'v', '1'));
+        assert(info[3].descriptions.at(0).format == GF_4CC('a', 'v', '0', '1'));
+        assert(info[4].descriptions.at(0).format == GF_4CC('m', 'e', 't', 't'));
         for (std::size_t i = 1; i < 4; ++i) {
-            assert(!info[i].codec_privdata.empty());
+            assert(!info[i].descriptions.at(0).codec_privdata.empty());
             const auto codec = mp4.video_config(i);
-            assert(codec.codec_privdata == info[i].codec_privdata);
+            assert(codec.codec_privdata == info[i].descriptions.at(0).codec_privdata);
             assert(codec.codec_id.starts_with(i == 1 ? "avc1." : i == 2 ? "hev1." : "av01."));
         }
         bool rejected_data_codec = false;
@@ -426,7 +530,7 @@ int main() {
             rejected_data_codec = true;
         }
         assert(rejected_data_codec);
-        // Encoded packets are preserved and unsupported configuration changes are rejected.
+        // Encoded packets are preserved across sample-description switches.
         {
             auto source = mp4.video_config(1);
             auto unconfigured = mp4.read_video_sample(1, 0);
@@ -450,16 +554,10 @@ int main() {
             mpds::av::MP4Container writer(output, mpds::av::MP4Container::Mode::Write);
             const auto index = writer.add_video_track(info[1].timescale);
             writer.write_video_sample(index, {source, {}});
-            auto rejected = native;
-            bool incompatible = false;
-            try {
-                auto changed = source;
-                ++changed.coded_width;
-                writer.write_video_sample(index, {std::move(changed), rejected});
-            } catch (const std::logic_error&) {
-                incompatible = true;
-            }
-            assert(incompatible && rejected.data == native.data);
+            auto changed = source;
+            ++changed.coded_width;
+            writer.write_video_sample(index, {std::move(changed), {}});
+            writer.write_video_sample(index, {source, {}});
             writer.write_video_sample(index, {{}, std::move(native)});
             writer.finalize();
             mpds::av::MP4Container reopened(output);
@@ -487,7 +585,7 @@ int main() {
         const auto remux_tracks = remux.tracks();
         assert(remux_tracks.size() == 3);
         for (std::size_t i = 0; i < 3; ++i) {
-            assert(!remux_tracks[i].codec_privdata.empty());
+            assert(!remux_tracks[i].descriptions.at(0).codec_privdata.empty());
             assert(remux.count(i) == mp4.count(i + 1));
         }
         for (std::size_t i = 0; i < info.size(); ++i) {
@@ -507,8 +605,8 @@ int main() {
     auto aligned_file = std::make_shared<mpds::utils::MemoryFile>();
     {
         mpds::av::MP4Container writer(aligned_file, mpds::av::MP4Container::Mode::Write);
-        writer.add_track({0, GF_4CC('m', 'e', 't', 'a'), GF_4CC('m', 'e', 't', 't'), 1000});
-        writer.add_track({0, GF_4CC('m', 'e', 't', 'a'), GF_4CC('m', 'e', 't', 't'), 2000});
+        writer.add_track(opaque_track(1000));
+        writer.add_track(opaque_track(2000));
         writer.write_sample(0, {100, {1}, true, 100});
         writer.write_sample(0, {140, {2}, true, 140});
         writer.write_sample(1, {300, {3}, true, 300});
@@ -531,7 +629,7 @@ int main() {
     auto edge_file = std::make_shared<mpds::utils::MemoryFile>();
     {
         mpds::av::MP4Container writer(edge_file, mpds::av::MP4Container::Mode::Write);
-        writer.add_track({0, GF_4CC('m', 'e', 't', 'a'), GF_4CC('m', 'e', 't', 't'), 1000});
+        writer.add_track(opaque_track(1000));
         writer.write_sample(0, {100, {1}, true, 120}); // negative CTS offset
         writer.write_sample(0, {160, {2}, false, 140});
         writer.write_sample(0, {140, {3}, false, 160}); // reordered PTS
@@ -553,8 +651,8 @@ int main() {
     try {
         auto file2 = std::make_shared<mpds::utils::MemoryFile>();
         mpds::av::MP4Container writer(file2, mpds::av::MP4Container::Mode::Write);
-        writer.add_track({0, GF_4CC('m', 'e', 't', 'a'), GF_4CC('m', 'e', 't', 't'), 65537});
-        writer.add_track({0, GF_4CC('m', 'e', 't', 'a'), GF_4CC('m', 'e', 't', 't'), 65539});
+        writer.add_track(opaque_track(65537));
+        writer.add_track(opaque_track(65539));
     } catch (const std::invalid_argument&) {
         rejected_scale = true;
     }
@@ -563,7 +661,7 @@ int main() {
     {
         auto invalid_file = std::make_shared<mpds::utils::MemoryFile>();
         mpds::av::MP4Container writer(invalid_file, mpds::av::MP4Container::Mode::Write);
-        writer.add_track({0, GF_4CC('m', 'e', 't', 'a'), GF_4CC('m', 'e', 't', 't'), 1000});
+        writer.add_track(opaque_track(1000));
         auto rejected = false;
         try {
             writer.write_sample(0, {-10, {1}, true, -10});
@@ -649,7 +747,8 @@ int main() {
         auto clone = base.fork_reader();
         const auto tracks = base.tracks();
         for (std::size_t track = 0; track < 5; ++track) {
-            assert(tracks[track].sample_entry == clone->tracks()[track].sample_entry);
+            assert(tracks[track].descriptions.at(0).format ==
+                   clone->tracks()[track].descriptions.at(0).format);
             if (tracks[track].media_type == GF_4CC('v', 'i', 'd', 'e'))
                 assert(base.video_config(track).codec_id == clone->video_config(track).codec_id);
             assert(base.timestamps(track) == clone->timestamps(track));
@@ -685,7 +784,7 @@ int main() {
         auto named_file = std::make_shared<mpds::utils::MemoryFile>();
         {
             mpds::av::MP4Container writer(named_file, mpds::av::MP4Container::Mode::Write);
-            writer.add_data_track(1000, 42, "camera_front");
+            opaque_data_track(writer, 1000, 42, "camera_front");
             writer.write_data_sample(0, mpds::utils::Fraction{1, 1000}, {7});
             writer.finalize();
         }
@@ -703,8 +802,8 @@ int main() {
         auto file = std::make_shared<mpds::utils::MemoryFile>();
         {
             mpds::av::MP4Container writer(file, mpds::av::MP4Container::Mode::Write);
-            writer.add_data_track(1000, 3, "duplicate");
-            writer.add_data_track(1000, 7, "duplicate");
+            opaque_data_track(writer, 1000, 3, "duplicate");
+            opaque_data_track(writer, 1000, 7, "duplicate");
             writer.write_data_sample(0, mpds::utils::Fraction{1, 1000}, {1});
             writer.write_data_sample(1, mpds::utils::Fraction{1, 1000}, {2});
             writer.finalize();
@@ -727,7 +826,7 @@ int main() {
         {
             mpds::av::MP4Container writer(file, mpds::av::MP4Container::Mode::Write);
             for (int track = 0; track < tracks; ++track)
-                writer.add_data_track(1000);
+                opaque_data_track(writer, 1000);
             for (int sample = 0; sample < samples; ++sample)
                 for (int track = 0; track < tracks; ++track)
                     writer.write_data_sample(
@@ -741,9 +840,8 @@ int main() {
             for (int sample = 0; sample < samples; ++sample) {
                 const auto actual = reader.read_sample(track, sample);
                 assert(actual.timestamp == sample);
-                assert((actual.payload == mpds::av::Bytes{
-                                              static_cast<std::uint8_t>(track),
-                                              static_cast<std::uint8_t>(sample)}));
+                assert((actual.payload == mpds::av::Bytes{static_cast<std::uint8_t>(track),
+                                                          static_cast<std::uint8_t>(sample)}));
             }
         }
     }

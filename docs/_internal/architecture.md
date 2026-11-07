@@ -117,7 +117,21 @@ cursor and lazily built indexes, so multiple readers may share one instance
 without races (sample I/O on that handle is serialized). `fork_reader()`
 remains available for parallel sample I/O through independent handles and
 shared immutable indexes. `read_video_sample()` does not track a caller's
-position: decoder configuration is returned only when explicitly requested.
+position: decoder configuration is returned when explicitly requested or when
+the sample's `stsd` description differs from the preceding sample.
+
+Each `TrackInfo` exposes its ordered `stsd` `SampleDescription` entries.
+`Sample::description_index` is the native, 1-based MP4 sample-description
+index; GPAC resolves the `stsc` chunk mapping. A sample writer must select
+an index explicitly for tracks with multiple descriptions; a zero index
+selects the sole entry only when unambiguous. `add_data_track()` reserves a
+metadata track without inventing a serialization format, and
+`add_sample_description()` installs its declared representation. GPAC's
+format-specific APIs handle `mett` (MIME) and `metx` (XML); `urim` uses its
+standard `uri ` and optional `uriI` boxes. Other generic entries retain the
+opaque extension exposed by GPAC. Track titles remain logical column
+identifiers, not format identifiers. The MP4 container supports switching
+descriptions without introducing a second Dataset API or data-codec registry.
 
 `MP4VideoTrackReader` owns one track's decode policy and a bounded pool of up
 to four independent decoder contexts. It creates one context when opened and
@@ -217,15 +231,16 @@ configuration travels separately via `VideoEncoderConfig` and
 `VideoDecoderConfig`; `VideoSample::config` supplies negotiated encoder output
 to MP4. Both codec configurations use `codec_id` for the RFC 6381 identifier;
 `VideoDecoderConfig::codec_privdata` carries opaque initialization bytes
-(avcC/hvcC/av1C), also named `codec_privdata` in `TrackInfo`. The
+(avcC/hvcC/av1C), held by each `SampleDescription`. The
 WebCodecs JavaScript API's `description` property remains unchanged.
 Video `Row` values carry `Image`. Scalar and array
 data codecs remain deferred; no generic handler or legacy V1 path is retained.
 `read_range` yields individual stored samples, not synchronized rows or a
 resampled time grid. Runtime backend choices do not enter persisted metadata.
 Encoder output metadata supplies the decoder description; missing initial
-metadata or changed descriptions fail closed because MP4 renegotiation is not
-implemented. Dataset caches descriptions across chunks that omit metadata.
+metadata fails closed. MP4 persists changes by selecting or adding sample
+descriptions. Dataset's single-encoder-per-column policy is unchanged; codec
+backends still determine which reconfiguration transitions they can decode.
 
 Dataset constructs its container internally. Native callers can omit the serial
 schedule; WASM callers must supply one. Creation and opening are awaitable on
