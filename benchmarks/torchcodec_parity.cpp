@@ -1,4 +1,4 @@
-#include "../tests/test_executor.hpp"
+#include "../tests/support/test_executor.hpp"
 #include "mpds/codecs/gstreamer.hpp"
 #include "mpds/dataset.hpp"
 
@@ -44,7 +44,7 @@ std::vector<int> requests() {
 void check(const Row& row, int index, bool gpu) {
     if (row.size() != 1 || !row.contains("video"))
         throw std::runtime_error("wrong Dataset row");
-    auto tensor = row.at("video")->tensor();
+    auto tensor = std::get<std::shared_ptr<const Image>>(row.at("video"))->tensor();
     const auto& view = tensor.view();
     if (view.ndim != 3 || view.shape[0] != height || view.shape[1] != width || view.shape[2] != 3 ||
         view.dtype.bits != 8)
@@ -71,7 +71,8 @@ OpenOptions open_options(utils::Schedule executor, bool gpu) {
     OpenOptions options;
     options.executor = executor;
     av::GStreamerDecoderOptions backend;
-    backend.device = gpu ? Device{DeviceType::CUDA, 0} : Device{DeviceType::CPU, 0};
+    backend.device = gpu ? Device{.type = DeviceType::CUDA, .index = 0}
+                         : Device{.type = DeviceType::CPU, .index = 0};
     if (!gpu)
         backend.properties.emplace_back("max-threads", 1);
     options.columns.emplace(
@@ -84,16 +85,17 @@ utils::Task<void> generate(const std::filesystem::path& file, int bframes,
                            utils::Schedule schedule) {
     CreateOptions options;
     options.executor = schedule;
-    options.spec.columns.emplace_back(
-        "video", ImageSpec{std::vector<std::size_t>{height, width, 3}, PixelFormat::RGB24});
+    options.spec.columns.emplace_back("video",
+                                      ImageSpec{.shape = std::vector<std::size_t>{height, width, 3},
+                                                .pixel_format = PixelFormat::RGB24});
     av::GStreamerEncoderOptions encoder;
-    encoder.device = Device{DeviceType::CUDA, 0};
+    encoder.device = Device{.type = DeviceType::CUDA, .index = 0};
     encoder.properties = {{"bframes", bframes}, {"gop-size", 16}};
     options.columns.emplace(
         "video", ColumnCreateOptions{.encoder = "gstreamer:nvh264enc", .encoder_options = encoder});
     auto writer = co_await Dataset::create(file, std::move(options));
     for (int i = 0; i < frames; ++i) {
-        auto image = std::make_shared<TensorImage>(
+        std::shared_ptr<const Image> image = std::make_shared<TensorImage>(
             width, height, PixelFormat::RGB24,
             Buffer::from_vector(std::vector<std::uint8_t>(
                 static_cast<std::size_t>(width) * height * 3, static_cast<std::uint8_t>(32 + i))));

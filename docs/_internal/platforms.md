@@ -93,7 +93,7 @@ cmake --build build/web/mpds \
   --target mpds_web_codec_fixture mpds_web_dataset_fixture
 export MPDS_WASM_BROWSER_MODULE="$PWD/build/web/mpds/web/codec-wasm.mjs"
 export MPDS_DATASET_WASM_MODULE="$PWD/build/web/mpds/web/dataset-wasm.mjs"
-node --test tests/browser/runner.mjs
+node --test tests/codecs_test/av_webcodecs/browser_test.mjs
 ```
 
 FFmpeg/FFprobe and a **real browser** are required. Chromium uses

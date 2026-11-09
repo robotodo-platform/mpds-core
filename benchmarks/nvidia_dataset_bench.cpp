@@ -1,9 +1,9 @@
-#include "../tests/codec_collector.hpp"
-#include "../tests/test_image.hpp"
-#include "../tests/dataset_fixture.hpp"
+#include "../tests/support/codec_collector.hpp"
+#include "../tests/support/dataset_fixture.hpp"
+#include "../tests/support/test_executor.hpp"
+#include "../tests/support/test_image.hpp"
 #include "mpds/codecs/gstreamer.hpp"
 #include "mpds/dataset.hpp"
-#include "test_executor.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -32,34 +32,46 @@ double ms(Clock::time_point begin, Clock::time_point end) {
 }
 
 GStreamerCaps avc_caps() {
-    return {"video/x-h264", {{"stream-format", "avc"}, {"alignment", "au"}}};
+    return {
+        .media_type = "video/x-h264",
+        .strings = {{"stream-format", "avc"}, {"alignment", "au"}},
+    };
 }
 
 std::shared_ptr<mpds::test::CodecCollector>
 encoder(bool gpu, int w, int h, int bf,
         const std::shared_ptr<mpds::av::GStreamerCudaContext>& shared_context, bool v4l2) {
-    const GStreamerCaps in{"video/x-raw",
-                           {{"format", "RGB"}},
-                           {{"width", w}, {"height", h}},
-                           std::pair{fps, 1}};
+    const GStreamerCaps in{
+        .media_type = "video/x-raw",
+        .strings = {{"format", "RGB"}},
+        .integers = {{"width", w}, {"height", h}},
+        .framerate = std::pair{fps, 1},
+    };
     Pipeline pipeline{
         in,
-        gpu ? std::vector<mpds::av::detail::GStreamerElement>{{"nvh264enc",
-                                                               {{"bframes", bf}, {"gop-size", 16}}},
-                                                              {"h264parse", {}}}
-            : std::vector<mpds::av::detail::GStreamerElement>{{"x264enc",
-                                                               {{"bframes", bf},
-                                                                {"key-int-max", 16},
-                                                                {"speed-preset", 1}}},
-                                                              {"h264parse", {}}},
-        avc_caps()};
+        gpu ? std::vector<mpds::av::detail::GStreamerElement>{
+                  {.factory = "nvh264enc",
+                   .properties = {{"bframes", bf}, {"gop-size", 16}}},
+                  {.factory = "h264parse"}}
+            : std::vector<mpds::av::detail::GStreamerElement>{
+                  {.factory = "x264enc",
+                   .properties = {{"bframes", bf},
+                                  {"key-int-max", 16},
+                                  {"speed-preset", 1}}},
+                  {.factory = "h264parse"}},
+        avc_caps(),
+    };
     if (gpu && v4l2) {
-        pipeline.elements = {
-            {"nvvidconv",
-             {},
-             GStreamerCaps{"video/x-raw", {{"format", "NV12"}}, {}, std::nullopt, "memory:NVMM"}},
-            {"nvv4l2h264enc", {{"iframeinterval", 16}, {"idrinterval", 16}}},
-            {"h264parse", {}}};
+        pipeline.elements = {{.factory = "nvvidconv",
+                              .output_caps =
+                                  GStreamerCaps{
+                                      .media_type = "video/x-raw",
+                                      .strings = {{"format", "NV12"}},
+                                      .memory_feature = "memory:NVMM",
+                                  }},
+                             {.factory = "nvv4l2h264enc",
+                              .properties = {{"iframeinterval", 16}, {"idrinterval", 16}}},
+                             {.factory = "h264parse"}};
     } else if (gpu) {
         pipeline.cuda_context = shared_context;
     }
@@ -72,18 +84,31 @@ decoder(bool gpu,
         const std::shared_ptr<mpds::av::GStreamerCudaContext>& shared_context, bool v4l2) {
     Pipeline pipeline{
         avc_caps(),
-        gpu ? std::vector<mpds::av::detail::GStreamerElement>{{"h264parse", {}},
-                                                              {"nvh264dec", {}},
-                                                              {"cudadownload", {}},
-                                                              {"videoconvert", {}}}
-            : std::vector<mpds::av::detail::GStreamerElement>{{"h264parse", {}},
-                                                              {"avdec_h264", {{"max-threads", 4}}},
-                                                              {"videoconvert", {}}},
-        GStreamerCaps{"video/x-raw", {{"format", "I420"}}}};
+        gpu ? std::vector<mpds::av::detail::GStreamerElement>{
+                  {.factory = "h264parse"},
+                  {.factory = "nvh264dec"},
+                  {.factory = "cudadownload"},
+                  {.factory = "videoconvert"}}
+            : std::vector<mpds::av::detail::GStreamerElement>{
+                  {.factory = "h264parse"},
+                  {.factory = "avdec_h264", .properties = {{"max-threads", 4}}},
+                  {.factory = "videoconvert"}},
+        GStreamerCaps{
+            .media_type = "video/x-raw",
+            .strings = {{"format", "I420"}},
+        },
+    };
     if (gpu && v4l2) {
-        pipeline.elements = {{"h264parse", {}},
-                             {"nvv4l2decoder", {}},
-                             {"nvvidconv", {}, GStreamerCaps{"video/x-raw", {{"format", "I420"}}}}};
+        pipeline.elements = {
+            {.factory = "h264parse"},
+            {.factory = "nvv4l2decoder"},
+            {.factory = "nvvidconv",
+             .output_caps =
+                 GStreamerCaps{
+                     .media_type = "video/x-raw",
+                     .strings = {{"format", "I420"}},
+                 }},
+        };
     } else if (gpu) {
         pipeline.cuda_context = shared_context;
     }
@@ -139,7 +164,7 @@ write_mp4(const std::vector<mpds::Bytes>& frames, int w, int h, int bframes, boo
     dataset.close().get();
     elapsed = ms(begin, Clock::now());
     auto check = std::make_shared<mpds::av::MP4Container>(file);
-    if (check->count(0) != frames.size())
+    if (check->count_samples(0) != frames.size())
         throw std::runtime_error("encoder produced wrong MP4 frame count");
     return file;
 }

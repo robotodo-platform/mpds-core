@@ -29,6 +29,73 @@ struct CudaTensor {
     mpds::Tensor tensor;
 };
 
+// Recursive native conversion: never stringify JSON in Python and parse it
+// again in C++. The C++ codec owns serialization to the MP4 packet.
+mpds::Object json_from_python(nb::handle value) {
+    if (value.is_none())
+        return mpds::Object::null();
+    if (nb::isinstance<nb::bool_>(value))
+        return mpds::Object(nb::cast<bool>(value));
+    if (nb::isinstance<nb::int_>(value)) {
+        try {
+            return mpds::Object(nb::cast<std::int64_t>(value));
+        } catch (const nb::cast_error&) {
+            return mpds::Object(nb::cast<std::uint64_t>(value));
+        }
+    }
+    if (nb::isinstance<nb::float_>(value))
+        return mpds::Object(nb::cast<double>(value));
+    if (nb::isinstance<nb::str>(value))
+        return mpds::Object(nb::cast<std::string>(value));
+    if (nb::isinstance<nb::dict>(value)) {
+        mpds::Object result = mpds::Object::object();
+        for (auto item : nb::borrow<nb::dict>(value))
+            result[nb::cast<std::string>(item.first)] = json_from_python(item.second);
+        return result;
+    }
+    if (nb::isinstance<nb::list>(value)) {
+        mpds::Object result = mpds::Object::array();
+        for (auto item : nb::borrow<nb::list>(value))
+            result.push_back(json_from_python(item));
+        return result;
+    }
+    if (nb::isinstance<nb::tuple>(value)) {
+        mpds::Object result = mpds::Object::array();
+        for (auto item : nb::borrow<nb::tuple>(value))
+            result.push_back(json_from_python(item));
+        return result;
+    }
+    throw std::invalid_argument("JSON values must be null, bool, number, string, list or dict");
+}
+
+nb::object json_to_python(const mpds::Object& value) {
+    if (value.is_null())
+        return nb::none();
+    if (value.is_bool())
+        return nb::bool_(value.as<bool>());
+    if (value.is_int64())
+        return nb::int_(value.as<std::int64_t>());
+    if (value.is_uint64())
+        return nb::int_(value.as<std::uint64_t>());
+    if (value.is_double())
+        return nb::float_(value.as<double>());
+    if (value.is_string())
+        return nb::str(value.as<std::string>().c_str());
+    if (value.is_array()) {
+        nb::list result;
+        for (const auto& item : value.array_range())
+            result.append(json_to_python(item));
+        return result;
+    }
+    if (value.is_object()) {
+        nb::dict result;
+        for (const auto& item : value.object_range())
+            result[nb::str(std::string(item.key()).c_str())] = json_to_python(item.value());
+        return result;
+    }
+    throw std::invalid_argument("unsupported JSON value");
+}
+
 nb::capsule export_dlpack(const mpds::Tensor& tensor) {
     auto* handle = tensor.to_dlpack();
     auto* capsule = PyCapsule_New(handle, "dltensor_versioned", [](PyObject* self) {
@@ -61,6 +128,23 @@ NB_MODULE(mpds_core, module) {
         .value("NV12", PixelFormat::NV12)
         .value("RGB", PixelFormat::RGB)
         .value("L", PixelFormat::L);
+
+    nb::enum_<DataType>(module, "DataType")
+        .value("Bool", DataType::Bool)
+        .value("Int8", DataType::Int8)
+        .value("Int16", DataType::Int16)
+        .value("Int32", DataType::Int32)
+        .value("Int64", DataType::Int64)
+        .value("UInt8", DataType::UInt8)
+        .value("UInt16", DataType::UInt16)
+        .value("UInt32", DataType::UInt32)
+        .value("UInt64", DataType::UInt64)
+        .value("Float32", DataType::Float32)
+        .value("Float64", DataType::Float64)
+        .value("Fraction", DataType::Fraction)
+        .value("String", DataType::String)
+        .value("Bytes", DataType::Bytes)
+        .value("Object", DataType::Object);
 
     nb::enum_<DeviceType>(module, "DeviceType")
         .value("CPU", DeviceType::CPU)
@@ -99,17 +183,27 @@ NB_MODULE(mpds_core, module) {
             "__init__",
             [](ImageSpec* self, std::optional<std::vector<std::size_t>> shape,
                std::optional<PixelFormat> format) {
-                new (self) ImageSpec{std::move(shape), format};
+                new (self) ImageSpec{.shape = std::move(shape), .pixel_format = format};
             },
             "shape"_a = nb::none(), "pixel_format"_a = nb::none());
 
     nb::class_<DatasetSpec>(module, "DatasetSpec")
         .def(
             "__init__",
-            [](DatasetSpec* self, std::vector<std::pair<std::string, ImageSpec>> columns) {
+            [](DatasetSpec* self, nb::list columns) {
                 new (self) DatasetSpec();
-                self->columns.assign(std::make_move_iterator(columns.begin()),
-                                     std::make_move_iterator(columns.end()));
+                for (auto item : columns) {
+                    const auto entry = nb::cast<nb::tuple>(item);
+                    if (entry.size() != 2)
+                        throw std::invalid_argument("DatasetSpec columns must be (name, type)");
+                    auto name = nb::cast<std::string>(entry[0]);
+                    if (nb::isinstance<ImageSpec>(entry[1]))
+                        self->columns.emplace_back(std::move(name), nb::cast<ImageSpec>(entry[1]));
+                    else if (nb::isinstance<DataType>(entry[1]))
+                        self->columns.emplace_back(std::move(name), nb::cast<DataType>(entry[1]));
+                    else
+                        throw std::invalid_argument("unsupported DatasetSpec column type");
+                }
             },
             "columns"_a);
 
@@ -167,8 +261,9 @@ NB_MODULE(mpds_core, module) {
                             throw std::runtime_error("DLPack consumer has no CUDA context");
                         if (utils::cuda_context_device(consumer_context) != device.device_id)
                             throw std::invalid_argument("DLPack CUDA consumer device mismatch");
-                        auto target = CudaStream{reinterpret_cast<std::uintptr_t>(consumer_context),
-                                                 reinterpret_cast<std::uintptr_t>(consumer_stream)};
+                        auto target = CudaStream{
+                            .context = reinterpret_cast<std::uintptr_t>(consumer_context),
+                            .handle = reinterpret_cast<std::uintptr_t>(consumer_stream)};
                         if (tensor.stream())
                             utils::wait_cuda_stream(*tensor.stream(), target);
                     }
@@ -298,16 +393,36 @@ NB_MODULE(mpds_core, module) {
             "path"_a, "columns"_a = std::map<std::string, ColumnOpenOptions>{})
         .def(
             "write",
-            [](Dataset& dataset, utils::Fraction timestamp, Row values) {
+            [](Dataset& dataset, utils::Fraction timestamp, nb::dict values) {
+                Row row;
+                for (auto item : values) {
+                    auto name = nb::cast<std::string>(item.first);
+                    if (nb::isinstance<Image>(item.second))
+                        row.emplace(std::move(name),
+                                    nb::cast<std::shared_ptr<const Image>>(item.second));
+                    else
+                        row.emplace(std::move(name), json_from_python(item.second));
+                }
                 nb::gil_scoped_release release;
-                dataset.write(timestamp, std::move(values)).get();
+                dataset.write(timestamp, std::move(row)).get();
             },
             "timestamp"_a, "values"_a)
         .def(
             "read",
             [](Dataset& dataset, utils::Fraction timestamp) {
-                nb::gil_scoped_release release;
-                return dataset.read(timestamp).get();
+                Row row;
+                {
+                    nb::gil_scoped_release release;
+                    row = dataset.read(timestamp).get();
+                }
+                nb::dict result;
+                for (auto& [name, value] : row) {
+                    if (auto* image = std::get_if<std::shared_ptr<const Image>>(&value))
+                        result[nb::str(name.c_str())] = nb::cast(*image);
+                    else
+                        result[nb::str(name.c_str())] = json_to_python(std::get<Object>(value));
+                }
+                return result;
             },
             "timestamp"_a)
         .def("close", [](Dataset& dataset) {

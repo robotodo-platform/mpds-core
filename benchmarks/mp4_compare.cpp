@@ -1,5 +1,5 @@
-#include "../tests/codec_collector.hpp"
-#include "../tests/test_image.hpp"
+#include "../tests/support/codec_collector.hpp"
+#include "../tests/support/test_image.hpp"
 #include "mpds/codecs/av_codec.hpp"
 #include "mpds/codecs/gstreamer.hpp"
 #include "mpds/container/mp4.hpp"
@@ -58,30 +58,38 @@ std::unique_ptr<mpds::test::CodecCollector> decoder(bool cuda) {
     // redundant parsing/color-conversion elements in the normal path.
     const bool extra_stages = std::getenv("MPDS_COMPARE_EXTRA_STAGES") != nullptr;
     mpds::test::Pipeline config{
-        {"video/x-h264", {{"stream-format", "avc"}, {"alignment", "au"}}},
-        cuda           ? std::vector<mpds::av::detail::GStreamerElement>{{"h264parse", {}},
-                                                                         {"nvh264dec", {}},
-                                                                         {"cudadownload", {}},
-                                                                         {"videoconvert", {}}}
-        : extra_stages ? std::vector<mpds::av::detail::GStreamerElement>{{"h264parse", {}},
-                                                                         {"avdec_h264",
-                                                                          {{"max-threads", 1},
-                                                                           {"thread-type", 2}}},
-                                                                         {"videoconvert", {}}}
-                       : std::vector<mpds::av::detail::GStreamerElement>{{"avdec_h264",
-                                                                          {{"max-threads", 1},
-                                                                           {"thread-type", 2}}}},
-        mpds::av::detail::GStreamerCaps{"video/x-raw", {{"format", "I420"}}}};
+        mpds::av::detail::GStreamerCaps{
+            .media_type = "video/x-h264",
+            .strings = {{"stream-format", "avc"}, {"alignment", "au"}},
+        },
+        cuda ? std::vector<mpds::av::detail::GStreamerElement>{{.factory = "h264parse"},
+                                                               {.factory = "nvh264dec"},
+                                                               {.factory = "cudadownload"},
+                                                               {.factory = "videoconvert"}}
+        : extra_stages
+            ? std::vector<mpds::av::detail::GStreamerElement>{{.factory = "h264parse"},
+                                                              {.factory = "avdec_h264",
+                                                               .properties = {{"max-threads", 1},
+                                                                              {"thread-type", 2}}},
+                                                              {.factory = "videoconvert"}}
+            : std::vector<mpds::av::detail::GStreamerElement>{{.factory = "avdec_h264",
+                                                               .properties = {{"max-threads", 1},
+                                                                              {"thread-type", 2}}}},
+        mpds::av::detail::GStreamerCaps{.media_type = "video/x-raw",
+                                        .strings = {{"format", "I420"}}}};
     config.image_output = std::getenv("MPDS_COMPARE_NATIVE_IMAGE") != nullptr;
     return mpds::test::make_gstreamer_codec(std::move(config));
 }
 
 void send(MP4Container& container, mpds::test::CodecCollector& codec, std::size_t sample_index,
           std::uint32_t timescale) {
-    auto sample = container.read_sample(0, sample_index);
-    codec.submit({std::move(sample.payload), Fraction::from_ticks(sample.timestamp, timescale),
-                  Fraction::from_ticks(sample.dts.value_or(sample.timestamp), timescale),
-                  std::nullopt, sample.keyframe});
+    auto sample = *container.read(0, sample_index, false).packet;
+    codec.submit({
+        .data = std::move(sample.data),
+        .pts = sample.timestamp,
+        .dts = sample.decode_timestamp.value_or(sample.timestamp),
+        .keyframe = sample.type == mpds::av::PacketType::Key,
+    });
 }
 
 std::size_t presentation_index(const mpds::test::MediaBuffer& frame, std::uint32_t timescale) {
@@ -120,19 +128,19 @@ int main(int argc, char** argv) {
         const auto tracks = container.tracks();
         if (tracks.size() != 1)
             throw std::runtime_error("expected one MP4 track");
-        const auto source = container.video_config(0);
+        const auto source = std::get<mpds::codecs::VideoConfig>(*container.read(0, 0).config);
         if (!source.codec_id.starts_with("avc1.") && !source.codec_id.starts_with("avc3."))
             throw std::runtime_error("expected H.264 track");
-        const auto count = container.count(0);
+        const auto count = container.count_samples(0);
         const auto timescale = tracks[0].timescale;
-        const auto width = tracks[0].width, height = tracks[0].height;
+        const auto width = source.width, height = source.height;
         if (!count || !timescale || !width || !height)
             throw std::runtime_error("missing sample count or dimensions");
 
         auto start = Clock::now();
         std::uint32_t packet_crc = 0;
         for (std::size_t i = 0; i < count; ++i)
-            packet_crc ^= checksum(container.read_sample(0, i).payload);
+            packet_crc ^= checksum(container.read(0, i, false).packet->data);
         const auto demux_us = per_op_us(start, count);
 
         auto codec = decoder(cuda);
@@ -193,8 +201,8 @@ int main(int argc, char** argv) {
                 throw std::out_of_range("random target is out of range or off-grid");
             const auto wanted_ticks =
                 static_cast<mpds::av::Timestamp>(static_cast<__int128>(target) * timescale / 25);
-            const auto sample =
-                container.find_sample_index(0, wanted_ticks, MP4Container::SearchMode::Exact);
+            const auto sample = container.find_sample_index(
+                0, Fraction::from_ticks(wanted_ticks, timescale), MP4Container::SearchMode::Exact);
             if (!sample)
                 throw std::runtime_error("requested sample not found in MP4");
             auto begin = container.find_sync_sample_index(0, *sample);
@@ -204,7 +212,8 @@ int main(int argc, char** argv) {
             // IDR in presentation order can physically follow that IDR.
             // That IDR cannot decode the older B-picture: choose a sync
             // whose presentation time is no later than the requested PTS.
-            while (container.read_sample(0, *begin).timestamp > wanted_ticks) {
+            while (container.read(0, *begin, false).packet->timestamp >
+                   Fraction::from_ticks(wanted_ticks, timescale)) {
                 if (*begin == 0)
                     throw std::runtime_error("missing earlier keyframe for B-picture");
                 begin = container.find_sync_sample_index(0, *begin - 1);
@@ -236,14 +245,13 @@ int main(int argc, char** argv) {
             };
             for (std::size_t i = *begin; i < count && !found; ++i) {
                 phase = Clock::now();
-                auto encoded = container.read_sample(0, i);
+                auto encoded = *container.read(0, i, false).packet;
                 auto next = Clock::now();
                 profile.read_us += std::chrono::duration<double, std::micro>(next - phase).count();
                 phase = Clock::now();
-                codec->submit(
-                    {std::move(encoded.payload), Fraction::from_ticks(encoded.timestamp, timescale),
-                     Fraction::from_ticks(encoded.dts.value_or(encoded.timestamp), timescale),
-                     std::nullopt, encoded.keyframe});
+                codec->submit({std::move(encoded.data), encoded.timestamp,
+                               encoded.decode_timestamp.value_or(encoded.timestamp), std::nullopt,
+                               encoded.type == mpds::PacketType::Key});
                 next = Clock::now();
                 profile.submit_us +=
                     std::chrono::duration<double, std::micro>(next - phase).count();

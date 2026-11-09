@@ -50,11 +50,12 @@ ownership must be correct. [Architecture and test plan](reports/image-tensor-int
 - [x] Consolidate `Dataset::create(path/FileIO, CreateOptions)` and
   `Dataset::open(path/FileIO, OpenOptions)`. Both option structs remain C++20
   aggregates, with runtime backend choices excluded from persisted metadata.
-- [x] Keep one `VideoEncoder`/`VideoDecoder` lifecycle each. Replace the
-  generic forwarding façade with `make_video_encoder()`/`make_video_decoder()`
-  returning those interfaces directly. Empty selector chooses the platform
-  backend; `gstreamer:<plugin>` explicitly chooses a native element.
-  Factories only select/construct: remove `codec_family()`, hardcoded codec
+- [x] Keep one `VideoEncoder`/`VideoDecoder` backend lifecycle each. Select
+  codecs with Dataset-local `make_encoder()`/`make_decoder()`, removing the
+  redundant `av_codec.cpp` selector implementation. Resolve schema defaults
+  before factory invocation; support only `json`, `gstreamer:<plugin>`, and
+  `webcodecs:<codec>`. Factories do not accept `DType`.
+  Backend factories only construct: remove `codec_family()`, hardcoded codec
   hints, unqualified codec aliases and redundant resolver tables. Backends
   own defaults and negotiation; `VideoSample::config` supplies MP4 identity.
 - [x] Remove redundant `Dataset::open_impl`/shared-options allocation.
@@ -156,6 +157,18 @@ acceptance tests: [P0 interop review](reports/image-tensor-interop.md).
 
 ### M1 — Video/MP4 correctness and persistence
 
+- [x] **9 November 2026: native Dataset API round-trip gate.** Extend
+  `tests/dataset_test/dataset_adversarial_test.cpp` to generate its sole
+  in-memory MP4 through `Dataset::create/write/close`. The test verifies
+  mismatched per-track GOPs, B=0/B=2, negative DTS, open-GOP recovery,
+  VFR, different timescales, nonzero origin, exact/previous/random/batch/range
+  reads, full sample counts, frame identity and reopening. It asserts the
+  encoded stream actually contains the intended adversarial properties.
+  No FFmpeg/FFprobe oracle or additional checked-in fixture is required for
+  this Dataset round-trip gate. The focused test and six neighboring native
+  tests pass in the current build; remaining M1 items below are still open.
+  Non-blocking test-quality follow-ups are backlogged in
+  [Dataset seek test hardening](todos/dataset-seek-test-hardening.md).
 - [ ] Establish failure-safe filesystem creation. Currently opening a new
   `DiskFile` can truncate the target before all schema/codec validation.
   Preflight ordering and atomic commit/rollback are **architecture decisions**;
@@ -223,6 +236,32 @@ acceptance tests: [P0 interop review](reports/image-tensor-interop.md).
   pipeline concurrency tradeoffs, not evidence that MPDS needs a
   second execution implementation or a custom decoder pool.
 
+- [x] **8 November: isolate first-read packet overhead and correctness-gate
+  native decoder settings.** Matched per-index native FFmpeg interception
+  shows that MPDS feeds **four extra B=0 H.264 packets** or **two extra B=2
+  packets** on 30/32 fresh random reads compared with TorchCodec.
+  The GStreamer `avdec_h264` default uses strict H.264 standards
+  compliance on non-live pipelines. On the B=0 fixture that sets
+  FFmpeg `has_b_frames=5` despite the Constrained Baseline stream having
+  no B-frames, withholding the first output until packet six.
+  Direct FFmpeg uses normal compliance and reports zero reorder depth.
+  Using GStreamer's native `std-compliance=normal` or
+  `thread-type=slice` improves B=0 first-read latency from ~20–22 ms
+  to ~14–15 ms, but **both lose the B=2 frame at 0.12 s**
+  (127/128 outputs), and MPDS exact reads fail. These test-only
+  changes were **rejected**; no per-profile special casing or
+  custom/libav packet workaround is permitted without a justified
+  correctness-preserving design. CUDA first-read work still sits
+  primarily in native parser/NVDEC processing, not warm graph
+  construction. See [function-level first-packet investigation](reports/torchcodec-parity-2026-11-07.md).
+
+- [ ] **Upstream GStreamer H.264 initial reorder-depth correction (P0).**
+  `std-compliance=normal` eliminates unnecessary B=0 initial buffering,
+  but loses an early B=2 frame because the decoder lacks initial reorder
+  depth. Preserve strict/default behavior until a correctness-preserving
+  upstream fix passes regression and parity benchmarks.
+  [Tracked TODO](todos/gstreamer-h264-reorder-depth.md).
+
 - [x] Reproduce and profile the Python two-column first read
   (`python_dataset.ipynb`) on the exact 96x64, eight-frame, two-track H.264
   fixture. Current Debug/Release measurements are ~0.39/0.26 ms for open,
@@ -241,14 +280,21 @@ acceptance tests: [P0 interop review](reports/image-tensor-interop.md).
   [Python cold-read profile](reports/python-dataset-cold-read.md).
 
 - [x] Isolate decoder creation, GStreamer state transition and first-frame
-  processing in a **Release** build. The first graph construction takes
-  ~26 ms (one-time plugin/process startup) versus ~2.7 ms for later graphs;
-  fresh-process measurements attribute ~21.4 ms to loading the first
-  `avdec_h264` and ~4.6 ms to `gst_init`. The initial B-frame disparity
-  disappears when reversing benchmark order. **Application-wide plugin
-  initialization is not an M2 performance blocker** and must not be hidden
-  with eager preloading; report per-decoder setup independently. See the
-  [current direct-mode profile](reports/video-random-seek-profile.md).
+  processing in a **Release** build. The older 29–30 October instrumented
+  profile reported ~26 ms for the first graph and ~2.7 ms for later ones.
+  An **8 November function-level remeasurement supersedes the ~2.7 ms
+  per-decoder attribution for the current code**: warm graph construction
+  through `PLAYING` takes **~145–149 µs CPU**, **~213–215 µs CUDA**.
+  The first graph still costs ~25 ms CPU / ~15 ms CUDA, dominated by
+  one-time `avdec_h264` / `nvh264dec` plugin loading; `gst_init` itself
+  takes ~4.4 ms once per process. Standalone warm GStreamer CPU graph
+  construction takes ~45–47 µs. On CPU, `avcodec_open2` occurs on the
+  first CAPS event, not during graph construction, and costs ~27–31 µs
+  for warmed decoder sessions. The precise cause of the older ~2.7 ms
+  accounting is not established; do not infer an improvement across
+  revisions from the discrepancy. See the
+  [function-level profile](reports/torchcodec-parity-2026-11-07.md).
+  **Do not introduce pipeline pooling based on the stale ~2.7 ms figure.**
 - [x] Remove redundant direct-mode CPU RGB conversion of decoded pre-roll,
   using a GStreamer pad probe before `videoconvert`; continue decoding
   reference frames. Existing exact rational timestamp filtering is retained.
@@ -482,36 +528,40 @@ being written is not.
 
 ### M5 — P0 Nonvideo Dataset formats
 
-**Planned, not yet implemented.** Extend the existing V2 Dataset path beyond
-video columns; do not revive V1, add a parallel Dataset engine, or introduce a
-generic codec registry merely to accommodate new types.
+**Partially implemented (JSON objects).** Extend the existing V2 Dataset path
+beyond video and JSON columns; do not revive V1, add a parallel Dataset engine,
+or introduce a generic codec registry merely to accommodate new types.
 
-**7 November 2026 MP4 foundation implemented:** `MP4Container` now models
-multiple standard sample descriptions per track and preserves the effective
-1-based description index for each sample. GPAC handles the `stsc` mapping;
-`mett` MIME, `metx` XML, `urim` URI and opaque generic entries round-trip,
-including switching, independent forked reads and remuxing. Metadata tracks
-are reserved without an invented default MIME/format. Video decoder
-configuration is resolved per description. This is a *container capability*,
-not completion of runtime JSON/tensor/array Dataset serialization. The
-current pinned GPAC submodule has a pre-existing interleaved-sample fix;
-native validation required rebuilding its previously stale static library.
-The local configured non-CUDA-memory suite passed 24/24; one separately
-configured CUDA-handoff test was inapplicable with
-`MPDS_WITH_GSTREAMER_CUDA=OFF` and is not counted as passing.
+**9 November 2026 MP4 foundation:** The container now has one `add_track`
+contract (`TrackInfo{title, kind, timescale}`) and one codec-facing read/write
+contract (`EncodedSample{CodecConfig?, Packet?}`). MP4 sample-description
+indices, selection, and GPAC's `stsc` mapping remain internal. Video RFC 6381
+configuration is persisted in the appropriate MP4 codec boxes; data codecs
+use `urim` with optional binary `uriI`. JSON selects
+`urn:ietf:rfc:8259`; future array codec identifiers remain undecided.
+Multiple configurations per track, independent forked reads, timed samples,
+and known video-format remuxing remain supported.
 
-**Source-breaking container API:** `TrackInfo::sample_entry` and the former
-track-level codec fields move into `TrackInfo::descriptions[]`;
-`add_data_track()` now reserves an unconfigured metadata track, requiring an
-explicit `add_sample_description()` before writes/finalization. `Sample`
-exposes `description_index` and writers select it per sample. The V2
-`Dataset` API itself is unchanged.
+**Source/storage breaking changes:** Removed public raw sample I/O,
+`SampleDescription`, `TrackInfo` media-type/FourCC/description fields, and
+`Packet::description_index`. The old JSON `mett` representation is no longer
+accepted through the codec-facing reader. Generic `mett`/`metx`/opaque
+sample-entry authoring and lossless remuxing are intentionally unsupported.
+The V2 `Dataset` API remains unchanged. GPAC interleaving correctness still
+depends on the pinned dependency fix documented in the interleaving TODO.
 
 - [ ] Specify scalar, array/tensor, and structured-data representations
   (including JSON/NPY where appropriate) against existing MP4/ISO BMFF
   sample-entry and metadata standards before choosing concrete encodings.
   Preserve standards-compliant track and sample-description flexibility;
   do not invent a hardcoded MPDS-only interpretation.
+- [x] Use `DataConfig{codec_uri, codec_privdata}` for binary data codec
+  output. Persist its URI and arbitrary initialization data through `urim` /
+  optional `uriI`. JSON uses `urn:ietf:rfc:8259` with no initialization data.
+  Defer NumPy/ArrayCodec identity until its actual sample serialization is set.
+- [x] Consolidate the `MP4Container` surface. Remove low-level MP4 sample
+  description and packet bypass APIs; limit supported authoring to declared
+  video and `urim` data codecs, with no obsolete remux path.
 - [ ] Add nonvideo read/write, timestamp and schema validation to the same
   Dataset/MP4 lifecycle and concurrency model used by video.
 - [ ] Test round-trips, mixed video/data tracks, multiple sample descriptions,

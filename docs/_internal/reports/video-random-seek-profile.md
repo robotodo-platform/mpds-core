@@ -1175,7 +1175,7 @@ streams. This is a configuration change in the public Dataset benchmark, not
 a generic change to `GStreamerCodecBackend`. Other codec or bitstream
 configurations retain control over required parsers and converters.
 
-`tests/gstreamer_test.cpp` now runs a separate minimal AVC configuration
+`tests/codecs_test/av_gstreamer/codec_test.cpp` now runs a separate minimal AVC configuration
 through both the MP4 decoder bridge and Dataset reads. Its coverage includes
 0/2 B-frames, negative initial DTS, nonzero frame origins, independently
 seeking H.264 tracks with mismatched GOP boundaries, and the existing AVC

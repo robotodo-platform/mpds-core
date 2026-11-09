@@ -3,7 +3,7 @@ project(mpds_core VERSION 0.1.0 LANGUAGES C CXX)
 
 include(FetchContent)
 include(GNUInstallDirs)
-# Dataset schema serialization uses jsoncons. Feature data codecs are deferred.
+# Dataset schema and JSON feature values use jsoncons.
 set(BUILD_SHARED_LIBS OFF)
 # jsoncons provides structured schema serialization; it is not wrapped in a
 # project-owned JSON helper API.
@@ -25,10 +25,10 @@ if(MPDS_CORE_SHARED)
 endif()
 
 add_library(mpds_core ${MPDS_CORE_LIBRARY_TYPE}
-  src/codecs/av_codec.cpp
+  src/codecs/data_json.cpp
   src/dataset.cpp
-  src/container/mp4_video_track_reader.cpp
-  src/container/mp4_video_track_writer.cpp
+  src/container/mp4_track_decoder.cpp
+  src/container/mp4_track_encoder.cpp
   src/spec.cpp
   src/datatypes/buffer.cpp
   src/datatypes/image.cpp
@@ -169,16 +169,16 @@ if(EMSCRIPTEN)
     endfunction()
 
     mpds_add_browser_fixture(mpds_web_codec_fixture
-      tests/browser/codec_webcodecs_test.cpp "codec-wasm")
+      tests/codecs_test/av_webcodecs/codec_test.cpp "codec-wasm")
     mpds_add_browser_fixture(mpds_web_dataset_fixture
-      tests/browser/dataset_test.cpp "dataset-wasm")
+      tests/codecs_test/av_webcodecs/dataset_test.cpp "dataset-wasm")
   endif()
 endif()
 
 include(CTest)
 if(NOT EMSCRIPTEN)
   if(BUILD_TESTING)
-    add_executable(mpds_io_dataset_tests tests/io_dataset_test.cpp)
+    add_executable(mpds_io_dataset_tests tests/dataset_test/dataset_io_test.cpp)
     target_link_libraries(mpds_io_dataset_tests PRIVATE mpds::core)
     add_test(NAME mpds_io_dataset_tests
       COMMAND mpds_io_dataset_tests "${CMAKE_CURRENT_BINARY_DIR}/io-dataset-test.bin")
@@ -195,21 +195,21 @@ if(BUILD_TESTING)
   if(MPDS_TEST_NODE AND MPDS_TEST_FFMPEG_BROWSER AND MPDS_TEST_FFPROBE_BROWSER)
     if(DEFINED ENV{MPDS_PLAYWRIGHT_MODULE})
       add_test(NAME mpds_webcodecs_chromium_tests COMMAND "${MPDS_TEST_NODE}" --test
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/browser/runner.mjs")
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/codecs_test/av_webcodecs/browser_test.mjs")
       set_tests_properties(mpds_webcodecs_chromium_tests PROPERTIES
         ENVIRONMENT "MPDS_WEB_BROWSER=chromium;MPDS_PLAYWRIGHT_MODULE=$ENV{MPDS_PLAYWRIGHT_MODULE};MPDS_CHROMIUM_EXECUTABLE=$ENV{MPDS_CHROMIUM_EXECUTABLE};MPDS_WASM_BROWSER_MODULE=$ENV{MPDS_WASM_BROWSER_MODULE};MPDS_DATASET_WASM_MODULE=$ENV{MPDS_DATASET_WASM_MODULE}"
         TIMEOUT 120)
     endif()
     if(DEFINED ENV{MPDS_SELENIUM_MODULE} AND DEFINED ENV{MPDS_GECKODRIVER})
       add_test(NAME mpds_webcodecs_firefox_tests COMMAND "${MPDS_TEST_NODE}" --test
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/browser/runner.mjs")
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/codecs_test/av_webcodecs/browser_test.mjs")
       set_tests_properties(mpds_webcodecs_firefox_tests PROPERTIES
         ENVIRONMENT "MPDS_WEB_BROWSER=firefox;MPDS_SELENIUM_MODULE=$ENV{MPDS_SELENIUM_MODULE};MPDS_GECKODRIVER=$ENV{MPDS_GECKODRIVER};MPDS_WASM_BROWSER_MODULE=$ENV{MPDS_WASM_BROWSER_MODULE};MPDS_DATASET_WASM_MODULE=$ENV{MPDS_DATASET_WASM_MODULE}"
         TIMEOUT 120)
     endif()
   endif()
   if(MPDS_WITH_GSTREAMER)
-    add_executable(mpds_gstreamer_tests tests/gstreamer_test.cpp)
+    add_executable(mpds_gstreamer_tests tests/codecs_test/av_gstreamer/codec_test.cpp)
     target_link_libraries(mpds_gstreamer_tests PRIVATE
       mpds::core PkgConfig::GSTREAMER)
     target_compile_definitions(mpds_gstreamer_tests PRIVATE MPDS_TEST_GSTREAMER_IMAGE=1)
@@ -249,13 +249,25 @@ if(BUILD_TESTING)
       endif()
     endif()
   endif()
-  add_executable(mpds_codec_tests tests/codec_test.cpp)
+  add_executable(mpds_codec_tests tests/codecs_test/av_codec_test.cpp)
   target_link_libraries(mpds_codec_tests PRIVATE mpds::core)
   add_test(NAME mpds_codec_tests COMMAND mpds_codec_tests)
-  add_executable(mpds_core_tests tests/dataset_test.cpp)
+  add_executable(mpds_json_tests tests/codecs_test/data_json_test.cpp)
+  target_link_libraries(mpds_json_tests PRIVATE mpds::core)
+  target_compile_definitions(mpds_json_tests PRIVATE
+    MPDS_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+  add_test(NAME mpds_json_tests COMMAND mpds_json_tests)
+  add_executable(mpds_json_dataset_tests tests/dataset_test/dataset_json_test.cpp)
+  target_link_libraries(mpds_json_dataset_tests PRIVATE mpds::core)
+  if(MPDS_WITH_GSTREAMER)
+    target_link_libraries(mpds_json_dataset_tests PRIVATE PkgConfig::GSTREAMER)
+    target_compile_definitions(mpds_json_dataset_tests PRIVATE MPDS_TEST_GSTREAMER_IMAGE=1)
+  endif()
+  add_test(NAME mpds_json_dataset_tests COMMAND mpds_json_dataset_tests)
+  add_executable(mpds_core_tests tests/dataset_test/dataset_test.cpp)
   target_link_libraries(mpds_core_tests PRIVATE mpds::core)
   add_test(NAME mpds_core_tests COMMAND mpds_core_tests)
-  add_executable(mpds_isomedia_tests tests/isomedia_test.cpp)
+  add_executable(mpds_isomedia_tests tests/container_test/mp4_test.cpp)
   target_link_libraries(mpds_isomedia_tests PRIVATE mpds::core)
   target_compile_definitions(mpds_isomedia_tests PRIVATE MPDS_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures" MPDS_TEST_OUTPUT_DIR="${CMAKE_CURRENT_BINARY_DIR}")
   add_test(NAME mpds_isomedia_tests COMMAND mpds_isomedia_tests)
@@ -266,7 +278,7 @@ find_program(MPDS_FFPROBE ffprobe)
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(BUILD_TESTING AND MPDS_FFPROBE AND Python3_Interpreter_FOUND)
   add_test(NAME mpds_editlist_interop COMMAND "${Python3_EXECUTABLE}"
-    "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify_editlist.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/container_test/verify_editlist.py"
     "${MPDS_FFPROBE}" "${CMAKE_CURRENT_BINARY_DIR}/aligned.mp4"
     "${CMAKE_CURRENT_BINARY_DIR}/negative_dts.mp4")
   set_tests_properties(mpds_editlist_interop PROPERTIES DEPENDS mpds_isomedia_tests)
@@ -280,36 +292,36 @@ if(BUILD_TESTING AND MPDS_FFMPEG)
 endif()
 
 if(BUILD_TESTING)
-  add_executable(mpds_executor_tests tests/executor_test.cpp)
+  add_executable(mpds_executor_tests tests/utils_test/executor_test.cpp)
   target_link_libraries(mpds_executor_tests PRIVATE mpds::core)
   add_test(NAME mpds_executor_tests COMMAND mpds_executor_tests)
 
   if(MPDS_WITH_GSTREAMER)
-    add_executable(mpds_async_dataset_factory_tests tests/async_dataset_factory_test.cpp)
+    add_executable(mpds_async_dataset_factory_tests tests/dataset_test/dataset_factory_test.cpp)
     target_link_libraries(mpds_async_dataset_factory_tests PRIVATE mpds::core)
     add_test(NAME mpds_async_dataset_factory_tests COMMAND mpds_async_dataset_factory_tests)
   endif()
 endif()
 
 if(BUILD_TESTING)
-  add_executable(mpds_concurrent_reader_tests tests/concurrent_reader_test.cpp)
+  add_executable(mpds_concurrent_reader_tests tests/container_test/concurrent_reader_test.cpp)
   target_link_libraries(mpds_concurrent_reader_tests PRIVATE mpds::core)
   target_compile_definitions(mpds_concurrent_reader_tests PRIVATE MPDS_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
   add_test(NAME mpds_concurrent_reader_tests COMMAND mpds_concurrent_reader_tests)
 endif()
 
 if(BUILD_TESTING AND MPDS_WITH_GSTREAMER)
-  add_executable(mpds_video_track_tests tests/video_track_test.cpp)
+  add_executable(mpds_video_track_tests tests/container_test/mp4_video_track_test.cpp)
   target_link_libraries(mpds_video_track_tests PRIVATE mpds::core PkgConfig::GSTREAMER)
   add_test(NAME mpds_video_track_tests COMMAND mpds_video_track_tests)
 
-  add_executable(mpds_dataset_concurrency_tests tests/dataset_concurrency_test.cpp)
+  add_executable(mpds_dataset_concurrency_tests tests/dataset_test/dataset_concurrency_test.cpp)
   target_link_libraries(mpds_dataset_concurrency_tests PRIVATE mpds::core PkgConfig::GSTREAMER)
   add_test(NAME mpds_dataset_concurrency_tests COMMAND mpds_dataset_concurrency_tests)
 endif()
 
 if(BUILD_TESTING AND MPDS_WITH_GSTREAMER_CUDA AND MPDS_TEST_NVIDIA)
-  add_executable(mpds_cuda_interop_tests tests/cuda_interop_test.cpp)
+  add_executable(mpds_cuda_interop_tests tests/codecs_test/av_gstreamer/cuda_interop_test.cpp)
   target_link_libraries(mpds_cuda_interop_tests PRIVATE mpds::core PkgConfig::GSTREAMER_CUDA
     CUDA::cuda_driver)
   add_test(NAME mpds_cuda_interop_tests COMMAND mpds_cuda_interop_tests)
@@ -318,13 +330,13 @@ if(BUILD_TESTING AND MPDS_WITH_GSTREAMER_CUDA AND MPDS_TEST_NVIDIA)
 endif()
 
 if(BUILD_TESTING)
-  add_executable(mpds_spec_tests tests/spec_test.cpp)
+  add_executable(mpds_spec_tests tests/spec_test/spec_test.cpp)
   target_link_libraries(mpds_spec_tests PRIVATE mpds::core)
   add_test(NAME mpds_spec_tests COMMAND mpds_spec_tests)
 endif()
 
 if(BUILD_TESTING)
-  add_executable(mpds_dataset_schema_tests tests/dataset_schema_test.cpp)
+  add_executable(mpds_dataset_schema_tests tests/dataset_test/dataset_schema_test.cpp)
   target_link_libraries(mpds_dataset_schema_tests PRIVATE mpds::core)
   if(MPDS_WITH_GSTREAMER)
     target_link_libraries(mpds_dataset_schema_tests PRIVATE PkgConfig::GSTREAMER)
@@ -334,25 +346,25 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
-  add_executable(mpds_tensor_image_tests tests/tensor_image_test.cpp)
+  add_executable(mpds_tensor_image_tests tests/datatypes_test/tensor_image_test.cpp)
   target_link_libraries(mpds_tensor_image_tests PRIVATE mpds::core)
   add_test(NAME mpds_tensor_image_tests COMMAND mpds_tensor_image_tests)
 endif()
 
 if(BUILD_TESTING)
-  add_executable(mpds_fraction_tests tests/fraction_test.cpp)
+  add_executable(mpds_fraction_tests tests/utils_test/fraction_test.cpp)
   target_link_libraries(mpds_fraction_tests PRIVATE mpds::core)
   add_test(NAME mpds_fraction_tests COMMAND mpds_fraction_tests)
 endif()
 
 if(BUILD_TESTING)
-  add_executable(mpds_adversarial_dataset_tests tests/adversarial_dataset_test.cpp)
+  add_executable(mpds_adversarial_dataset_tests tests/dataset_test/dataset_adversarial_test.cpp)
   target_link_libraries(mpds_adversarial_dataset_tests PRIVATE mpds::core)
   add_test(NAME mpds_adversarial_dataset_tests COMMAND mpds_adversarial_dataset_tests)
 endif()
 
 if(BUILD_TESTING)
-  add_executable(mpds_reserved_track_dataset_tests tests/reserved_track_dataset_test.cpp)
+  add_executable(mpds_reserved_track_dataset_tests tests/dataset_test/dataset_reserved_track_test.cpp)
   target_link_libraries(mpds_reserved_track_dataset_tests PRIVATE mpds::core)
   target_compile_definitions(mpds_reserved_track_dataset_tests PRIVATE
     MPDS_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
@@ -400,13 +412,19 @@ if(MPDS_BUILD_PYTHON)
           DESTINATION "${MPDS_PYTHON_SITEARCH}")
   if(BUILD_TESTING)
     add_test(NAME mpds_python_dataset_demo
-      COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python_dataset_test.py"
+      COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/bindings/python/tests/dataset_test.py"
               "${CMAKE_CURRENT_BINARY_DIR}/python-dataset-demo.mp4")
     set_tests_properties(mpds_python_dataset_demo PROPERTIES
       ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:mpds_python>")
+    add_test(NAME mpds_python_json_dataset_tests
+      COMMAND "${Python_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/bindings/python/tests/json_dataset_test.py"
+        "${CMAKE_CURRENT_BINARY_DIR}/python-json-dataset.mp4")
+    set_tests_properties(mpds_python_json_dataset_tests PROPERTIES
+      ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:mpds_python>")
     if(MPDS_WITH_GSTREAMER_CUDA AND MPDS_TEST_NVIDIA)
       add_test(NAME mpds_python_cuda_interop_tests
-        COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/python_cuda_interop_test.py"
+        COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/bindings/python/tests/cuda_interop_test.py"
                 "${CMAKE_CURRENT_BINARY_DIR}/python-cuda-test.mp4")
       set_tests_properties(mpds_python_cuda_interop_tests PROPERTIES
         ENVIRONMENT_MODIFICATION "PYTHONPATH=path_list_prepend:$<TARGET_FILE_DIR:mpds_python>"
@@ -431,7 +449,6 @@ if(MPDS_BUILD_BENCHMARKS AND MPDS_WITH_GSTREAMER)
 endif()
 if((BUILD_TESTING OR MPDS_BUILD_BENCHMARKS) AND MPDS_WITH_GSTREAMER)
   add_executable(mpds_dataset_bench benchmarks/dataset_bench.cpp)
-  target_include_directories(mpds_dataset_bench PRIVATE tests)
   target_compile_definitions(mpds_dataset_bench PRIVATE MPDS_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
   target_link_libraries(mpds_dataset_bench PRIVATE mpds::core PkgConfig::GSTREAMER)
   target_compile_definitions(mpds_dataset_bench PRIVATE
@@ -443,7 +460,6 @@ if((BUILD_TESTING OR MPDS_BUILD_BENCHMARKS) AND MPDS_WITH_GSTREAMER)
     add_test(NAME mpds_dataset_benchmark_smoke COMMAND mpds_dataset_bench --smoke)
   endif()
   add_executable(mpds_nvidia_dataset_bench benchmarks/nvidia_dataset_bench.cpp)
-  target_include_directories(mpds_nvidia_dataset_bench PRIVATE tests)
   target_link_libraries(mpds_nvidia_dataset_bench PRIVATE mpds::core PkgConfig::GSTREAMER)
   if(BUILD_TESTING AND MPDS_TEST_NVIDIA)
     # Exercising repeated Dataset seeks catches GStreamer decoder-state
@@ -464,5 +480,52 @@ if((BUILD_TESTING OR MPDS_BUILD_BENCHMARKS) AND MPDS_WITH_GSTREAMER)
       COMMAND mpds_nvidia_dataset_bench 320 180 36 18 0)
     set_tests_properties(mpds_jetson_v4l2_dataset_benchmark_smoke PROPERTIES
       ENVIRONMENT "G_DEBUG=fatal-criticals;MPDS_BENCH_JETSON_V4L2=1" TIMEOUT 120)
+  endif()
+endif()
+
+# Tests live beside the component they exercise. Labels describe how they run,
+# without duplicating the source hierarchy under unit/integration directories.
+if(BUILD_TESTING)
+  foreach(name IN ITEMS
+      mpds_codec_tests mpds_executor_tests mpds_spec_tests
+      mpds_tensor_image_tests mpds_fraction_tests)
+    if(TEST ${name})
+      set_property(TEST ${name} APPEND PROPERTY LABELS unit)
+    endif()
+  endforeach()
+
+  foreach(name IN ITEMS
+      mpds_io_dataset_tests mpds_core_tests mpds_isomedia_tests
+      mpds_async_dataset_factory_tests mpds_concurrent_reader_tests
+      mpds_video_track_tests mpds_dataset_concurrency_tests
+      mpds_dataset_schema_tests mpds_adversarial_dataset_tests
+      mpds_reserved_track_dataset_tests mpds_gstreamer_tests
+      mpds_gstreamer_native_image_tests mpds_python_dataset_demo
+      mpds_editlist_interop mpds_codec_remux_decode)
+    if(TEST ${name})
+      set_property(TEST ${name} APPEND PROPERTY LABELS integration)
+    endif()
+  endforeach()
+
+  foreach(name IN ITEMS
+      mpds_nvenc_rgb_gray_tests mpds_nvenc_cuda_handoff_tests
+      mpds_nvidia_codec_tests mpds_nvidia_shared_cuda_tests
+      mpds_v4l2_rgb_gray_tests mpds_jetson_v4l2_tests
+      mpds_jetson_v4l2_bframes_tests mpds_cuda_interop_tests
+      mpds_python_cuda_interop_tests mpds_nvidia_dataset_benchmark_smoke
+      mpds_nvidia_shared_context_benchmark_smoke
+      mpds_jetson_v4l2_dataset_benchmark_smoke)
+    if(TEST ${name})
+      set_property(TEST ${name} APPEND PROPERTY LABELS hardware)
+    endif()
+  endforeach()
+
+  foreach(name IN ITEMS mpds_webcodecs_chromium_tests mpds_webcodecs_firefox_tests)
+    if(TEST ${name})
+      set_property(TEST ${name} APPEND PROPERTY LABELS browser)
+    endif()
+  endforeach()
+  if(TEST mpds_dataset_benchmark_smoke)
+    set_property(TEST mpds_dataset_benchmark_smoke APPEND PROPERTY LABELS smoke)
   endif()
 endif()

@@ -53,8 +53,11 @@ struct CudaExchangeStream {
     }
 
     CudaStream descriptor(const std::shared_ptr<CudaExchangeStream>& owner) const {
-        return {reinterpret_cast<std::uintptr_t>(context), reinterpret_cast<std::uintptr_t>(stream),
-                owner};
+        return {
+            .context = reinterpret_cast<std::uintptr_t>(context),
+            .handle = reinterpret_cast<std::uintptr_t>(stream),
+            .owner = owner,
+        };
     }
 };
 

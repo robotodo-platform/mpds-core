@@ -1,4 +1,5 @@
 #include "../../utils/async_event.hpp"
+#include "../video_codec_id.hpp"
 #include "mpds/codecs/av_codec.hpp"
 #include "mpds/codecs/webcodecs.hpp"
 
@@ -47,17 +48,17 @@ Tensor detail::WebCodecsImage::tensor() const {
 
 struct EncoderInput {
     VideoFrame frame;
-    VideoEncoderEncodeOptions options;
+    bool key_frame = false;
 };
 
 namespace {
 
-template <class Output> using CodecOutput = std::variant<Output, VideoDecoderConfig>;
+template <class Output> using CodecOutput = std::variant<Output, VideoConfig>;
 
 template <class Input, class Output> struct WebCodecsHost {
     std::function<void(const Input&, std::function<void(CodecOutput<Output>)>)> submit;
     std::function<void(std::function<void()>)> flush;
-    std::function<void(const VideoDecoderConfig&)> configure_input;
+    std::function<void(const VideoConfig&)> configure_input;
     std::function<void(std::function<void(std::string)>)> on_error;
 };
 
@@ -65,7 +66,7 @@ template <class Input, class Output> class WebCodecsCodecBackend final {
   public:
     struct Result {
         Output buffer;
-        std::optional<VideoDecoderConfig> parameters;
+        std::optional<VideoConfig> parameters;
     };
 
   public:
@@ -88,9 +89,12 @@ template <class Input, class Output> class WebCodecsCodecBackend final {
                     {
                         std::lock_guard lock(state->mutex);
                         if (auto* packet = std::get_if<Output>(&output))
-                            state->outputs.push_back({std::move(*packet), state->description});
+                            state->outputs.push_back({
+                                .buffer = std::move(*packet),
+                                .parameters = state->description,
+                            });
                         else
-                            state->description = std::move(std::get<VideoDecoderConfig>(output));
+                            state->description = std::move(std::get<VideoConfig>(output));
                     }
                     if (auto signal = activity.lock())
                         signal->signal();
@@ -141,7 +145,7 @@ template <class Input, class Output> class WebCodecsCodecBackend final {
         }
     }
 
-    void configure_input(const VideoDecoderConfig& source) {
+    void configure_input(const VideoConfig& source) {
         check_failed();
         if (!host_.configure_input)
             throw std::logic_error("encoder transport cannot configure a decoder");
@@ -158,7 +162,7 @@ template <class Input, class Output> class WebCodecsCodecBackend final {
         std::mutex mutex;
         std::deque<Result> outputs;
         bool flushed = false;
-        std::optional<VideoDecoderConfig> description;
+        std::optional<VideoConfig> description;
         std::optional<std::string> error;
     };
 
@@ -414,10 +418,10 @@ EMSCRIPTEN_KEEPALIVE void mpds_wc_decoded(unsigned id, const std::uint8_t* bytes
         state->submitted.erase(it);
         if (state->emit) {
             auto owned = std::make_shared<Bytes>(bytes, bytes + size);
-            state->emit(VideoFrame{std::make_shared<WebCodecsImage>(std::move(owned), width, height,
-                                                                    state->output_pixel_format),
-                                   pts,
-                                   {}});
+            state->emit(VideoFrame{.image = std::make_shared<WebCodecsImage>(
+                                       std::move(owned), width, height, state->output_pixel_format),
+                                   .timestamp = pts,
+                                   .duration = {}});
         }
     } catch (const std::exception& e) {
         state->error(e.what());
@@ -457,8 +461,12 @@ EMSCRIPTEN_KEEPALIVE void mpds_wc_encoded_config(unsigned id, const std::uint8_t
             if (!state->config.requested_codec.empty() && codec != state->config.requested_codec)
                 throw std::runtime_error("WebCodecs encoder did not satisfy requested codec " +
                                          state->config.requested_codec + "; produced " + codec);
-            state->emit(VideoDecoderConfig{std::move(codec), Bytes(avcc, avcc + size),
-                                           state->config.width, state->config.height});
+            state->emit(VideoConfig{
+                .codec_id = std::move(codec),
+                .codec_privdata = Bytes(avcc, avcc + size),
+                .width = state->config.width,
+                .height = state->config.height,
+            });
         }
         state->configured = true;
     } catch (const std::exception& e) {
@@ -485,8 +493,11 @@ EMSCRIPTEN_KEEPALIVE void mpds_wc_encoded(unsigned id, const std::uint8_t* bytes
         const auto dts = state->decoding_clock.next_dts();
         state->submitted.erase(it);
         if (state->emit)
-            state->emit(Packet{Bytes(bytes, bytes + size), pts, std::nullopt,
-                               key ? PacketType::Key : PacketType::Delta, dts});
+            state->emit(Packet{.data = Bytes(bytes, bytes + size),
+                               .timestamp = pts,
+                               .duration = std::nullopt,
+                               .type = key ? PacketType::Key : PacketType::Delta,
+                               .decode_timestamp = dts});
     } catch (const std::exception& e) {
         state->error(e.what());
     }
@@ -522,12 +533,11 @@ make_browser_decoder_session(PixelFormat mode) {
     registry.emplace(state->id, state);
 
     WebCodecsHost<Packet, VideoFrame> host;
-    host.configure_input = [state](const VideoDecoderConfig& input) {
+    host.configure_input = [state](const VideoConfig& input) {
         if (input.codec_privdata.size() > INT32_MAX)
             throw std::overflow_error("WebCodecs decoder configuration is too large");
         if (!wc_configure(state->id, input.codec_id.c_str(), input.codec_privdata.data(),
-                          static_cast<int>(input.codec_privdata.size()), input.coded_width,
-                          input.coded_height))
+                          static_cast<int>(input.codec_privdata.size()), input.width, input.height))
             throw std::runtime_error("WebCodecs VideoDecoder.configure failed");
     };
     host.submit = [state](const Packet& input, std::function<void(CodecOutput<VideoFrame>)> emit) {
@@ -615,9 +625,8 @@ make_browser_encoder_session(BrowserH264EncoderConfig config) {
             throw std::invalid_argument("browser H.264 encoder timestamp collision");
         state->decoding_clock.submit(input.frame.timestamp);
         state->emit = std::move(emit);
-        // The explicit key-frame request supplements the backend GOP policy.
-        const auto keyframe = input.options.key_frame ||
-                              state->frames_submitted % state->config.keyframe_interval == 0;
+        const auto keyframe =
+            input.key_frame || state->frames_submitted % state->config.keyframe_interval == 0;
         if (!wc_encoder_submit(state->id, rgba.data(), static_cast<int>(rgba.size()),
                                static_cast<double>(time), keyframe)) {
             state->submitted.erase(it);
@@ -643,7 +652,7 @@ namespace {
 using DecoderSession = WebCodecsCodecBackend<Packet, VideoFrame>;
 using EncoderSession = WebCodecsCodecBackend<EncoderInput, Packet>;
 
-BrowserH264EncoderConfig browser_config(const VideoEncoderConfig& config,
+BrowserH264EncoderConfig browser_config(const VideoConfig& config,
                                         WebCodecsEncoderOptions options) {
     if (config.input_pixel_format != PixelFormat::RGB24 &&
         config.input_pixel_format != PixelFormat::GRAY8)
@@ -651,7 +660,9 @@ BrowserH264EncoderConfig browser_config(const VideoEncoderConfig& config,
     // WebCodecs requires a codec string when configuring the browser encoder.
     // The default is backend-local; it is not a claim about negotiated output.
     const std::string codec = config.codec_id.empty() ? "avc1.4d001f" : config.codec_id;
-    if (!codec.starts_with("avc1.") || !config.width || !config.height)
+    const auto identifier = codecs::detail::parse_video_codec_identifier(codec);
+    if (!identifier || identifier->sample_entry != codecs::detail::VideoSampleEntry::Avc1 ||
+        identifier->parameters.empty() || !config.width || !config.height)
         throw std::invalid_argument("WebCodecs encoder requires valid H.264 dimensions");
     return {.width = config.width,
             .height = config.height,
@@ -710,8 +721,9 @@ class DecoderState {
 
 class BrowserVideoDecoder final : public VideoDecoder {
   public:
-    explicit BrowserVideoDecoder(utils::Schedule init, WebCodecsDecoderOptions)
-        : schedule_(std::move(init)), state_(std::make_shared<DecoderState>()) {
+    explicit BrowserVideoDecoder(std::string codec, utils::Schedule init, WebCodecsDecoderOptions)
+        : schedule_(std::move(init)), state_(std::make_shared<DecoderState>()),
+          codec_(std::move(codec)) {
         if (!schedule_)
             throw std::invalid_argument("WebCodecs decoder requires a serial schedule");
     }
@@ -737,6 +749,8 @@ class BrowserVideoDecoder final : public VideoDecoder {
         if (!sample.config && !sample.packet)
             throw std::invalid_argument("empty video sample");
         if (sample.config) {
+            if (!this->codec_.empty() && this->codec_ != sample.config->codec_id)
+                throw std::invalid_argument("WebCodecs sample codec differs from requested codec");
             if (!s->session) {
                 s->session = make_browser_decoder_session(s->output_pixel_format);
                 s->session->set_activity(s->changed);
@@ -899,6 +913,7 @@ class BrowserVideoDecoder final : public VideoDecoder {
 
     utils::Schedule schedule_;
     std::shared_ptr<DecoderState> state_;
+    std::string codec_;
 };
 
 // WebCodecs' encoder is asynchronous. A small browser-only command queue is
@@ -907,7 +922,7 @@ class BrowserVideoDecoder final : public VideoDecoder {
 // The browser remains responsible for actual encode scheduling and B-frames.
 class EncoderState {
   public:
-    using Command = std::variant<EncoderInput, VideoEncoderConfig, std::shared_ptr<FlushTicket>>;
+    using Command = std::variant<EncoderInput, VideoConfig, std::shared_ptr<FlushTicket>>;
     utils::Schedule schedule;
     WebCodecsEncoderOptions options;
     std::shared_ptr<EncoderSession> session;
@@ -916,9 +931,9 @@ class EncoderState {
     std::deque<Command> commands;
     std::deque<VideoSample> outputs;
     std::shared_ptr<FlushTicket> barrier;
-    std::optional<VideoEncoderConfig> change;
-    std::optional<VideoDecoderConfig> emitted;
-    VideoEncoderConfig accepted;
+    std::optional<VideoConfig> change;
+    std::optional<VideoConfig> emitted;
+    VideoConfig accepted;
     std::exception_ptr error;
     CodecState state = CodecState::Unconfigured;
     std::size_t queued = 0;
@@ -990,7 +1005,7 @@ utils::Task<void> run_encoder(std::shared_ptr<EncoderState> s) {
                     --s->queued;
                     s->session->submit(std::move(*input));
                     s->idle = false;
-                } else if (auto* config = std::get_if<VideoEncoderConfig>(&command)) {
+                } else if (auto* config = std::get_if<VideoConfig>(&command)) {
                     s->change = std::move(*config);
                     s->barrier = std::make_shared<FlushTicket>();
                     s->session->finish();
@@ -1010,8 +1025,8 @@ utils::Task<void> run_encoder(std::shared_ptr<EncoderState> s) {
 
 class BrowserVideoEncoder final : public VideoEncoder {
   public:
-    BrowserVideoEncoder(utils::Schedule init, WebCodecsEncoderOptions options)
-        : state_(std::make_shared<EncoderState>()) {
+    BrowserVideoEncoder(std::string codec, utils::Schedule init, WebCodecsEncoderOptions options)
+        : state_(std::make_shared<EncoderState>()), codec_(std::move(codec)) {
         schedule_ = std::move(init);
         options_ = options;
         state_->schedule = schedule_;
@@ -1032,10 +1047,12 @@ class BrowserVideoEncoder final : public VideoEncoder {
         return state_->queued;
     }
 
-    void configure(VideoEncoderConfig config) override {
+    void configure(VideoConfig config) override {
         auto& s = *state_;
         if (s.state == CodecState::Closed)
             throw std::logic_error("encoder is closed");
+        if (!this->codec_.empty())
+            config.codec_id = this->codec_;
         const auto browser = browser_config(config, s.options);
         if (s.state == CodecState::Unconfigured) {
             s.session = make_browser_encoder_session(browser);
@@ -1050,7 +1067,7 @@ class BrowserVideoEncoder final : public VideoEncoder {
         s.accepted = std::move(config);
     }
 
-    void encode(VideoFrame frame, VideoEncoderEncodeOptions options) override {
+    void encode(VideoFrame frame, bool key_frame) override {
         auto& s = *state_;
         if (s.error)
             std::rethrow_exception(s.error);
@@ -1062,7 +1079,7 @@ class BrowserVideoEncoder final : public VideoEncoder {
             throw std::invalid_argument("frame dimensions do not match encoder configuration");
         if (frame.duration && *frame.duration < utils::Fraction{})
             throw std::invalid_argument("negative frame duration");
-        s.commands.emplace_back(EncoderInput{std::move(frame), options});
+        s.commands.emplace_back(EncoderInput{std::move(frame), key_frame});
         ++s.queued;
         s.idle = false;
         s.activity->signal();
@@ -1132,17 +1149,18 @@ class BrowserVideoEncoder final : public VideoEncoder {
     std::unique_ptr<utils::Task<void>> worker_;
     utils::Schedule schedule_;
     WebCodecsEncoderOptions options_;
+    std::string codec_;
 };
 } // namespace
 
-std::unique_ptr<VideoDecoder> make_webcodecs_decoder(utils::Schedule init,
+std::unique_ptr<VideoDecoder> make_webcodecs_decoder(std::string_view codec, utils::Schedule init,
                                                      WebCodecsDecoderOptions options) {
-    return std::make_unique<BrowserVideoDecoder>(std::move(init), options);
+    return std::make_unique<BrowserVideoDecoder>(std::string(codec), std::move(init), options);
 }
 
-std::unique_ptr<VideoEncoder> make_webcodecs_encoder(utils::Schedule init,
+std::unique_ptr<VideoEncoder> make_webcodecs_encoder(std::string_view codec, utils::Schedule init,
                                                      WebCodecsEncoderOptions options) {
-    return std::make_unique<BrowserVideoEncoder>(std::move(init), options);
+    return std::make_unique<BrowserVideoEncoder>(std::string(codec), std::move(init), options);
 }
 
 } // namespace mpds::av

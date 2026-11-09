@@ -18,6 +18,7 @@ enum class DataType {
     Fraction,
     String,
     Bytes,
+    Object, // Structured JSON-compatible value (not a scalar)
 };
 
 } // namespace mpds

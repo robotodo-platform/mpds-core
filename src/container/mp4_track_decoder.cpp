@@ -1,0 +1,347 @@
+#include "mp4_track_decoder.hpp"
+
+#include "../utils/async_event.hpp"
+#include "../utils/scope_exit.hpp"
+
+#include <exception>
+#include <map>
+#include <stdexcept>
+#include <utility>
+
+namespace mpds::av {
+
+struct MP4TrackDecoder::Context {
+    std::unique_ptr<VideoDecoder> decoder;
+    std::optional<std::size_t> next;
+    std::optional<VideoFrame> last;
+    std::map<utils::Fraction, std::shared_ptr<const Image>> future;
+    std::unique_ptr<utils::Task<void>> flush;
+    bool interrupted = false;
+};
+
+class MP4TrackDecoder::ContextLease {
+  public:
+    ContextLease(MP4TrackDecoder& owner, Context& context) : owner_(&owner), context_(&context) {}
+
+    ContextLease(ContextLease&& other) noexcept
+        : owner_(std::exchange(other.owner_, nullptr)),
+          context_(std::exchange(other.context_, nullptr)) {}
+
+    ContextLease& operator=(ContextLease&& other) noexcept {
+        if (this != &other) {
+            this->release();
+            this->owner_ = std::exchange(other.owner_, nullptr);
+            this->context_ = std::exchange(other.context_, nullptr);
+        }
+        return *this;
+    }
+
+    ContextLease(const ContextLease&) = delete;
+    ContextLease& operator=(const ContextLease&) = delete;
+
+    ~ContextLease() {
+        this->release();
+    }
+
+    Context& get() const {
+        return *this->context_;
+    }
+
+  private:
+    void release() {
+        if (this->owner_)
+            this->owner_->release_context(std::exchange(this->context_, nullptr));
+        this->owner_ = nullptr;
+    }
+
+    MP4TrackDecoder* owner_;
+    Context* context_;
+};
+
+MP4TrackDecoder::MP4TrackDecoder(MP4Container& container, TrackIndex track_index,
+                                 std::function<codecs::Decoder()> make_decoder,
+                                 utils::Schedule executor)
+    : container_(container), track_index_(track_index), make_decoder_(std::move(make_decoder)),
+      executor_(std::move(executor)), context_available_(std::make_shared<utils::AsyncEvent>()),
+      reads_drained_(std::make_shared<utils::AsyncEvent>()) {
+    if (!this->executor_)
+        throw std::invalid_argument("track decoder requires an executor");
+    if (!this->make_decoder_)
+        throw std::invalid_argument("track decoder requires a decoder factory");
+    auto decoder = this->make_decoder_();
+    if (auto* video = std::get_if<std::unique_ptr<VideoDecoder>>(&decoder)) {
+        this->kind_ = MP4Container::TrackKind::Video;
+        if (!*video || (*video)->state() == CodecState::Closed)
+            throw std::invalid_argument("track decoder factory returned an invalid decoder");
+        auto context = std::make_unique<Context>();
+        context->decoder = std::move(*video);
+        this->available_.push_back(context.get());
+        this->contexts_.push_back(std::move(context));
+    } else {
+        this->kind_ = MP4Container::TrackKind::Data;
+        if (!std::get<std::unique_ptr<codecs::DataDecoder>>(decoder))
+            throw std::invalid_argument("track decoder factory returned a null decoder");
+    }
+}
+
+MP4TrackDecoder::~MP4TrackDecoder() {
+    std::vector<std::unique_ptr<Context>> contexts;
+    {
+        std::lock_guard lock(this->mutex_);
+        if (this->active_reads_ != 0 || (this->closing_ && !this->closed_))
+            std::terminate();
+        this->closed_ = true;
+        contexts = std::move(this->contexts_);
+        this->available_.clear();
+    }
+    for (auto& context : contexts)
+        if (context->decoder)
+            context->decoder->close();
+}
+
+std::unique_ptr<MP4TrackDecoder::Context> MP4TrackDecoder::make_context() {
+    auto context = std::make_unique<Context>();
+    auto decoder = this->make_decoder_();
+    if (!std::holds_alternative<std::unique_ptr<VideoDecoder>>(decoder))
+        throw std::invalid_argument("video track requires a video decoder");
+    context->decoder = std::move(std::get<std::unique_ptr<VideoDecoder>>(decoder));
+    if (!context->decoder)
+        throw std::runtime_error("video decoder factory returned null");
+    if (context->decoder->state() == CodecState::Closed)
+        throw std::invalid_argument("video decoder is closed");
+    return context;
+}
+
+utils::Task<MP4TrackDecoder::ContextLease> MP4TrackDecoder::acquire_context() {
+    for (;;) {
+        const auto observed = this->context_available_->version();
+        bool create = false;
+        {
+            std::lock_guard lock(this->mutex_);
+            if (!this->available_.empty()) {
+                auto* context = this->available_.back();
+                this->available_.pop_back();
+                co_return ContextLease{*this, *context};
+            }
+            if (this->contexts_.size() + this->creating_ < MaxDecoderContexts) {
+                ++this->creating_;
+                create = true;
+            }
+        }
+
+        if (create) {
+            std::unique_ptr<Context> context;
+            try {
+                context = this->make_context();
+            } catch (...) {
+                {
+                    std::lock_guard lock(this->mutex_);
+                    --this->creating_;
+                }
+                this->context_available_->signal();
+                throw;
+            }
+            Context* result = context.get();
+            {
+                std::lock_guard lock(this->mutex_);
+                --this->creating_;
+                this->contexts_.push_back(std::move(context));
+            }
+            co_return ContextLease{*this, *result};
+        }
+
+        co_await this->context_available_->wait(observed, this->executor_);
+    }
+}
+
+void MP4TrackDecoder::release_context(Context* context) {
+    {
+        std::lock_guard lock(this->mutex_);
+        this->available_.push_back(context);
+    }
+    this->context_available_->signal();
+}
+
+void MP4TrackDecoder::finish_read() {
+    bool drained = false;
+    {
+        std::lock_guard lock(this->mutex_);
+        if (this->active_reads_ == 0)
+            std::terminate();
+        drained = --this->active_reads_ == 0;
+    }
+    if (drained)
+        this->reads_drained_->signal();
+}
+
+void MP4TrackDecoder::clear_progress(Context& context) {
+    context.flush.reset();
+    context.next.reset();
+    context.last.reset();
+    context.future.clear();
+    context.interrupted = false;
+}
+
+utils::Task<std::optional<DatasetValue>> MP4TrackDecoder::read(utils::Fraction timestamp,
+                                                               MP4Container::SearchMode mode) {
+    {
+        std::lock_guard lock(this->mutex_);
+        if (this->closing_ || this->closed_)
+            throw std::logic_error("track decoder is closed");
+        ++this->active_reads_;
+    }
+    utils::ScopeExit operation([this] { this->finish_read(); });
+    const auto target = this->container_.find_sample_index(this->track_index_, timestamp, mode);
+    if (!target)
+        co_return std::nullopt;
+    switch (this->kind_) {
+    case MP4Container::TrackKind::Video: {
+        auto context = co_await this->acquire_context();
+        auto image = co_await this->read_context(context.get(), *target);
+        if (!image)
+            throw std::runtime_error("video decoder returned a null image");
+        co_return DatasetValue{std::move(image)};
+    }
+    case MP4Container::TrackKind::Data: {
+        auto decoder_variant = this->make_decoder_();
+        auto& decoder = std::get<std::unique_ptr<codecs::DataDecoder>>(decoder_variant);
+        auto stored = this->container_.read(this->track_index_, *target, true);
+        if (!stored.config || !std::holds_alternative<codecs::DataConfig>(*stored.config))
+            throw std::runtime_error("MP4 data sample is missing its decoder configuration");
+        auto config = std::get<codecs::DataConfig>(std::move(*stored.config));
+        decoder->decode({
+            .config = std::move(config),
+            .packet = std::move(stored.packet),
+        });
+        auto decoded = decoder->try_receive();
+        if (!decoded)
+            throw std::runtime_error("data decoder returned no value");
+        auto* object = std::get_if<Object>(&decoded->value);
+        if (!object || !object->is_object())
+            throw std::invalid_argument("Dataset JSON column requires an object");
+        co_return DatasetValue{std::move(*object)};
+    }
+    default:
+        throw std::invalid_argument("unsupported MP4 track kind");
+    }
+}
+
+utils::Task<std::shared_ptr<const Image>> MP4TrackDecoder::read_context(Context& context,
+                                                                        std::size_t target) {
+    auto& decoder = *context.decoder;
+    const bool interrupted = context.interrupted;
+    if (interrupted)
+        this->clear_progress(context);
+
+    if (decoder.state() == CodecState::Closed)
+        throw std::logic_error("video decoder is closed");
+
+    const auto target_pts = this->container_.presentation_time(this->track_index_, target);
+    const auto sync = this->container_.find_decode_start_index(this->track_index_, target);
+    if (!sync)
+        throw std::runtime_error("no preceding sync sample");
+    const bool backwards = context.last && target_pts < context.last->timestamp;
+    const bool jump = context.next && *sync > *context.next && !context.future.contains(target_pts);
+    if (interrupted || !context.next || backwards || jump) {
+        this->clear_progress(context);
+        decoder.reset();
+        context.next = *sync;
+    }
+
+    utils::ScopeExit interrupted_read([&context] { context.interrupted = true; });
+
+    try {
+        decoder.set_output_timestamp_threshold(target_pts);
+        auto accept = [&](utils::Fraction pts, std::shared_ptr<const Image> image) {
+            context.last = VideoFrame{.image = std::move(image), .timestamp = pts, .duration = {}};
+            context.future.erase(context.future.begin(), context.future.lower_bound(pts));
+            context.future.erase(pts);
+        };
+        if (!context.last || context.last->timestamp != target_pts) {
+            if (auto cached = context.future.find(target_pts); cached != context.future.end()) {
+                accept(target_pts, std::move(cached->second));
+            } else {
+                while (!context.last || context.last->timestamp != target_pts) {
+                    while (auto value = decoder.try_receive()) {
+                        const auto pts = value->timestamp;
+                        auto image = std::move(value->image);
+                        if (pts == target_pts) {
+                            accept(pts, std::move(image));
+                            break;
+                        }
+                        if (pts > target_pts)
+                            context.future.try_emplace(pts, std::move(image));
+                    }
+                    if (context.last && context.last->timestamp == target_pts)
+                        break;
+                    if (context.flush && context.flush->ready()) {
+                        co_await std::move(*context.flush);
+                        context.flush.reset();
+                        throw std::runtime_error("decoder did not produce requested MPDS sample");
+                    }
+                    if (*context.next < this->container_.count_samples(this->track_index_)) {
+                        auto stored =
+                            this->container_.read(this->track_index_, *context.next,
+                                                  decoder.state() == CodecState::Unconfigured);
+                        VideoSample sample;
+                        if (stored.config) {
+                            if (!std::holds_alternative<codecs::VideoConfig>(*stored.config))
+                                throw std::runtime_error(
+                                    "MP4 video sample has a data configuration");
+                            sample.config =
+                                std::get<codecs::VideoConfig>(std::move(*stored.config));
+                        }
+                        sample.packet = std::move(stored.packet);
+                        decoder.decode(std::move(sample));
+                        ++*context.next;
+                        if (decoder.decode_queue_size() != 0)
+                            co_await utils::schedule_on(this->executor_);
+                    } else if (!context.flush) {
+                        context.flush = std::make_unique<utils::Task<void>>(decoder.flush());
+                        context.flush->start();
+                    } else {
+                        co_await decoder.wait_for_output();
+                    }
+                }
+            }
+        }
+        interrupted_read.dismiss();
+        co_return context.last ? context.last->image : nullptr;
+    } catch (...) {
+        this->clear_progress(context);
+        throw;
+    }
+}
+
+utils::Task<void> MP4TrackDecoder::close() {
+    {
+        std::lock_guard lock(this->mutex_);
+        if (this->closed_)
+            co_return;
+        this->closing_ = true;
+    }
+    co_await utils::schedule_on(this->executor_);
+
+    std::vector<std::unique_ptr<Context>> contexts;
+    for (;;) {
+        const auto observed = this->reads_drained_->version();
+        {
+            std::lock_guard lock(this->mutex_);
+            if (this->closed_)
+                co_return;
+            if (this->active_reads_ == 0) {
+                this->closed_ = true;
+                contexts = std::move(this->contexts_);
+                this->available_.clear();
+                break;
+            }
+        }
+        co_await this->reads_drained_->wait(observed, this->executor_);
+    }
+
+    for (auto& context : contexts)
+        if (context->decoder)
+            context->decoder->close();
+}
+
+} // namespace mpds::av

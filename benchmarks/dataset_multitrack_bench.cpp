@@ -55,8 +55,8 @@ double run_once(std::size_t tracks, int bframes) {
     for (std::size_t track = 0; track < tracks; ++track) {
         const auto name = "camera" + std::to_string(track);
         options.spec.columns.emplace_back(
-            name,
-            mpds::ImageSpec{std::vector<std::size_t>{height, width, 3}, mpds::PixelFormat::RGB});
+            name, mpds::ImageSpec{.shape = std::vector<std::size_t>{height, width, 3},
+                                  .pixel_format = mpds::PixelFormat::RGB});
         options.columns.emplace(
             name, mpds::ColumnCreateOptions{.encoder = "gstreamer:x264enc",
                                             .encoder_options = encoder_options,
@@ -81,8 +81,8 @@ double run_once(std::size_t tracks, int bframes) {
         mpds::av::MP4Container storage(file);
         for (std::size_t track = 0; track < tracks; ++track) {
             const auto name = "camera" + std::to_string(track);
-            const auto index = storage.track_for_title(name);
-            if (!index || storage.count(*index) != frame_count)
+            const auto index = storage.find_track_by_title(name);
+            if (!index || storage.count_samples(*index) != frame_count)
                 throw std::runtime_error("multi-track encoder lost MP4 samples: " + name);
             for (std::size_t frame = 0; frame < frame_count; ++frame)
                 if (storage.presentation_time_at(*index, frame) !=
@@ -99,7 +99,8 @@ double run_once(std::size_t tracks, int bframes) {
                                  ->read(mpds::Timestamp(static_cast<std::int64_t>(frame), fps),
                                         std::span<const std::string>(selected))
                                  .get();
-            const auto tensor = row.at(name)->tensor();
+            const auto tensor =
+                std::get<std::shared_ptr<const mpds::Image>>(row.at(name))->tensor();
             const auto& view = tensor.view();
             const auto source_frame = frame % warm_frames;
             const auto expected = static_cast<int>(20 + (source_frame * 7 + track * 31) % 205);

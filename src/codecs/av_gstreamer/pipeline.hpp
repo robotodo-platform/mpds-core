@@ -10,24 +10,24 @@ namespace mpds::av::detail {
 
 // GStreamer graph construction is private to this backend.
 struct GStreamerCaps {
-    std::string media_type;
-    std::vector<std::pair<std::string, std::string>> strings;
-    std::vector<std::pair<std::string, int>> integers;
-    std::optional<std::pair<int, int>> framerate;
-    std::optional<std::string> memory_feature;
+    std::string media_type{};
+    std::vector<std::pair<std::string, std::string>> strings{};
+    std::vector<std::pair<std::string, int>> integers{};
+    std::optional<std::pair<int, int>> framerate{};
+    std::optional<std::string> memory_feature{};
 };
 
 struct GStreamerElement {
-    std::string factory;
-    GStreamerProperties properties;
-    std::optional<GStreamerCaps> output_caps;
+    std::string factory{};
+    GStreamerProperties properties{};
+    std::optional<GStreamerCaps> output_caps{};
 };
 
 struct GStreamerPipeline {
-    GStreamerCaps input_caps;
-    std::vector<GStreamerElement> elements;
-    std::optional<GStreamerCaps> output_caps;
-    std::shared_ptr<GStreamerCudaContext> cuda_context;
+    GStreamerCaps input_caps{};
+    std::vector<GStreamerElement> elements{};
+    std::optional<GStreamerCaps> output_caps{};
+    std::shared_ptr<GStreamerCudaContext> cuda_context{};
 };
 
 // Private graph injection retained for backend integration/stress tests only.

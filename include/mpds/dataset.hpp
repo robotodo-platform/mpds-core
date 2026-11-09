@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mpds/datatypes/image.hpp"
+#include "mpds/datatypes/value.hpp"
 #include "mpds/spec.hpp"
 #include "mpds/utils/fraction.hpp"
 #include "mpds/utils/io.hpp"
@@ -24,8 +25,8 @@
 
 namespace mpds::av {
 class MP4Container;
-class MP4VideoTrackReader;
-class MP4VideoTrackWriter;
+class MP4TrackDecoder;
+class MP4TrackEncoder;
 } // namespace mpds::av
 
 namespace mpds::utils {
@@ -36,13 +37,13 @@ class SerialExecutor;
 namespace mpds {
 
 using Timestamp = utils::Fraction;
-using Row = std::unordered_map<std::string, std::shared_ptr<const Image>>;
+using Row = std::unordered_map<std::string, DatasetValue>;
 
 // One stored sample from one Dataset column.
 struct DatasetSample {
     Timestamp timestamp;
     std::string column;
-    std::shared_ptr<const Image> value;
+    DatasetValue value;
 };
 
 // Exact requires a sample at the requested timestamp. Previous selects the
@@ -159,10 +160,8 @@ class Dataset {
     std::deque<std::uint64_t> write_waiters_;
     std::exception_ptr close_error_;
     DatasetSpec spec_;
-    std::unordered_map<std::string, ImageSpec> image_specs_;
-    std::unordered_map<std::string, std::size_t> columns_;
-    std::unordered_map<std::string, std::unique_ptr<av::MP4VideoTrackWriter>> writers_;
-    std::unordered_map<std::string, std::unique_ptr<av::MP4VideoTrackReader>> readers_;
+    std::unordered_map<std::string, std::unique_ptr<av::MP4TrackEncoder>> writers_;
+    std::unordered_map<std::string, std::unique_ptr<av::MP4TrackDecoder>> readers_;
     bool closed_ = false;
     bool writer_failed_ = false;
 };

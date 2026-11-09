@@ -1,5 +1,5 @@
-#include "../tests/codec_collector.hpp"
-#include "../tests/test_image.hpp"
+#include "../tests/support/codec_collector.hpp"
+#include "../tests/support/test_image.hpp"
 #include "mpds/codecs/av_codec.hpp"
 #include "mpds/codecs/gstreamer.hpp"
 #include "mpds/container/mp4.hpp"
@@ -61,38 +61,48 @@ int main(int argc, char** argv) {
                 images.push_back(mpds::test::image_from_luma(width, height, pixels));
         }
         mpds::test::Pipeline config{
-            {"video/x-raw",
-             {{"format", "RGB"}},
-             {{"width", width}, {"height", height}},
-             std::pair{25, 1}},
-            {{"x264enc",
-              {{"bframes", bframes},
-               {"key-int-max", 12},
-               {"speed-preset", 3},
-               {"pass", 5},
-               {"quantizer", 23},
-               {"threads", 1}}},
-             {"h264parse", {}}},
-            mpds::av::detail::GStreamerCaps{"video/x-h264",
-                                            {{"stream-format", "avc"}, {"alignment", "au"}}}};
+            mpds::av::detail::GStreamerCaps{
+                .media_type = "video/x-raw",
+                .strings = {{"format", "RGB"}},
+                .integers = {{"width", width}, {"height", height}},
+                .framerate = std::pair{25, 1},
+            },
+            {mpds::av::detail::GStreamerElement{.factory = "x264enc",
+                                                .properties = {{"bframes", bframes},
+                                                               {"key-int-max", 12},
+                                                               {"speed-preset", 3},
+                                                               {"pass", 5},
+                                                               {"quantizer", 23},
+                                                               {"threads", 1}}},
+             mpds::av::detail::GStreamerElement{.factory = "h264parse"}},
+            mpds::av::detail::GStreamerCaps{
+                .media_type = "video/x-h264",
+                .strings = {{"stream-format", "avc"}, {"alignment", "au"}}}};
         auto codec = mpds::test::make_gstreamer_codec(std::move(config));
         auto file =
             std::make_shared<mpds::utils::DiskFile>(argv[2], mpds::utils::DiskFile::Mode::Create);
         mpds::av::MP4Container container(file, mpds::av::MP4Container::Mode::Write);
-        const auto track = container.add_video_track(25000);
+        const auto track = container.add_track({
+            .kind = mpds::av::TrackKind::Video,
+            .timescale = 25000,
+        });
         std::size_t packets = 0;
 
         auto drain = [&] {
             while (auto packet = codec->drain()) {
                 auto params = codec->output_config();
-                mpds::av::Packet chunk{std::move(packet->data), packet->pts, packet->duration,
-                                       packet->keyframe ? mpds::av::PacketType::Key
-                                                        : mpds::av::PacketType::Delta,
-                                       packet->dts};
-                container.write_video_sample(
-                    track,
-                    {container.track_configured(track) ? std::nullopt : std::optional{params},
-                     std::move(chunk)});
+                mpds::av::Packet chunk{
+                    .data = std::move(packet->data),
+                    .timestamp = packet->pts,
+                    .duration = packet->duration,
+                    .type =
+                        packet->keyframe ? mpds::av::PacketType::Key : mpds::av::PacketType::Delta,
+                    .decode_timestamp = packet->dts,
+                };
+                container.write(track, {container.track_configured(track)
+                                            ? std::nullopt
+                                            : std::optional<mpds::codecs::CodecConfig>{params},
+                                        std::move(chunk)});
                 ++packets;
             }
         };
@@ -126,7 +136,7 @@ int main(int argc, char** argv) {
 
         const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         mpds::av::MP4Container verification(std::make_shared<mpds::utils::DiskFile>(argv[2]));
-        if (verification.count(0) != static_cast<std::size_t>(count))
+        if (verification.count_samples(0) != static_cast<std::size_t>(count))
             throw std::runtime_error("MP4 sample count differs from input frames");
         std::cout << std::fixed << std::setprecision(3) << "{\"backend\":\"MPDS/GStreamer/x264\","
                   << "\"native_image\":" << (native_image ? "true" : "false") << ","

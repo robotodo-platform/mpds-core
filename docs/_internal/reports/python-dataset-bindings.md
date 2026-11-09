@@ -242,5 +242,5 @@ parallel native/Python storage paths to satisfy the demo.
 The binding lives in `bindings/python/module.cpp`; the two-column notebooks
 are `workspaces/python_dataset.ipynb` and
 `workspaces/python_cuda_dataset.ipynb`; the executable integration test is
-`tests/python_dataset_test.py`. No changes to `../mpds-python` and no wheel
+`bindings/python/tests/dataset_test.py`. No changes to `../mpds-python` and no wheel
 packaging were made. Extending the Python facade is a separate decision.

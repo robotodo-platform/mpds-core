@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mpds/codecs/codec.hpp"
 #include "mpds/datatypes/image.hpp"
 #include "mpds/device.hpp"
 #include "mpds/utils/fraction.hpp"
@@ -17,21 +18,9 @@
 #include <vector>
 
 namespace mpds::av {
-using Bytes = std::vector<std::uint8_t>;
-
-// Rational seconds, including signed presentation timestamps. Microsecond
-// quantization belongs only to the browser transport, never the public API.
-enum class CodecState { Unconfigured, Configured, Closed };
-enum class PacketType { Key, Delta };
-
-struct Packet {
-    Bytes data;
-    utils::Fraction timestamp;
-    std::optional<utils::Fraction> duration;
-    PacketType type = PacketType::Key;
-    // Native/container extension: WebCodecs itself does not expose DTS.
-    std::optional<utils::Fraction> decode_timestamp;
-};
+using codecs::CodecState;
+using codecs::VideoConfig;
+using codecs::VideoSample;
 
 struct VideoFrame {
     std::shared_ptr<const Image> image;
@@ -39,34 +28,8 @@ struct VideoFrame {
     std::optional<utils::Fraction> duration;
 };
 
-struct VideoDecoderConfig {
-    std::string codec_id; // RFC 6381 / WebCodecs codec string
-    Bytes codec_privdata; // avcC, hvcC, av1C, etc., when required by the codec
-    std::uint32_t coded_width = 0;
-    std::uint32_t coded_height = 0;
-    bool operator==(const VideoDecoderConfig&) const = default;
-};
-
-struct VideoEncoderConfig {
-    // Nonempty codec_id is a required RFC 6381 identity, not a hint: the backend
-    // must reject unsupported requests and fail if negotiated output differs.
-    // Empty codec_id delegates the choice to the backend.
-    std::string codec_id;
-    std::uint32_t width = 0;
-    std::uint32_t height = 0;
-    PixelFormat input_pixel_format = PixelFormat::RGB24;
-};
-
-struct VideoEncoderEncodeOptions {
-    bool key_frame = false;
-};
-
 // An encoder may provide configuration before its first packet, or with the
 // first packet that needs a changed configuration. Apply config before packet.
-struct VideoSample {
-    std::optional<VideoDecoderConfig> config;
-    std::optional<Packet> packet;
-};
 
 // The caller owns the serial dispatcher used by the backend factories.
 // Output is retrieved asynchronously rather than delivered via callbacks.
@@ -105,8 +68,9 @@ class VideoEncoder {
     // Reject known unsupported settings here; asynchronous negotiation/output
     // failures must propagate via the codec operations. Reconfiguration is
     // ordered with prior frames and does not discard queued output.
-    virtual void configure(VideoEncoderConfig config) = 0;
-    virtual void encode(VideoFrame frame, VideoEncoderEncodeOptions options = {}) = 0;
+    virtual void configure(VideoConfig config) = 0;
+    // Request a keyframe for this input; backend GOP policy still applies.
+    virtual void encode(VideoFrame frame, bool key_frame = false) = 0;
     virtual std::optional<VideoSample> try_receive() = 0;
     virtual utils::Task<void> wait_for_output() = 0;
     // Completes after all preceding encoded video samples are queued.
@@ -115,13 +79,5 @@ class VideoEncoder {
     virtual void reset() = 0;
     virtual void close() noexcept = 0;
 };
-
-// Empty selector selects the platform backend's default. A gstreamer:<plugin>
-// selector chooses an explicit native plugin. These factories only construct
-// backends; codec defaults, validation and negotiation belong to each backend.
-std::unique_ptr<VideoEncoder> make_video_encoder(std::string_view selector, std::any options,
-                                                 utils::Schedule schedule);
-std::unique_ptr<VideoDecoder> make_video_decoder(std::string_view selector, std::any options,
-                                                 utils::Schedule schedule);
 
 } // namespace mpds::av

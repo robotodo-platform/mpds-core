@@ -104,7 +104,7 @@ replace the latest audit snapshot rather than accumulating a diary.
   helper files. Bitstream conversions live with MP4; CPU image-layout helpers
   live with Image. GPAC internals stay directly in `mp4.cpp`. No Dataset
   test-access production layer. Browser fixtures and runner live under
-  `tests/browser/`.
+  `tests/codecs_test/av_webcodecs/`.
 - **Samples:** Keep small C++/Python demos and notebooks under the local
   gitignored `workspaces/`; they must not be CMake dependencies. Keep
   regression tests under `tests/`, independent of workspace files. Avoid
@@ -122,6 +122,15 @@ replace the latest audit snapshot rather than accumulating a diary.
   meaningless blank lines. Review changed functions manually because
   clang-format does not enforce semantic whitespace. The provided
   JSON decode example is the baseline.
+- **Aggregate initialization (mandatory):** Always use C++20 designated
+  initializers for nonempty aggregate structs: `VideoConfig{.width = w,
+  .height = h}`, never positional `VideoConfig{"", {}, w, h}` or an unnamed
+  positional aggregate in a call such as `encoder->configure({"", {}, w, h})`.
+  Name fields at construction sites throughout production code, tests and
+  benchmarks. Use `{}` only for deliberate value/default initialization of
+  the whole object. This rule does **not** apply to constructor calls,
+  `std::pair`/containers, or scalar/braced initializer lists. Do not add
+  constructors solely to evade it; include this check in code review.
 - **Class implementation style:** Define stateful implementation-only types as
   `class Name { ... };` in the owning `.cpp`, keeping methods alongside their
   state rather than flattening behavior into unrelated free functions. Use
@@ -136,13 +145,20 @@ replace the latest audit snapshot rather than accumulating a diary.
   codec registration/precedence and typed ownership together with
   Dataset reader/writer runtime options before changing semantics.
   The remaining `mpds::av` namespace is not the final registry design.
-  JSON/ArrayCodec payloads remain opaque `Bytes` until then.
+  The container treats JSON and future ArrayCodec sample payloads as opaque
+  `Bytes`; codec implementations own serialization and codec URI selection.
 - **Public codec headers:** Keep backend configuration/factories in separate
   GStreamer/WebCodecs headers. The common AV header contains frame/chunk configuration and
   typed decoder/encoder contracts only. Raw frames hold
   `std::shared_ptr<const BaseImage>`; do not add a duplicate raw-input
   descriptor or capability getter. Backend-only
   helpers stay under `src/`.
+- **One logical codec configuration:** Use `VideoConfig` at both video encoder
+  configuration and decoder initialization boundaries, and `DataConfig` for
+  data codecs. Negotiated codec identity and initialization bytes are emitted
+  through the same configuration type; do not add parallel encoder/decoder
+  config structures. Preserve explicit per-frame keyframe requests through
+  `VideoEncoder::encode(frame, bool key_frame)` without an options wrapper.
 - **Native codec backend:** Do not introduce a direct libavcodec
   backend. Retain GStreamer for native software/hardware decoding and
   WebCodecs for browsers. Address random-seek performance within the
@@ -295,7 +311,7 @@ the data-path transformations. Reassess it during graph/lifecycle cleanup.
 6. **P1 performance evidence — Benchmark setup is not a clean default-path
    parity comparison.** `benchmarks/dataset_bench.cpp` and
    `benchmarks/nvidia_dataset_bench.cpp` call the real Dataset through
-   `tests/dataset_fixture.hpp`, but use test-specific `CodecCollector`
+   `tests/support/dataset_fixture.hpp`, but use test-specific `CodecCollector`
    and private GStreamer pipelines. Do not treat their output as proof
    of normal `Dataset::create/open` performance against PyAV/TorchCodec.
    Consolidate benchmark setup onto the normal API before the M2 gate;

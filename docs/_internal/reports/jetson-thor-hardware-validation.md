@@ -108,7 +108,7 @@ This confirms CUDA context sharing works on Thor, but setup and per-frame perfor
 
 ### Additional build/tooling limitation
 
-The native **Release** library and hardware benchmark binaries built successfully, but the broader Release build encountered a **GCC 13.3 AArch64 internal compiler error** on coroutine-heavy `tests/dataset_test.cpp`. This is a compiler/toolchain issue, not a failing runtime assertion. The native Debug build is preferred for complete correctness testing; avoid suppressing tests or changing production code to work around compiler ICE without further evidence.
+The native **Release** library and hardware benchmark binaries built successfully, but the broader Release build encountered a **GCC 13.3 AArch64 internal compiler error** on coroutine-heavy `tests/dataset_test/dataset_test.cpp`. This is a compiler/toolchain issue, not a failing runtime assertion. The native Debug build is preferred for complete correctness testing; avoid suppressing tests or changing production code to work around compiler ICE without further evidence.
 
 ## Reproduction
 

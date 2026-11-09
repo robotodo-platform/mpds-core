@@ -9,6 +9,13 @@ supplies a decoder configuration / MP4 sample description. The current MP4
 finalization path requires a configured video track, so closing such a Dataset
 can fail. Making every `ImageSpec` field optional does not solve this.
 
+**9 November 2026 additional observation:** A container with two configured
+`urim` data tracks but no media samples finalized without error, yet GPAC
+rejected the result on reopen as truncated. This extends the empty-track
+persistence question to configuration-only data tracks. Normal data-track
+round-trips with samples, including four interleaved tracks, pass. No
+workaround or implicit empty-track representation has been introduced.
+
 ## Ownership
 
 This is a **codec/container persistence contract issue**, not an `ImageSpec`

@@ -19,6 +19,7 @@ struct DatasetSpec {
     DataType index = DataType::Fraction;
     std::vector<std::pair<std::string, DType>> columns;
 
+    void validate() const;
     std::string serialize() const;
     static DatasetSpec parse(std::string_view json);
 };

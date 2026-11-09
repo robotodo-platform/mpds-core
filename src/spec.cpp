@@ -1,4 +1,5 @@
 #include "mpds/spec.hpp"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <jsoncons/json.hpp>
@@ -19,6 +20,7 @@ constexpr std::array scalar_names{
     std::pair{DataType::UInt64, "uint64"},   std::pair{DataType::Float32, "float32"},
     std::pair{DataType::Float64, "float64"}, std::pair{DataType::Fraction, "fraction"},
     std::pair{DataType::String, "string"},   std::pair{DataType::Bytes, "bytes"},
+    std::pair{DataType::Object, "object"},
 };
 constexpr std::array pixel_formats{
     std::pair{PixelFormat::GRAY8, "gray"},
@@ -133,25 +135,49 @@ DType decode_dtype(const Json& value) {
     }
     if (name == "array") {
         size_is(value, 3);
-        return ArraySpec{decode_shape(field(value, "shape")),
-                         from_name(string_field(value, "dtype"), scalar_names)};
+        const auto dtype = from_name(string_field(value, "dtype"), scalar_names);
+        if (dtype == DataType::Object)
+            throw std::invalid_argument("array elements must be primitive scalar types");
+        return ArraySpec{.shape = decode_shape(field(value, "shape")), .dtype = dtype};
     }
     size_is(value, 1);
     return from_name(name, scalar_names);
 }
 } // namespace
 
-std::string DatasetSpec::serialize() const {
-    if (index != DataType::Fraction)
+void DatasetSpec::validate() const {
+    if (this->index != DataType::Fraction)
         throw std::invalid_argument("unsupported MPDS index type");
+    std::unordered_set<std::string> names;
+    for (const auto& [name, dtype] : this->columns) {
+        if (name.empty() || !names.insert(name).second)
+            throw std::invalid_argument("MPDS column names must be nonempty and unique");
+        std::visit(
+            [](const auto& type) {
+                using T = std::decay_t<decltype(type)>;
+                if constexpr (std::is_same_v<T, ImageSpec>) {
+                    type.validate();
+                } else if constexpr (std::is_same_v<T, ArraySpec>) {
+                    if (type.shape.empty() ||
+                        std::any_of(type.shape.begin(), type.shape.end(),
+                                    [](std::size_t n) { return n == 0; }) ||
+                        type.dtype == DataType::Object)
+                        throw std::invalid_argument("invalid MPDS array specification");
+                } else {
+                    (void)name_of(type, scalar_names);
+                }
+            },
+            dtype);
+    }
+}
+
+std::string DatasetSpec::serialize() const {
+    this->validate();
     Json document = Json::object();
     document["version"] = "2.0.0";
     document["index"]["type"]["name"] = "fraction";
     document["columns"] = Json::array();
-    std::unordered_set<std::string> names;
-    for (const auto& [name, type] : columns) {
-        if (name.empty() || !names.insert(name).second)
-            throw std::invalid_argument("MPDS column names must be nonempty and unique");
+    for (const auto& [name, type] : this->columns) {
         Json column = Json::object();
         column["name"] = name;
         column["type"] = encode_dtype(type);

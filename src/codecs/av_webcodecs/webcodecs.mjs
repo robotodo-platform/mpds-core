@@ -166,23 +166,35 @@ export function installMPDSWebCodecs(module, {
     }
   }
 
+  function parseCodecIdentifier(codec) {
+    if (typeof codec !== "string" || codec.length === 0)
+      throw new TypeError("invalid WebCodecs codec identifier");
+    const separator = codec.indexOf(".");
+    const sampleEntry = separator < 0 ? codec : codec.substring(0, separator);
+    const parameters = separator < 0 ? "" : codec.substring(separator + 1);
+    if (sampleEntry.length === 0 || separator < 0 || parameters.length === 0)
+      throw new TypeError("invalid WebCodecs codec identifier");
+    return { sampleEntry, parameters };
+  }
+
   function configure(id, codec, description, width, height) {
     const session = sessionFor(id);
     const config = { codec };
+    const identifier = parseCodecIdentifier(codec);
     session.av1 = null;
-    if (codec.startsWith("avc1.")) {
+    if (identifier.sampleEntry === "avc1") {
       if (description.length < 7 || description[0] !== 1)
         throw new Error("invalid H.264 avcC decoder configuration");
       // AVC configuration selects MP4-native length-prefixed NAL units.
       config.description = new Uint8Array(description).buffer;
-    } else if (codec.startsWith("hvc1.")) {
+    } else if (identifier.sampleEntry === "hvc1") {
       if (description.length < 23 || description[0] !== 1)
         throw new Error("invalid HEVC hvcC decoder configuration");
       // Canonical HEVC sample format: hvcC and length-prefixed access
       // units, as required by the HEVC WebCodecs registration.
       config.description = new Uint8Array(description).buffer;
     }
-    else if (codec.startsWith("av01.")) {
+    else if (identifier.sampleEntry === "av01") {
       if (description.length < 4 || description[0] !== 0x81)
         throw new Error("invalid AV1 av1C configuration");
       session.av1 = new Uint8Array(description).slice(4);

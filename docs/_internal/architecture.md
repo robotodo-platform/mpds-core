@@ -2,9 +2,9 @@
 
 **Status:** The AV API defines separate typed VideoDecoder and VideoEncoder
 interfaces, async-pull output and ordered configuration/flush. Dataset uses
-the V2-only DatasetSpec and owning Images for **video-only** columns.
+the V2-only DatasetSpec with Images for video columns and JSON objects for structured data.
 V1 metadata parsing, Dataset overloads and compatibility dispatch have been
-removed; V1 files are rejected. Typed data-codec registration remains deferred.
+removed; V1 files are rejected. JSON data is supported by the native data codec.
 A minimal native Python Dataset/Image binding is implemented; see the
 [Dataset API review](reports/dataset-api-review.md) and
 [Python binding evaluation](reports/python-dataset-bindings.md).
@@ -22,7 +22,7 @@ mpds-core/
 │   └── utils/
 ├── src/
 │   ├── codecs/
-│   │   ├── av_codec.cpp      # Backend-selection factories only
+│   │   ├── data_json.cpp     # JSON codec
 │   │   ├── av_gstreamer/     # Native GStreamer codec and pipeline internals
 │   │   │   ├── codec.cpp     # Pipeline ownership and async codec lifecycle
 │   │   │   ├── image.hpp
@@ -32,8 +32,8 @@ mpds-core/
 │   │       └── webcodecs.mjs  # Browser transport, not a binding
 │   ├── container/
 │   │   ├── mp4.cpp
-│   │   ├── mp4_video_track_reader.*
-│   │   └── mp4_video_track_writer.*
+│   │   ├── mp4_track_decoder.*
+│   │   └── mp4_track_encoder.*
 │   ├── datatypes/
 │   │   ├── buffer.cpp
 │   │   ├── tensor.cpp
@@ -52,7 +52,7 @@ mpds-core/
     └── _internal/           # Engineering protocol and audit
 ```
 
-`av_codec.cpp` selects the backend without a resolver registry. GStreamer
+`dataset.cpp` selects the backend from the explicit per-column codec selector, with the schema providing only the default. There is no separate factory implementation or resolver registry. GStreamer
 owns its pipeline and serial async codec lifecycle in `codec.cpp`; WebCodecs uses
 browser-owned execution and callback delivery, with a local queue only for
 ordered encoder reconfiguration. Neither backend's internal types are installed.
@@ -116,29 +116,31 @@ no Metadata / FeatureInfo model, V1 fallback, or automatic migration.
 cursor and lazily built indexes, so multiple readers may share one instance
 without races (sample I/O on that handle is serialized). `fork_reader()`
 remains available for parallel sample I/O through independent handles and
-shared immutable indexes. `read_video_sample()` does not track a caller's
-position: decoder configuration is returned when explicitly requested or when
-the sample's `stsd` description differs from the preceding sample.
+shared immutable indexes. `read()` is stateless: a decoder configuration is
+returned when requested or when the underlying `stsd` entry changes.
 
-Each `TrackInfo` exposes its ordered `stsd` `SampleDescription` entries.
-`Sample::description_index` is the native, 1-based MP4 sample-description
-index; GPAC resolves the `stsc` chunk mapping. A sample writer must select
-an index explicitly for tracks with multiple descriptions; a zero index
-selects the sole entry only when unambiguous. `add_data_track()` reserves a
-metadata track without inventing a serialization format, and
-`add_sample_description()` installs its declared representation. GPAC's
-format-specific APIs handle `mett` (MIME) and `metx` (XML); `urim` uses its
-standard `uri ` and optional `uriI` boxes. Other generic entries retain the
-opaque extension exposed by GPAC. Track titles remain logical column
-identifiers, not format identifiers. The MP4 container supports switching
-descriptions without introducing a second Dataset API or data-codec registry.
+`TrackInfo` contains only `title`, `kind` and `timescale`. A track's MP4 media
+handler is fixed at creation (`Video` or `Data`); its sample descriptions may
+change midstream. `MP4Container::write(track, EncodedSample)` is the only
+sample-description and payload write path. The codec emits
+`CodecConfig` (possibly without a packet) whenever initialization changes;
+the container creates or reuses the corresponding `stsd` entry and associates
+subsequent packets with it. GPAC's 1-based `stsd`/`stsc` indices remain
+internal, not exposed through `Packet` or `TrackInfo`. Video configurations
+carry their RFC 6381 identity and initialization bytes (`avcC`, `hvcC`,
+`av1C`). Data configurations carry `codec_uri` and optional binary
+`codec_privdata`, persisted in `urim` / optional `uriI` boxes. JSON uses
+`urn:ietf:rfc:8259`. The container contains no JSON-specific dispatch.
+Arbitrary `mett`, `metx` and opaque sample-entry remuxing is deliberately out
+of scope. Unrecognized media tracks can be enumerated as `TrackKind::Other`,
+but cannot be authored or decoded through the codec-facing interface.
 
-`MP4VideoTrackReader` owns one track's decode policy and a bounded pool of up
+`MP4TrackDecoder` owns one track's decode policy and a bounded pool of up
 to four independent decoder contexts. It creates one context when opened and
 adds up to three more on demand. Each context owns its decoder, seek
 progression, reorder cache and pending flush; overlapping reads never share a
 decoder. Context acquisition is asynchronous, and contexts are reused.
-`MP4VideoTrackWriter` owns one stateful encoder per track. Concurrent
+`MP4TrackEncoder` owns one stateful encoder per track. Concurrent
 configuration/write submissions are dispatched through its serial schedule,
 linearized in dispatch order, and checked against strictly increasing
 timestamps. Flush and close drain previously accepted operations. Both track
@@ -215,26 +217,26 @@ Dataset::create(path/FileIO, CreateOptions) and
 Dataset::open(path/FileIO, OpenOptions) return
 `Task<std::unique_ptr<Dataset>>`. The caller awaits them; no user-supplied
 codec factories or separate synchronous Dataset construction path remain.
-Dataset creates and owns codecs through `make_video_encoder()` and
-`make_video_decoder()`, which return the existing `VideoEncoder` and
-`VideoDecoder` interfaces without a forwarding façade. An empty selector
-chooses the platform default; `gstreamer:<plugin>` selects an explicit native
-plugin. Codec-family aliases are not backend selectors. Factories forward
-typed backend options and never modify stream configuration or call
-`configure()`. GStreamer validates properties and negotiates codec data;
-WebCodecs applies its default H.264 configuration within its own backend.
-`CreateOptions` holds `DatasetSpec`, per-column encoder choices,
-bitrate/framerate preferences, timescales and a `Schedule`.
+Dataset selects codecs with `make_encoder(ColumnCreateOptions, Schedule)` and
+`make_decoder(ColumnOpenOptions, Schedule)` local to `dataset.cpp`. Dataset
+resolves empty user selectors from the schema *before* calling either factory.
+The supported selector forms are `json`, `gstreamer:<plugin>`, and
+`webcodecs:<codec>`; an empty backend suffix selects that backend's default.
+The factories do not accept `DType`, and forward opaque backend options without
+interpreting them. Backend implementations own codec configuration and
+negotiation; the selected encoder determines the container track kind.
+`CreateOptions` holds `DatasetSpec`, per-column encoder selectors,
+backend-specific options, timescales and a `Schedule`.
 `OpenOptions` holds per-column decoder choices and a `Schedule`. Both remain
 aggregates supporting designated field initialization. Concrete stream
-configuration travels separately via `VideoEncoderConfig` and
-`VideoDecoderConfig`; `VideoSample::config` supplies negotiated encoder output
-to MP4. Both codec configurations use `codec_id` for the RFC 6381 identifier;
-`VideoDecoderConfig::codec_privdata` carries opaque initialization bytes
-(avcC/hvcC/av1C), held by each `SampleDescription`. The
-WebCodecs JavaScript API's `description` property remains unchanged.
-Video `Row` values carry `Image`. Scalar and array
-data codecs remain deferred; no generic handler or legacy V1 path is retained.
+configuration uses a single `VideoConfig` for encoder requests and decoder
+initialization. Encoder requests specify raw input dimensions and pixel format;
+the negotiated encoder output fills `codec_id`, dimensions, and the
+`codec_privdata` bytes (avcC/hvcC/av1C) persisted in MP4 `stsd` entries.
+`DataConfig` similarly carries `codec_uri` and `codec_privdata` on the data
+read/write path. The WebCodecs JavaScript API's `description` property
+remains unchanged. Video `Row` values carry `Image`; JSON columns carry `Object`.
+Other scalar and array codecs remain unimplemented; no legacy V1 path is retained.
 `read_range` yields individual stored samples, not synchronized rows or a
 resampled time grid. Runtime backend choices do not enter persisted metadata.
 Encoder output metadata supplies the decoder description; missing initial

@@ -1,9 +1,9 @@
-#include "../tests/codec_collector.hpp"
-#include "../tests/test_image.hpp"
-#include "../tests/dataset_fixture.hpp"
+#include "../tests/support/codec_collector.hpp"
+#include "../tests/support/dataset_fixture.hpp"
+#include "../tests/support/test_executor.hpp"
+#include "../tests/support/test_image.hpp"
 #include "mpds/codecs/gstreamer.hpp"
 #include "mpds/dataset.hpp"
-#include "test_executor.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -61,11 +61,19 @@ mpds::Bytes frame(std::size_t n) {
 
 std::shared_ptr<mpds::test::CodecCollector> encoder(int bframes) {
     mpds::test::Pipeline config{
-        {"video/x-raw", {{"format", "RGB"}}, {{"width", 64}, {"height", 64}}, std::pair{25, 1}},
-        {{"x264enc", {{"bframes", bframes}, {"key-int-max", 12}, {"speed-preset", 1}}},
-         {"h264parse", {}}},
-        mpds::av::detail::GStreamerCaps{"video/x-h264",
-                                        {{"stream-format", "avc"}, {"alignment", "au"}}}};
+        mpds::av::detail::GStreamerCaps{
+            .media_type = "video/x-raw",
+            .strings = {{"format", "RGB"}},
+            .integers = {{"width", 64}, {"height", 64}},
+            .framerate = std::pair{25, 1},
+        },
+        {mpds::av::detail::GStreamerElement{
+             .factory = "x264enc",
+             .properties = {{"bframes", bframes}, {"key-int-max", 12}, {"speed-preset", 1}}},
+         mpds::av::detail::GStreamerElement{.factory = "h264parse"}},
+        mpds::av::detail::GStreamerCaps{
+            .media_type = "video/x-h264",
+            .strings = {{"stream-format", "avc"}, {"alignment", "au"}}}};
     return std::shared_ptr<mpds::test::CodecCollector>(
         mpds::test::make_gstreamer_codec(std::move(config)));
 }
@@ -73,10 +81,13 @@ std::shared_ptr<mpds::test::CodecCollector> encoder(int bframes) {
 std::shared_ptr<mpds::test::CodecCollector> decoder() {
     // Profiled MP4 AVC access units are already decoder-ready, and avdec_h264
     // emits I420 for this fixture. Enforce output caps without conversion.
-    mpds::test::Pipeline config{
-        {"video/x-h264", {{"stream-format", "avc"}, {"alignment", "au"}}},
-        {{"avdec_h264", {}}},
-        mpds::av::detail::GStreamerCaps{"video/x-raw", {{"format", "I420"}}}};
+    mpds::test::Pipeline config{mpds::av::detail::GStreamerCaps{
+                                    .media_type = "video/x-h264",
+                                    .strings = {{"stream-format", "avc"}, {"alignment", "au"}},
+                                },
+                                {mpds::av::detail::GStreamerElement{.factory = "avdec_h264"}},
+                                mpds::av::detail::GStreamerCaps{.media_type = "video/x-raw",
+                                                                .strings = {{"format", "I420"}}}};
     // Default to one worker for thread-matched cross-library comparisons.
     // Zero requests FFmpeg's automatic count; override for a separate
     // within-MPDS throughput study on a given CPU.
@@ -87,7 +98,7 @@ std::shared_ptr<mpds::test::CodecCollector> decoder() {
 }
 
 void verify_video_frame(const mpds::Row& row, unsigned expected_width, unsigned expected_height) {
-    const auto& image = row.at("video");
+    const auto& image = std::get<std::shared_ptr<const mpds::Image>>(row.at("video"));
     const auto bytes = mpds::test::image_bytes(image);
     if (image->width() != expected_width || image->height() != expected_height ||
         bytes.size() != static_cast<std::size_t>(expected_width) * expected_height * 3)
@@ -118,9 +129,13 @@ void measure_video(std::vector<Measurement>& metrics, bool smoke) {
                                           test_schedule(),
                                           [bframes](std::string_view) { return encoder(bframes); });
         writer
-            .set_spec(mpds::DatasetSpec{.columns = {{"video",
-                                                     mpds::ImageSpec{std::vector<std::size_t>{height, width, 3}, mpds::PixelFormat::RGB}}}},
-                      mpds::CreateOptions{.columns = {{"video", {.timescale = 30000}}}})
+            .set_spec(
+                mpds::DatasetSpec{
+                    .columns = {{"video",
+                                 mpds::ImageSpec{.shape =
+                                                     std::vector<std::size_t>{height, width, 3},
+                                                 .pixel_format = mpds::PixelFormat::RGB}}}},
+                mpds::CreateOptions{.columns = {{"video", {.timescale = 30000}}}})
             .get();
         const auto elapsed = elapsed_ns_per_frame(frames, [&] {
             for (std::size_t i = 0; i < frames; ++i)
@@ -131,7 +146,7 @@ void measure_video(std::vector<Measurement>& metrics, bool smoke) {
             writer.close().get();
         });
         auto reopened = std::make_shared<mpds::av::MP4Container>(file);
-        if (reopened->count(0) != frames)
+        if (reopened->count_samples(0) != frames)
             throw std::runtime_error("video encoding lost MP4 samples");
         const auto* export_dir = std::getenv("MPDS_BENCH_EXPORT_DIR");
         if (export_dir) {
@@ -144,8 +159,11 @@ void measure_video(std::vector<Measurement>& metrics, bool smoke) {
             if (!output)
                 throw std::runtime_error("could not export TorchCodec comparison fixture");
         }
-        metrics.push_back(
-            {"video_write_encode_bframes" + std::to_string(bframes), elapsed, frames});
+        metrics.push_back({
+            .name = "video_write_encode_bframes" + std::to_string(bframes),
+            .ns_per_op = elapsed,
+            .operations = frames,
+        });
         // Decode the exact MP4 just written. An encoder that shifts the
         // submitted presentation clock must fail this workload, even if all
         // samples exist in the container.
@@ -165,12 +183,21 @@ void measure_video(std::vector<Measurement>& metrics, bool smoke) {
                         reader.read(Timestamp(static_cast<std::int64_t>(i), fps)).get(), i);
             });
             const auto elapsed_read = (first_read + steady_read * (frames - 1)) / frames;
-            metrics.push_back({"video_read_decode_encoded_bframes" + std::to_string(bframes),
-                               elapsed_read, frames});
-            metrics.push_back(
-                {"video_read_first_encoded_bframes" + std::to_string(bframes), first_read, 1});
-            metrics.push_back({"video_read_steady_encoded_bframes" + std::to_string(bframes),
-                               steady_read, frames - 1});
+            metrics.push_back({
+                .name = "video_read_decode_encoded_bframes" + std::to_string(bframes),
+                .ns_per_op = elapsed_read,
+                .operations = frames,
+            });
+            metrics.push_back({
+                .name = "video_read_first_encoded_bframes" + std::to_string(bframes),
+                .ns_per_op = first_read,
+                .operations = 1,
+            });
+            metrics.push_back({
+                .name = "video_read_steady_encoded_bframes" + std::to_string(bframes),
+                .ns_per_op = steady_read,
+                .operations = frames - 1,
+            });
             reader.close().get();
         }
         {
@@ -224,8 +251,11 @@ void measure_video(std::vector<Measurement>& metrics, bool smoke) {
                     verify_video_frame(row, i);
                 }
             });
-            metrics.push_back({"video_read_seek_encoded_bframes" + std::to_string(bframes),
-                               elapsed_seek, queries});
+            metrics.push_back({
+                .name = "video_read_seek_encoded_bframes" + std::to_string(bframes),
+                .ns_per_op = elapsed_seek,
+                .operations = queries,
+            });
             reader.close().get();
             // The Dataset batch API sorts timestamps, reuses decoder state,
             // and restores the caller's order. Keep the same random indices.
@@ -244,8 +274,11 @@ void measure_video(std::vector<Measurement>& metrics, bool smoke) {
                 for (std::size_t i = 0; i < rows.size(); ++i)
                     verify_video_frame(rows[i], indices[i]);
             });
-            metrics.push_back({"video_read_batch_encoded_bframes" + std::to_string(bframes),
-                               elapsed_batch, queries});
+            metrics.push_back({
+                .name = "video_read_batch_encoded_bframes" + std::to_string(bframes),
+                .ns_per_op = elapsed_batch,
+                .operations = queries,
+            });
             batch_reader.close().get();
         }
     }
@@ -260,7 +293,7 @@ void measure_video(std::vector<Measurement>& metrics, bool smoke) {
     source->write_at(0, contents);
     auto storage = std::make_shared<mpds::av::MP4Container>(source);
     const auto timestamps = storage->presentation_times(1);
-    const auto track = storage->tracks().at(1);
+    const auto video_format = std::get<mpds::codecs::VideoConfig>(*storage->read(1, 0).config);
     if (timestamps.empty())
         throw std::runtime_error("H264 fixture has no samples");
     {
@@ -270,11 +303,14 @@ void measure_video(std::vector<Measurement>& metrics, bool smoke) {
         const auto elapsed = elapsed_ns_per_frame(timestamps.size(), [&] {
             for (auto t : timestamps) {
                 const auto row = reader.read(t).get();
-                verify_video_frame(row, track.descriptions.at(0).width,
-                                   track.descriptions.at(0).height);
+                verify_video_frame(row, video_format.width, video_format.height);
             }
         });
-        metrics.push_back({"video_read_decode_sequential", elapsed, timestamps.size()});
+        metrics.push_back({
+            .name = "video_read_decode_sequential",
+            .ns_per_op = elapsed,
+            .operations = timestamps.size(),
+        });
         reader.close().get();
     }
     {
@@ -288,11 +324,14 @@ void measure_video(std::vector<Measurement>& metrics, bool smoke) {
         const auto elapsed = elapsed_ns_per_frame(queries, [&] {
             for (std::size_t i = 0; i < queries; ++i) {
                 const auto row = reader.read(timestamps[draw(rng)]).get();
-                verify_video_frame(row, track.descriptions.at(0).width,
-                                   track.descriptions.at(0).height);
+                verify_video_frame(row, video_format.width, video_format.height);
             }
         });
-        metrics.push_back({"video_read_decode_random_seek", elapsed, queries});
+        metrics.push_back({
+            .name = "video_read_decode_random_seek",
+            .ns_per_op = elapsed,
+            .operations = queries,
+        });
         reader.close().get();
     }
 }

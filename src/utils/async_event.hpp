@@ -44,13 +44,18 @@ class AsyncEvent : public std::enable_shared_from_this<AsyncEvent> {
         template <class P> bool await_suspend(std::coroutine_handle<P> h) {
             if (!schedule)
                 throw std::invalid_argument("codec notification requires a serial executor");
-            auto state = std::make_shared<detail::Continuation>(
-                detail::Continuation{h.promise().execution_gate(), h});
+            auto state = std::make_shared<detail::Continuation>(detail::Continuation{
+                .gate = h.promise().execution_gate(),
+                .coroutine = h,
+            });
             std::lock_guard lock(event->mutex_);
             if (event->version_ != observed)
                 return false;
             pending = std::move(state);
-            event->waiters_.push_back({pending, schedule});
+            event->waiters_.push_back({
+                .continuation = pending,
+                .schedule = schedule,
+            });
             return true;
         }
 

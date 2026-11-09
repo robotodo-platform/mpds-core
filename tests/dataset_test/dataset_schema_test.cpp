@@ -1,0 +1,227 @@
+#include "../support/dataset_test_support.hpp"
+#include "mpds/container/mp4.hpp"
+
+#include <cassert>
+#include <cmath>
+#include <stdexcept>
+#include <string>
+
+using namespace mpds;
+using namespace mpds::test;
+
+namespace {
+template <class F> void rejects(F&& fn) {
+    bool rejected = false;
+    try {
+        fn();
+    } catch (const std::exception&) {
+        rejected = true;
+    }
+    assert(rejected);
+}
+
+void check_pixel(const mpds::DatasetValue& image, std::uint8_t expected) {
+    assert(std::abs(int(pixel(image)) - int(expected)) <= 3);
+}
+} // namespace
+
+int main() {
+    // Declaration order is deliberately different from first-use track order.
+    auto spec = video_schema({"second", "first"});
+    spec.index = DataType::Fraction;
+    auto file = std::make_shared<utils::MemoryFile>();
+    auto options = video_create_options();
+    {
+        options.spec = spec;
+        auto writer = create_dataset(file, options);
+        assert(writer->spec().columns == spec.columns);
+        rejects([&] { writer->write(Timestamp(1, 25), {{"absent", video_frame(9)}}).get(); });
+        writer->write(Timestamp(0, 25), {{"first", video_frame(16)}}).get();
+        // Track clocks are fixed at creation, independently of first-write order.
+        writer->write(Timestamp(1, 25), {{"first", video_frame(48)}}).get();
+        rejects([&] { writer->write(Timestamp(1, 24), {{"first", video_frame(9)}}).get(); });
+        writer->write(Timestamp(2, 25), {{"first", video_frame(80)}, {"second", video_frame(112)}})
+            .get();
+        writer->close().get();
+    }
+    {
+        av::MP4Container container(file);
+        assert(container.tracks().size() == 2);
+        assert(container.find_track_by_title("first") == 1);
+        assert(container.find_track_by_title("second") == 0);
+        assert(container.tracks()[0].timescale == av::MP4Container::DefaultTimescale);
+        assert(container.tracks()[1].timescale == av::MP4Container::DefaultTimescale);
+        assert(container.metadata("mpds_metadata") == spec.serialize());
+    }
+    {
+        auto reader = open_dataset(file);
+        assert(reader->spec().serialize() == spec.serialize());
+        check_pixel(reader->read(Timestamp(0, 25)).get().at("first"), 16);
+        check_pixel(reader->read(Timestamp(1, 25)).get().at("first"), 48);
+        check_pixel(reader->read(Timestamp(2, 25)).get().at("first"), 80);
+        check_pixel(reader->read(Timestamp(2, 25)).get().at("second"), 112);
+        assert(reader->read(Timestamp(1, 25)).get().count("second") == 0);
+        reader->close().get();
+    }
+    {
+        auto one = std::make_shared<utils::MemoryFile>();
+        auto writer = create_dataset(one, {.spec = video_schema({"only"})});
+        // The default clock rejects an unrepresentable timestamp before writing.
+        rejects([&] { writer->write(Timestamp(1, 24), {{"only", video_frame(8)}}).get(); });
+        writer->write(Timestamp(0, 25), {{"only", video_frame(64)}}).get();
+        writer->close().get();
+        av::MP4Container container(one);
+        assert(container.tracks()[0].timescale == av::MP4Container::DefaultTimescale);
+        auto reader = open_dataset(one);
+        check_pixel(reader->read(Timestamp(0, 25)).get().at("only"), 64);
+        reader->close().get();
+    }
+    // Each combination of optional fields must work end-to-end. Omitted
+    // fields remain absent in metadata and decoder output is backend-selected.
+    for (const auto& [name, constraint] : std::vector<std::pair<std::string, ImageSpec>>{
+             {"unspecified", ImageSpec{}},
+             {"shape_only", ImageSpec{.shape = std::vector<std::size_t>{64, 64, 3}}},
+             {"spatial_only", ImageSpec{.shape = std::vector<std::size_t>{64, 64}}},
+             {"format_only", ImageSpec{.pixel_format = PixelFormat::L}},
+             {"both", video_image_spec()},
+         }) {
+        const auto rgb = name == "shape_only";
+        auto make_image = [rgb](std::uint8_t value) -> std::shared_ptr<const Image> {
+            if (!rgb)
+                return video_frame(value);
+            return std::make_shared<TensorImage>(64, 64, PixelFormat::RGB,
+                                                 Buffer::from_vector(Bytes(64 * 64 * 3, value)));
+        };
+        auto storage = std::make_shared<utils::MemoryFile>();
+        DatasetSpec schema{.columns = {{"camera", constraint}}};
+        {
+            auto writer = create_dataset(storage, {.spec = schema});
+            assert(writer->spec().columns == schema.columns);
+            if (name == "shape_only")
+                rejects(
+                    [&] { writer->write(Timestamp(0, 25), {{"camera", video_frame(20)}}).get(); });
+            if (constraint.pixel_format && *constraint.pixel_format == PixelFormat::L)
+                rejects([&] {
+                    writer
+                        ->write(
+                            Timestamp(0, 25),
+                            {{"camera", std::shared_ptr<const Image>(std::make_shared<TensorImage>(
+                                            64, 64, PixelFormat::RGB,
+                                            Buffer::from_vector(Bytes(64 * 64 * 3, 33))))}})
+                        .get();
+                });
+            writer->write(Timestamp(0, 25), {{"camera", make_image(48)}}).get();
+            writer->write(Timestamp(1, 25), {{"camera", make_image(80)}}).get();
+            writer->close().get();
+        }
+        av::MP4Container container(storage);
+        assert(container.metadata("mpds_metadata") == schema.serialize());
+        auto reader = open_dataset(storage);
+        assert(reader->spec().columns == schema.columns);
+        const auto decoded = reader->read(Timestamp(1, 25)).get().at("camera");
+        const auto& image = std::get<std::shared_ptr<const Image>>(decoded);
+        assert(image && image->width() == 64 && image->height() == 64);
+        assert(image->pixel_format() ==
+               (constraint.pixel_format ? *constraint.pixel_format : PixelFormat::RGB));
+        assert(std::abs(int(pixel(decoded)) - 80) <= 12);
+        reader->close().get();
+    }
+    // Planar formats must survive the actual Dataset -> codec -> MP4 path.
+#if defined(MPDS_TEST_GSTREAMER_IMAGE)
+    for (const auto format : {PixelFormat::YUV420P, PixelFormat::NV12}) {
+        constexpr std::uint32_t width = 64, height = 64;
+        auto planar = [=](std::uint8_t value) -> std::shared_ptr<const Image> {
+            Bytes pixels(width * height * 3 / 2, 128);
+            std::fill_n(pixels.begin(), width * height, value);
+            return native_planar_image(width, height, format, std::move(pixels));
+        };
+        auto storage = std::make_shared<utils::MemoryFile>();
+        DatasetSpec schema{
+            .columns = {{"camera", ImageSpec{.shape = std::vector<std::size_t>{height, width},
+                                             .pixel_format = format}}}};
+        {
+            auto writer = create_dataset(storage, {.spec = schema});
+            for (int i = 0; i < 4; ++i)
+                writer->write(Timestamp(i, 25), {{"camera", planar(40 + 20 * i)}}).get();
+            writer->close().get();
+        }
+        auto reader = open_dataset(storage);
+        assert(reader->spec().columns == schema.columns);
+        for (int i = 0; i < 4; ++i) {
+            const auto frame = reader->read(Timestamp(i, 25)).get().at("camera");
+            const auto& image = std::get<std::shared_ptr<const Image>>(frame);
+            assert(image && image->pixel_format() == format);
+            assert(image->width() == width && image->height() == height);
+            const auto pixels = image_bytes(frame);
+            assert(pixels.size() == width * height * 3 / 2);
+            assert(std::abs(int(pixels.front()) - (40 + 20 * i)) <= 12);
+        }
+        reader->close().get();
+    }
+#endif
+    {
+        auto file = std::make_shared<utils::MemoryFile>();
+        auto options = video_create_options();
+        options.columns["a"].timescale = 30000;
+        options.spec = video_schema({"a"});
+        auto writer = create_dataset(file, std::move(options));
+        writer->write(Timestamp(1, 25), {{"a", video_frame(96)}}).get();
+        writer->close().get();
+        av::MP4Container container(file);
+        assert(container.tracks()[0].timescale == 30000);
+    }
+
+    // Schema serialization remains general; Dataset I/O deliberately accepts video only.
+    rejects([&] {
+        Dataset::create(std::make_shared<utils::MemoryFile>(),
+                        {.spec = DatasetSpec{.columns = {{"scalar", DataType::Float32}}}})
+            .get();
+    });
+    rejects([&] {
+        Dataset::create(
+            std::make_shared<utils::MemoryFile>(),
+            {.spec = DatasetSpec{.columns = {{"array", ArraySpec{.shape = {3},
+                                                                 .dtype = DataType::Float32}}}}})
+            .get();
+    });
+    rejects([&] {
+        Dataset::create(std::make_shared<utils::MemoryFile>(),
+                        {.spec = DatasetSpec{.columns = {{"bytes", DataType::Bytes}}}})
+            .get();
+    });
+    rejects([&] {
+        auto invalid = video_create_options();
+        invalid.columns["missing"].timescale = 1000;
+        invalid.spec = video_schema({"a"});
+        Dataset::create(std::make_shared<utils::MemoryFile>(), std::move(invalid)).get();
+    });
+
+    {
+        auto legacy = std::make_shared<utils::MemoryFile>();
+        {
+            av::MP4Container writer(legacy, av::MP4Container::Mode::Write);
+            const auto track = writer.add_track({
+                .title = "legacy",
+                .kind = av::TrackKind::Data,
+                .timescale = 1000,
+            });
+            writer.write(track, {
+                                    .config =
+                                        codecs::DataConfig{
+                                            .codec_uri = "urn:ietf:rfc:8259",
+                                        },
+                                    .packet =
+                                        Packet{
+                                            .data = Bytes{1},
+                                            .timestamp = Timestamp(0, 1),
+                                        },
+                                });
+            writer.set_metadata(
+                "mpds_metadata",
+                R"({"version":"1.1.0","features":{"legacy":{"type":"application/octet-stream","index":0,"time_base":"1/1000"}}})");
+            writer.finalize();
+        }
+        // V1 files are not auto-detected or migrated by the V2 Dataset path.
+        rejects([&] { Dataset::open(legacy).get(); });
+    }
+}
