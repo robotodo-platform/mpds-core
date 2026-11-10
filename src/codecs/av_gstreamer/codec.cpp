@@ -3,6 +3,7 @@
 #include "image.hpp"
 #include "mpds/codecs/av_codec.hpp"
 #include "mpds/codecs/gstreamer.hpp"
+#include "mpds/errors.hpp"
 #include "pipeline.hpp"
 #include <gst/app/gstappsink.h>
 #include <gst/gst.h>
@@ -110,7 +111,7 @@ Tensor GStreamerImage::tensor() const {
     }
 #else
     if (cuda)
-        throw std::logic_error("GStreamer CUDA memory support was not built");
+        throw UnsupportedError("GStreamer CUDA memory support was not built");
 #endif
     if (!gst_video_frame_map(&owner->frame, &info_, gst_sample_get_buffer(sample_.get()),
                              static_cast<GstMapFlags>(GST_MAP_READ
@@ -494,7 +495,7 @@ GstBuffer* wrap_image(const mpds::Image& image, [[maybe_unused]] CudaInput* cuda
         }
         return buffer;
 #else
-        throw std::logic_error("GStreamer CUDA memory support was not built");
+        throw UnsupportedError("GStreamer CUDA memory support was not built");
 #endif
     }
     auto* owner = new std::shared_ptr<const void>(pixels.owner());
@@ -937,7 +938,7 @@ template <bool Encoding> class Pipeline {
                 gst_element_set_context(pipeline, context);
                 gst_context_unref(context);
 #else
-                throw std::runtime_error("GStreamer CUDA context support not built");
+                throw UnsupportedError("GStreamer CUDA context support not built");
 #endif
             }
             if (gst_element_set_state(pipeline, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE)
@@ -2229,7 +2230,7 @@ std::string hardware_plugin(std::string_view media, bool encoder) {
     for (const auto plugin : candidates)
         if (plugin_available(plugin))
             return std::string(plugin);
-    throw std::runtime_error(std::string("no NVIDIA hardware ") +
+    throw UnsupportedError(std::string("no NVIDIA hardware ") +
                              (encoder ? "encoder" : "decoder") + " available for media: " +
                              std::string(media));
 }
@@ -2593,7 +2594,7 @@ std::shared_ptr<GStreamerCudaContext> make_gstreamer_cuda_context(unsigned int d
     return std::make_shared<GStreamerCudaContext>(device_id);
 #else
     (void)device_id;
-    throw std::runtime_error("GStreamer CUDA context support not built");
+    throw UnsupportedError("GStreamer CUDA context support not built");
 #endif
 }
 

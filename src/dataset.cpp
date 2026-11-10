@@ -1,4 +1,5 @@
 #include "mpds/dataset.hpp"
+#include "mpds/errors.hpp"
 #include "container/mp4_track_decoder.hpp"
 #include "container/mp4_track_encoder.hpp"
 #include "mpds/container/mp4.hpp"
@@ -35,7 +36,7 @@ std::string default_codec(const DType& spec) {
 #elif defined(MPDS_WITH_GSTREAMER)
                 return "gstreamer:";
 #else
-                throw std::runtime_error("mpds-core was built without a video codec backend");
+                throw UnsupportedError("mpds-core was built without a video codec backend");
 #endif
             } else if constexpr (std::is_same_v<T, DataType>) {
                 if (dtype == DataType::Object)
@@ -60,7 +61,7 @@ codecs::Encoder make_encoder(ColumnCreateOptions options, utils::Schedule execut
         return av::make_gstreamer_encoder(std::string_view(options.encoder).substr(prefix.size()),
                                           std::move(options.encoder_options), std::move(executor));
 #else
-        throw std::runtime_error("GStreamer is unavailable");
+        throw UnsupportedError("GStreamer is unavailable");
 #endif
     }
     constexpr std::string_view web_prefix = "webcodecs:";
@@ -70,7 +71,7 @@ codecs::Encoder make_encoder(ColumnCreateOptions options, utils::Schedule execut
             std::string_view(options.encoder).substr(web_prefix.size()), std::move(executor),
             std::move(options.encoder_options));
 #else
-        throw std::runtime_error("WebCodecs is unavailable");
+        throw UnsupportedError("WebCodecs is unavailable");
 #endif
     }
     throw std::invalid_argument("unknown encoder backend: " + options.encoder);
@@ -87,7 +88,7 @@ codecs::Decoder make_decoder(ColumnOpenOptions options, utils::Schedule executor
         return av::make_gstreamer_decoder(std::string_view(options.decoder).substr(prefix.size()),
                                           std::move(options.decoder_options), std::move(executor));
 #else
-        throw std::runtime_error("GStreamer is unavailable");
+        throw UnsupportedError("GStreamer is unavailable");
 #endif
     }
     constexpr std::string_view web_prefix = "webcodecs:";
@@ -97,7 +98,7 @@ codecs::Decoder make_decoder(ColumnOpenOptions options, utils::Schedule executor
             std::string_view(options.decoder).substr(web_prefix.size()), std::move(executor),
             std::move(options.decoder_options));
 #else
-        throw std::runtime_error("WebCodecs is unavailable");
+        throw UnsupportedError("WebCodecs is unavailable");
 #endif
     }
     throw std::invalid_argument("unknown decoder backend: " + options.decoder);

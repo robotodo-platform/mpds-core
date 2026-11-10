@@ -103,8 +103,9 @@ replace the latest audit snapshot rather than accumulating a diary.
   retains no execution runtime pair; do not split it into transport/factory/session
   helper files. Bitstream conversions live with MP4; CPU image-layout helpers
   live with Image. GPAC internals stay directly in `mp4.cpp`. No Dataset
-  test-access production layer. Browser fixtures and runner live under
-  `tests/codecs_test/av_webcodecs/`.
+  test-access production layer. Browser C++ fixtures live under
+  `tests/test_codecs/test_av_webcodecs/`; their browser transport runner
+  lives under `scripts/`.
 - **Samples:** Keep small C++/Python demos and notebooks under the local
   gitignored `workspaces/`; they must not be CMake dependencies. Keep
   regression tests under `tests/`, independent of workspace files. Avoid
@@ -210,8 +211,8 @@ unchanged.
 **Confirmed simplification:** `PixelFormat` is the only image format enum;
 `RGB`/`L` are aliases. `ImageSpec::shape` and `pixel_format` are
 independently optional. `VideoFrame` is an aggregate containing a
-`shared_ptr<const BaseImage>`; Dataset uses one V2 video-only create/open
-path. The generic codec factories construct existing encoder/decoder
+`shared_ptr<const BaseImage>`; Dataset uses one V2 create/open path for
+Image and JSON Object columns. The generic codec factories construct existing
 interfaces without a forwarding hierarchy or V1 compatibility path. Native
 GStreamer and WebCodecs retain separate backend-owned lifecycles. The
 private GStreamer pipeline factory is used by codec integration tests and

@@ -19,8 +19,9 @@ class AsyncEvent;
 
 namespace mpds::av {
 
-// Container-bound decoder. Video reads reuse independent decoder progress
-// across overlapping requests; data codecs read encoded samples directly.
+// Container-bound decoder. The MP4 track kind selects and validates the codec
+// path. Video reads reuse independent decoder contexts; data reads reuse one
+// serialized data decoder per track.
 class MP4TrackDecoder final {
   public:
     MP4TrackDecoder(MP4Container& container, TrackIndex track_index,
@@ -54,10 +55,12 @@ class MP4TrackDecoder final {
     MP4Container& container_;
     TrackIndex track_index_;
     std::function<codecs::Decoder()> make_decoder_;
-    MP4Container::TrackKind kind_;
+    const MP4Container::TrackKind kind_;
+    std::unique_ptr<codecs::DataDecoder> data_decoder_;
     utils::Schedule executor_;
 
     mutable std::mutex mutex_;
+    std::mutex data_mutex_;
     std::vector<std::unique_ptr<Context>> contexts_;
     std::vector<Context*> available_;
     std::size_t creating_ = 0;

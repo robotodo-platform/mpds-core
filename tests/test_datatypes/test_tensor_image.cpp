@@ -22,7 +22,7 @@ template <class F> void rejects(F&& f) {
 }
 } // namespace
 
-int main() {
+void test_main(int, char**) {
     const DLDataType u8{kDLUInt, 8, 1};
     auto pixels =
         Buffer::from_vector({1, 2, 3, 4, 5, 6, 0xee, 0xee, 7, 8, 9, 10, 11, 12, 0xee, 0xee});

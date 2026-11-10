@@ -25,7 +25,7 @@ void check_pixel(const mpds::DatasetValue& image, std::uint8_t expected) {
 }
 } // namespace
 
-int main() {
+void test_main(int, char**) {
     // Declaration order is deliberately different from first-use track order.
     auto spec = video_schema({"second", "first"});
     spec.index = DataType::Fraction;

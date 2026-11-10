@@ -30,7 +30,7 @@ template <class F> void rejects(F&& action) {
 }
 } // namespace
 
-int main() {
+void test_main(int, char**) {
     constexpr std::size_t frame_count = 24;
     TestExecutor executor;
     auto file = std::make_shared<utils::MemoryFile>();

@@ -1,29 +1,36 @@
-# Tests
+# C++ source tests
 
-Test directories mirror the owning component under `src/` and use the
-`_test` suffix, including `dataset_test/` and `spec_test/` for top-level
-source files. Test source files also use the `_test` suffix. Tests spanning
-several components live with the component whose contract they verify.
+`tests/` mirrors `src/` using `test_<component>/` directories and
+`test_<name>.cpp` files (including nested `test_<backend>/` directories).
+Only C++ test sources follow this discovery convention. Binding tests remain
+under their respective `bindings/` directories.
 
-- `codecs_test/`: native GStreamer, browser WebCodecs, and common codec tests
-- `container_test/`: MP4 tracks, I/O and interoperability
-- `datatypes_test/`, `utils_test/`: focused component tests
-- `dataset_test/`, `spec_test/`: top-level Dataset and schema tests
-- `bindings/python/tests/` (outside this directory): Python binding tests
-- `support/`: shared test-only helpers (not production abstractions)
-- `fixtures/`: reusable input data
+CMake discovers all `test_*/test_*.cpp` files recursively using
+`GLOB_RECURSE CONFIGURE_DEPENDS`. Adding/removing a standalone test file
+requires **no CMake edit**. Each file defines `void test_main(int, char**)`
+and becomes one CTest executable. A shared `support/main.cpp` entry point
+converts only `mpds::UnsupportedError` to skip exit code 77; CTest uses
+`SKIP_RETURN_CODE 77`. Other exceptions and assertion failures still fail.
+CTest enumerates the executables automatically, not individual assertions.
 
-CTest executable names are stable despite source-file moves. CTest labels
-classify execution environments rather than introducing separate test trees:
+- `support/`: reusable C++ test-only helpers; not standalone tests.
+- `fixtures/`: reusable data for tests, such as MP4 and MessagePack files.
+- `scripts/` (project root): FFprobe and browser transport helpers, not
+  independently discovered C++ tests.
+- `test_codecs/test_av_webcodecs/`: C++ fixtures built for Emscripten when
+  `MPDS_BUILD_WEB_TEST_FIXTURES` is enabled.
+- `test_codecs/test_av_gstreamer/`: GStreamer-specific C++ tests; hardware
+  modes are gated by backend capabilities and opt-in hardware options.
+
+Run registered native tests:
 
 ```sh
-ctest --test-dir build -L unit --output-on-failure
-ctest --test-dir build -L integration --output-on-failure
-ctest --test-dir build -L hardware --output-on-failure
-ctest --test-dir build -L browser --output-on-failure
+ctest --test-dir build/pixi --output-on-failure
+ctest --test-dir build/pixi -L unit --output-on-failure
+ctest --test-dir build/pixi -L integration --output-on-failure
+ctest --test-dir build/pixi -L hardware --output-on-failure
 ```
 
-Platform-specific tests are registered only when their CMake dependencies
-and options are enabled; an empty label selection does not validate that
-platform. GStreamer codec tests still use one executable with explicit
-hardware subcommands where a separate binary would duplicate fixtures.
+The CMake Tools extension exposes these CTest entries in VS Code's
+Testing panel. Test programs use standard assertions, and CMake explicitly
+keeps assertions enabled even for Release test builds.

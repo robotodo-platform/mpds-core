@@ -17,7 +17,7 @@ const codecFile = process.env.MPDS_WASM_BROWSER_MODULE;
 const datasetFile = process.env.MPDS_DATASET_WASM_MODULE;
 if (!codecFile || !datasetFile) throw new Error("C++ Emscripten test fixtures required");
 const files = new Map([
-  ["/webcodecs.mjs", readFileSync(fileURLToPath(new URL("../../../src/codecs/av_webcodecs/webcodecs.mjs", import.meta.url)))],
+  ["/webcodecs.mjs", readFileSync(fileURLToPath(new URL("../src/codecs/av_webcodecs/webcodecs.mjs", import.meta.url)))],
   ["/codec-wasm.mjs", readFileSync(codecFile)],
   ["/codec-wasm.wasm", readFileSync(codecFile.replace(/\.mjs$/, ".wasm"))],
   ["/dataset-wasm.mjs", readFileSync(datasetFile)],

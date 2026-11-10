@@ -98,7 +98,7 @@ utils::Task<void> event_loop_round_trip(utils::Schedule schedule,
 
 } // namespace
 
-int main() {
+void test_main(int, char**) {
     TestExecutor executor;
     const auto schedule = executor.schedule();
     auto file = std::make_shared<utils::MemoryFile>();

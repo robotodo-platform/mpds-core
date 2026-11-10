@@ -11,7 +11,7 @@ static mpds::utils::Fraction N(std::int64_t v) {
     return mpds::utils::Fraction::nanoseconds(v);
 }
 
-int main() {
+void test_main(int, char**) {
     // The data codec contract uses the same encoded packet and optional
     // configuration envelope as video; no encoder implementation is needed.
     static_assert(std::is_same_v<mpds::av::Packet, mpds::Packet>);

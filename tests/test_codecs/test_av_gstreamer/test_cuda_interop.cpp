@@ -100,7 +100,7 @@ void assert_cuda_pixels(const Tensor& tensor, int expected) {
 }
 } // namespace
 
-int main() {
+void test_main(int, char**) {
     cuda_check(cuInit(0));
     auto file = std::make_shared<utils::MemoryFile>();
     CreateOptions create;

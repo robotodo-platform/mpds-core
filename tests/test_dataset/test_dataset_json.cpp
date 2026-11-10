@@ -167,20 +167,34 @@ void verify_encoder_selection() {
 
         OpenOptions explicit_decoder;
         explicit_decoder.columns["video"].decoder = "json";
-        auto reader = test::open_dataset(file, std::move(explicit_decoder));
         try {
-            (void)reader->read(Timestamp{0, 25}).get();
-            assert(false && "a JSON decoder cannot decode video samples");
-        } catch (const std::runtime_error&) {
+            (void)test::open_dataset(file, std::move(explicit_decoder));
+            assert(false && "a JSON decoder cannot be attached to an MP4 video track");
+        } catch (const std::invalid_argument&) {
         }
-        reader->close().get();
+    }
+    {
+        auto file = std::make_shared<utils::MemoryFile>();
+        CreateOptions options;
+        options.spec.columns.emplace_back("annotations", DataType::Object);
+        auto writer = test::create_dataset(file, std::move(options));
+        writer->write(Timestamp{0, 25}, Row{{"annotations", annotation("car", 90)}}).get();
+        writer->close().get();
+
+        OpenOptions explicit_decoder;
+        explicit_decoder.columns["annotations"].decoder = "gstreamer:";
+        try {
+            (void)test::open_dataset(file, std::move(explicit_decoder));
+            assert(false && "a video decoder cannot be attached to an MP4 data track");
+        } catch (const std::invalid_argument&) {
+        }
     }
 #endif
 }
 
 } // namespace
 
-int main() {
+void test_main(int, char**) {
     verify_encoder_selection();
     verify_round_trip(false);
 #ifdef MPDS_TEST_GSTREAMER_IMAGE

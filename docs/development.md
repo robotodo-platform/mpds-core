@@ -115,7 +115,7 @@ bindings are needed for this verification.
 
 ## Concurrent reader validation
 
-`ctest --test-dir build/pixi -R mpds_concurrent_reader_tests --output-on-failure`
+`ctest --test-dir build/pixi -R mpds_test_container_test_concurrent_reader --output-on-failure`
 checks the shareable read index and independent GPAC contexts. To repeat the
 concurrency tests (including a simulated slow offset-addressed source):
 
@@ -130,7 +130,8 @@ and serial executor.
 
 ## Dataset benchmarks
 
-`pixi run test` runs a correctness-only benchmark smoke test.
+`pixi run test` runs the source and binding test suites. Benchmarks are
+built separately with `MPDS_BUILD_BENCHMARKS=ON`.
 For performance, measure the actual **Dataset API** in a separate
 optimized build: video encoding/decoding (B=0/B=2), sequential and
 random seeks, sparse JSON/Tensor columns and mixed tracks. Compare
@@ -181,7 +182,7 @@ On a supported CUDA machine with the CUDA development toolkit and
 
 ```sh
 cmake -S . -B build/pixi -DMPDS_TEST_NVIDIA=ON -DMPDS_WITH_GSTREAMER_CUDA=ON
-cmake --build build/pixi --target mpds_gstreamer_tests
+cmake --build build/pixi --target mpds_test_codecs_test_av_gstreamer_test_codec
 ctest --test-dir build/pixi -R 'mpds_nvidia_.*tests' --output-on-failure
 ```
 

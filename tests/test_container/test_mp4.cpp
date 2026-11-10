@@ -93,7 +93,7 @@ template <class Fn> void rejects(Fn fn) {
 
 } // namespace
 
-int main() {
+void test_main(int, char**) {
     const codecs::CodecConfig first = data_config("urn:example:array:v1", {0, 1, 255});
     const codecs::CodecConfig second = data_config("urn:example:array:v2", {3, 4, 5});
 

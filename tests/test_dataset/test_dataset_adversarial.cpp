@@ -135,7 +135,7 @@ void check_encoded_track(av::MP4Container& mp4, av::TrackIndex track,
 
 } // namespace
 
-int main() {
+void test_main(int, char**) {
     // One canonical adversarial fixture, written using only the public Dataset
     // API. No FFmpeg/FFprobe, external MP4, codec mock or test-only writer path.
     auto file = std::make_shared<utils::MemoryFile>();

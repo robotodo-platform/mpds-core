@@ -34,7 +34,7 @@ void check_pixel(const mpds::DatasetValue& image, std::uint8_t expected) {
 }
 } // namespace
 
-int main() {
+void test_main(int, char**) {
     constexpr Fraction deferred_invalid(1, 0);
     static_assert(noexcept(Fraction(1, 0)));
     rejects([&] { (void)(deferred_invalid == Fraction{}); });

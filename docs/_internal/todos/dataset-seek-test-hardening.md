@@ -3,7 +3,7 @@
 **Status:** Backlog. Not a blocker for the current delivery milestone.
 
 The native Dataset round-trip gate in
-`tests/dataset_test/dataset_adversarial_test.cpp` already exercises
+`tests/test_dataset/test_dataset_adversarial.cpp` already exercises
 two-track B-frame/open-GOP seeking, timestamp preservation, random access,
 frame identity, batch/range reads and reopen behavior. Keep the current
 test focused; do not delay delivery for additional test sophistication.

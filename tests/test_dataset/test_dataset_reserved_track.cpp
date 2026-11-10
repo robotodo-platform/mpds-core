@@ -21,7 +21,7 @@ void check_pixel(const mpds::DatasetValue& image, std::uint8_t expected) {
     assert(std::abs(int(pixel(image)) - int(expected)) <= 4);
 }
 
-int main() {
+void test_main(int, char**) {
     const auto schema = video_schema({"video", "rear"});
     auto options = video_create_options();
     auto file = std::make_shared<utils::MemoryFile>();

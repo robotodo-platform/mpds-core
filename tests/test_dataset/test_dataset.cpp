@@ -26,7 +26,7 @@ void check_pixel(const DatasetValue& image, std::uint8_t expected) {
 }
 } // namespace
 
-int main() {
+void test_main(int, char**) {
     auto file = std::make_shared<utils::MemoryFile>();
     const auto spec = video_schema({"a", "b"});
     auto options = video_create_options();

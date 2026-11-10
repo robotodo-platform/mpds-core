@@ -17,7 +17,7 @@ template <class F> void rejects(F&& fn) {
 }
 } // namespace
 
-int main() {
+void test_main(int, char**) {
     using namespace mpds;
 
     DatasetSpec spec{

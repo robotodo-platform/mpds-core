@@ -2,25 +2,23 @@
 
 **Goal:** Deliver `mpds-core` as the C++ video/MP4 correctness and performance
 engine for `mpds-python`, including native NVIDIA/Jetson and real
-WebAssembly/WebCodecs backends. The current Dataset implementation accepts
-**video columns only**; nonvideo Dataset formats are an active P0 milestone,
-not deferred. The V2 `DatasetSpec` is the sole metadata model. V1 compatibility,
-generic handler registries and custom codec registration remain out of scope.
+WebAssembly/WebCodecs backends. Dataset currently supports video `Image` columns
+and structured JSON `Object` columns; additional scalar, array/tensor and
+structured-data formats remain active P0 work. The V2 `DatasetSpec` is the sole
+metadata model. V1 compatibility, generic handler registries and custom codec
+registration remain out of scope.
 
-**Status — 5 November 2026:** M0 consolidation is active; M3a's minimal
-Python Dataset/Image proof of concept passes a real MP4 round-trip using
-Python `bytes` (no NumPy). On the RTX 4060/x86 host, the current native
-build and **24/24 configured CTest cases pass** with NVIDIA tests enabled, including
-NVENC mixed CPU/CUDA image input, NVDEC Dataset direct/queued roundtrips,
-and NVIDIA Dataset benchmark smoke. The NVDEC caps failure was caused by
-the backend omitting `h264parse` before `nvh264dec`; that path is fixed.
-This is native test evidence, **not** M1/M2 completion or performance parity.
-Earlier targeted async/Fraction/adversarial ASAN passes had leak detection
-disabled. The current codec/Dataset migration still requires real
-Chromium/Firefox verification; a host-only WASM syntax check is not a
-browser test. **Jetson/NVMM validation is deferred by decision**, and prior
-results in [platforms.md](platforms.md) are historical, configuration-specific
-evidence. Performance reports were checkpointed before the Dataset cleanup.
+**Status — 9 November 2026:** M0 API consolidation and the MP4 video/data
+sample contracts are in place. The native x86 build passed **24/24 configured
+CTest cases**, including Python Dataset and JSON Dataset tests; this build does
+not enable NVIDIA hardware tests. M3a's Python binding has Image and JSON Object
+round-trip coverage. This is native test evidence, **not** M1/M2 completion or
+performance parity. Earlier targeted async/Fraction/adversarial ASAN passes had
+leak detection disabled. Real Chromium/Firefox verification remains open; a
+host-only WASM syntax check is not a browser test. **Jetson/NVMM validation is
+deferred by decision**, and prior results in [platforms.md](platforms.md) are
+historical, configuration-specific evidence. Performance reports were
+checkpointed before the Dataset cleanup.
 
 **P1.5 — Image/tensor interoperability:** Replace the bespoke C++
 `Tensor` implementation with a thin DLPack-capable storage/view wrapper for
@@ -29,53 +27,90 @@ both Images and future tensor-valued Dataset columns. `Image::tensor()` returns
 must preserve zero-copy for compatible layouts. CPU/CUDA lifetime and stream
 ownership must be correct. [Architecture and test plan](reports/image-tensor-interop.md).
 
+## Stage 1 — Deliver a usable release
+
+Stage 1 is a **delivery gate**, ordered by dependency rather than by the old
+engineering milestone numbers:
+
+1. **Correctness (M1, with only necessary M0 cleanup).** Complete the supported
+   Dataset write/close/open/read contract, seek/frame identity, error handling,
+   filesystem and empty-writer semantics. Verify native C++ and real-browser
+   WebCodecs paths. Do not expand the format or hardware matrix to declare this
+   gate complete; document precisely what ships and what is unsupported.
+2. **Python and JavaScript bindings (M3).** Ship thin, usable bindings over the
+   same C++ Dataset implementation. Complete the Python facade and implement
+   the JS/WASM facade, with matching supported Image/JSON data semantics,
+   async behavior appropriate to each runtime, and runnable round-trip examples.
+   Do not create an independent Python or JS storage/codec engine.
+3. **Packaging (M6).** Produce reproducible installable native C++ artifacts,
+   Python wheels, and a JS/WASM package; verify fresh installs, runtime
+   dependencies, and end-to-end round-trips from the installed artifacts.
+
+**Stage 1 exit:** A user can install the supported Python and JS packages and
+successfully create, close, reopen, and read a Dataset on their supported
+platform, with known failure cases handled correctly. Passing in-tree tests
+alone does not constitute delivery.
+
+**Stage 2:** Performance-parity tuning (M2), remaining nonvideo formats (M5),
+broader DLPack/CUDA/multi-GPU/Jetson coverage (M0.5), and further backend
+optimization. Address Stage 2 issues during Stage 1 only if they block
+correctness, binding usability, or packaging on a supported platform. Existing
+implemented JSON, concurrency, and interop work is retained; Stage 2 is not a
+reason to remove working features.
+
 ## Milestones
 
 | Priority / milestone | Scope | Exit criterion |
 | --- | --- | --- |
-| **P0 — M0, active** | Consolidate API, implementation and lifetime ownership | One current video Dataset path; simple codec selection; compiler/coroutine safety explained; redundant glue removed; native correctness and targeted sanitizers pass |
-| **M1 — P0** | Verify video/MP4 correctness and persistence | Independent frame/PTS/DTS, seeking, EOS, error and resource-lifetime tests on the supported native/browser/hardware paths; explicitly agreed file/empty-writer policies |
-| **M2 — P0** | Establish Dataset performance parity | Matched PyAV/TorchCodec baselines on x86 and Jetson; identify and address measured overhead without relaxing correctness or adding libavcodec |
-| **M5 — P0, planned** | Add nonvideo Dataset formats | Standard-compliant scalar, array/tensor and structured-data columns through V2 Dataset/MP4, with explicit format contracts and round-trip validation |
-| **M3a — P1, PoC passed** | Python Dataset proof of concept | Runnable Python video create/write/close/open/read round-trip using the C++ Dataset and Image; focused binding test |
-| **M3b — P1** | Integrate the video engine with mpds-python | Thin V2 native binding and Python facade preserve supported video Dataset behavior; demonstrate measured end-to-end benefit |
+| **Stage 1 prerequisite — M0, active** | Consolidate only what delivery needs | One current Dataset path; no redundant codec or storage engines; native correctness tests pass |
+| **Stage 1 / 1 — M1, active** | Correctness and persistence | Native and supported WebCodecs round-trips, seeking, EOS, error handling, and agreed filesystem/empty-writer semantics |
+| **Stage 1 / 2 — M3a, PoC passed** | Python Dataset proof of concept | Runnable Image and JSON Object round-trips through the C++ Dataset |
+| **Stage 1 / 2 — M3b, active** | Deliver mpds-python binding | Usable thin Python API with installed-package round-trips and appropriate runtime/error behavior |
+| **Stage 1 / 2 — M3c, planned** | Deliver mpds-js binding | Usable JS/WASM Dataset API using the same C++ implementation, verified in a real browser |
+| **Stage 1 / 3 — M6, planned** | Packaging and distribution | Installable, reproducible native, Python, and JS/WASM packages with clean-install integration checks |
 | **M4 — P1 — completed 6 November 2026** | Add Dataset concurrency where needed | Overlapping reads on one Dataset, ordered concurrent write submissions, parallel direct encoders; no live read/write of unfinished MP4 |
-| **M6 — P1, planned** | Packaging and distribution | Reproducible native/Python/WASM artifacts, supported runtime dependencies (including Orc-enabled GStreamer), and installation/integration checks |
-| **M0.5 — P1.5, CUDA stream path implemented 7 November 2026** | DLPack Image/tensor interop | CPU/CUDA RGB24 tensors and NVDEC → GPU RGB24; standard Python DLPack stream handshake, native GStreamer CUDA event dependencies, and allocation lifetime validated on RTX 4060; broader backend/framework verification remains |
+| **Stage 2 — M2** | Performance parity and tuning | Matched PyAV/TorchCodec baselines; address measured overhead without relaxing correctness |
+| **Stage 2 — M5, JSON implemented** | Additional nonvideo formats | Standard-compliant scalar, array/tensor and other data columns with round-trip validation |
+| **Stage 2 — M0.5, core implemented** | Broader DLPack/CUDA interop | Extend already implemented CPU/CUDA paths to more devices/frameworks as separately validated |
 
 ### M0 — Current consolidation and API gate
 
 - [x] Remove V1 metadata, `FeatureInfo`, legacy Dataset overloads, user-supplied
-  codec factories and duplicate encoder/decoder paths. Keep Dataset video-only.
+  codec factories and duplicate encoder/decoder paths. Keep one Dataset path
+  supporting video `Image` and JSON `Object` columns; additional value types
+  remain separate P0 work.
 - [x] Consolidate `Dataset::create(path/FileIO, CreateOptions)` and
   `Dataset::open(path/FileIO, OpenOptions)`. Both option structs remain C++20
   aggregates, with runtime backend choices excluded from persisted metadata.
-- [x] Keep one `VideoEncoder`/`VideoDecoder` backend lifecycle each. Select
-  codecs with Dataset-local `make_encoder()`/`make_decoder()`, removing the
-  redundant `av_codec.cpp` selector implementation. Resolve schema defaults
-  before factory invocation; support only `json`, `gstreamer:<plugin>`, and
-  `webcodecs:<codec>`. Factories do not accept `DType`.
-  Backend factories only construct: remove `codec_family()`, hardcoded codec
-  hints, unqualified codec aliases and redundant resolver tables. Backends
-  own defaults and negotiation; `VideoSample::config` supplies MP4 identity.
+- [x] Keep one `VideoEncoder`/`VideoDecoder` backend lifecycle each and the
+  direct typed `DataEncoder`/`DataDecoder` interfaces. Select codecs with
+  Dataset-local `make_encoder()`/`make_decoder()`, removing the redundant
+  `av_codec.cpp` selector implementation. Resolve schema defaults before
+  factory invocation; support only `json`, `gstreamer:<plugin>`, and
+  `webcodecs:<codec>`. Factories do not accept `DType`. Backend factories only
+  construct; remove `codec_family()`, hardcoded codec hints, unqualified codec
+  aliases and redundant resolver tables. Backends own defaults and negotiation;
+  `EncodedSample::config` supplies MP4 codec identity.
 - [x] Remove redundant `Dataset::open_impl`/shared-options allocation.
 - [x] **Dataset ownership cleanup (5 November 2026):** Create MP4 tracks eagerly;
   use a container-managed 1,000,000-tick default with optional per-column
   override and exact timestamp validation. Remove inferred track clocks,
   `pending_zero`, `Dataset::Impl`, the duplicated ordered-column list, and
   `read_impl(..., nested)`. Put presentation-index searches and decode-start
-  selection in MP4Container; keep decoder progression, reordered output and
-  cancellation in one private per-track `MP4VideoTrackReader`
-  (`src/container/mp4_video_track_reader.*`). Extract per-track encoder configuration,
-  timestamp ordering, sample draining and flush into `MP4VideoTrackWriter`
-  (`src/container/mp4_video_track_writer.*`); remove Dataset's duplicate encoder,
+  selection in MP4Container; keep decoder progression, reordered video output
+  and cancellation in `MP4TrackDecoder` (`src/container/mp4_track_decoder.*`).
+  The same per-track reader dispatches JSON data decoding without a parallel
+  reader hierarchy. Extract per-track encoder configuration, timestamp
+  ordering, sample draining and flush into `MP4TrackEncoder`
+  (`src/container/mp4_track_encoder.*`); remove Dataset's duplicate encoder,
   encoder-options and last-written maps. Keep MP4Container responsible for
-  sample persistence and indexing. No generic A/V/data reader framework is warranted
-  while Dataset only supports video. Image validation stays in `dataset.cpp`,
-  without a separate forwarding header. Dataset owns only schema,
-  columns, row assembly, writer validation and lifecycle. Retain the operation
-  guard and writer-failure state: coroutines can suspend, and a partially failed
-  writer cannot safely finalize. Native CTest: 24/24 after final refactor.
+  sample persistence and indexing. No generic A/V reader framework or codec
+  registry is warranted: the per-track classes directly handle the existing
+  typed video/data codec variants. Image validation stays in `dataset.cpp`,
+  without a separate forwarding header. Dataset owns only schema, columns,
+  row assembly, writer validation and lifecycle. Retain the operation guard and
+  writer-failure state: coroutines can suspend, and a partially failed writer
+  cannot safely finalize. Native CTest: 24/24 after final refactor.
   Alternating x86 Release `co_await` open/one-random-read comparisons against
   the pre-cleanup binary found B=0 medians ~1.75 -> 1.58 ms (seven rounds),
   and B=2 ~1.761 -> 1.775 ms (15 rounds). Trial variation is substantial;
@@ -158,7 +193,7 @@ acceptance tests: [P0 interop review](reports/image-tensor-interop.md).
 ### M1 — Video/MP4 correctness and persistence
 
 - [x] **9 November 2026: native Dataset API round-trip gate.** Extend
-  `tests/dataset_test/dataset_adversarial_test.cpp` to generate its sole
+  `tests/test_dataset/test_dataset_adversarial.cpp` to generate its sole
   in-memory MP4 through `Dataset::create/write/close`. The test verifies
   mismatched per-track GOPs, B=0/B=2, negative DTS, open-GOP recovery,
   VFR, different timescales, nonzero origin, exact/previous/random/batch/range
@@ -452,15 +487,14 @@ acceptance tests: [P0 interop review](reports/image-tensor-interop.md).
   Keep the public binding synchronous:
   call `.get()` only at the Python boundary, releasing the GIL while awaiting
   work on Dataset's own serial executor. No Python asyncio or codec objects.
-- [x] Prioritize `Image`: create from and convert to packed Python `bytes`,
-  without NumPy or general Tensor bindings. Expose only the minimal V2
-  schema, `PixelFormat` and `Fraction` needed by Dataset.
-- [x] Demonstrate real MP4 write → close → reopen → exact read in Python.
-  An eight-frame H.264 test checks dimensions, pixel contents (lossy tolerance),
-  missing-column and post-close errors, and image lifetime after close.
-  The full native CTest suite passed 20/20 (including GStreamer, the C++
-  hello-world and Python demo). Defer `read_batch`,
-  `read_range`, general iterators and advanced runtime options to M3b.
+- [x] Prioritize `Image` and JSON `Object`: create Images from and convert them
+  to packed Python `bytes`, and map JSON objects directly. Expose only the
+  minimal V2 schema, `PixelFormat` and `Fraction` needed by Dataset.
+- [x] Demonstrate real MP4 Image and JSON Object write → close → reopen → read
+  round-trips in Python, with focused binding tests. The video test checks
+  dimensions, pixel contents, missing-column and post-close errors, and Image
+  lifetime after close. Defer `read_batch`, `read_range`, general iterators
+  and advanced runtime options to M3b.
 - [x] Use GStreamer's native 0/1 variable-frame-rate caps when `framerate`
   is absent; x264 otherwise rejects raw-video caps lacking a framerate.
   This does not add a nominal 30 fps default or change MPDS timestamps.
@@ -468,17 +502,29 @@ acceptance tests: [P0 interop review](reports/image-tensor-interop.md).
 
 Detailed PoC boundary and sequence: [Python binding evaluation](reports/python-dataset-bindings.md).
 
-### M3b — Full video-only Python performance engine (after core gates)
+### M3b — Stage 1 Python binding delivery (after correctness gate)
 
 - [ ] Reuse and extend the M3a binding; do not introduce a second native
   engine or duplicate the Dataset call paths.
-- [ ] Preserve the existing Python-facing supported video behavior, including
-  missing-coordinate errors, while migrating metadata to V2; no V1 translator,
-  parallel PyAV engine, handler registry or speculative feature-codec support.
-- [ ] Measure the integrated Python workload on x86 and embedded targets
-  before claiming performance benefit. Python file-object I/O, device arrays
-  and packaging expansion follow proved path-based integration.
+- [ ] Preserve the existing Python-facing Image and JSON Object behavior,
+  including missing-coordinate errors, while migrating the remaining facade
+  to V2; no V1 translator, parallel PyAV engine, handler registry or
+  speculative feature-codec support.
+- [ ] Verify create/write/close/open/read and supported Image/JSON value
+  conversions through the installed Python binding, including error paths.
+  Python file-object I/O and device-array expansion require separate
+  justification; performance comparisons belong to Stage 2.
   See [Python binding evaluation](reports/python-dataset-bindings.md).
+
+### M3c — Stage 1 JavaScript/WASM binding delivery
+
+- [ ] Expose the same supported V2 Dataset operations and Image/JSON values
+  through a thin JS facade over the Emscripten/WebCodecs implementation.
+- [ ] Test real-browser create/write/close/open/read round-trips, seeking,
+  asynchronous errors, and lifetime cleanup. Do not substitute host-only
+  WASM syntax checks for browser execution.
+- [ ] Supply minimal runnable JS examples and validate the installed JS/WASM
+  package; avoid a separate implementation of Dataset or MP4 storage.
 
 ### M4 — Dataset concurrency (after the performance baseline)
 
@@ -526,11 +572,12 @@ dependency-only suppressions.
 Finalized MP4 readers are in scope. Live reading of an MP4 while it is still
 being written is not.
 
-### M5 — P0 Nonvideo Dataset formats
+### M5 — P0 Additional nonvideo Dataset formats
 
-**Partially implemented (JSON objects).** Extend the existing V2 Dataset path
-beyond video and JSON columns; do not revive V1, add a parallel Dataset engine,
-or introduce a generic codec registry merely to accommodate new types.
+**Partially implemented: JSON Object columns are supported end-to-end.** Add
+remaining scalar, array/tensor and structured-data formats to the existing V2
+Dataset path; do not revive V1, add a parallel Dataset engine, or introduce a
+generic codec registry merely to accommodate new types.
 
 **9 November 2026 MP4 foundation:** The container now has one `add_track`
 contract (`TrackInfo{title, kind, timescale}`) and one codec-facing read/write
@@ -550,11 +597,15 @@ sample-entry authoring and lossless remuxing are intentionally unsupported.
 The V2 `Dataset` API remains unchanged. GPAC interleaving correctness still
 depends on the pinned dependency fix documented in the interleaving TODO.
 
-- [ ] Specify scalar, array/tensor, and structured-data representations
-  (including JSON/NPY where appropriate) against existing MP4/ISO BMFF
-  sample-entry and metadata standards before choosing concrete encodings.
-  Preserve standards-compliant track and sample-description flexibility;
-  do not invent a hardcoded MPDS-only interpretation.
+- [ ] Specify scalar, array/tensor, and additional structured-data
+  representations (including NPY where appropriate) against existing MP4/ISO
+  BMFF sample-entry and metadata standards. JSON already uses the RFC 8259
+  media codec URI. Preserve standards-compliant track and sample-description
+  flexibility; do not invent a hardcoded MPDS-only interpretation.
+- [x] Implement JSON Object Dataset columns through the same per-track
+  encoder/decoder and MP4 lifecycle as video. Cover JSON-only and mixed
+  video/data round-trips, sparse/exact/previous reads, batch/range reads, and
+  schema/value validation in the native Dataset tests.
 - [x] Use `DataConfig{codec_uri, codec_privdata}` for binary data codec
   output. Persist its URI and arbitrary initialization data through `urim` /
   optional `uriI`. JSON uses `urn:ietf:rfc:8259` with no initialization data.
@@ -562,23 +613,24 @@ depends on the pinned dependency fix documented in the interleaving TODO.
 - [x] Consolidate the `MP4Container` surface. Remove low-level MP4 sample
   description and packet bypass APIs; limit supported authoring to declared
   video and `urim` data codecs, with no obsolete remux path.
-- [ ] Add nonvideo read/write, timestamp and schema validation to the same
-  Dataset/MP4 lifecycle and concurrency model used by video.
-- [ ] Test round-trips, mixed video/data tracks, multiple sample descriptions,
-  empty tracks, error propagation and resource ownership. Expand the Python
-  facade on top of the same core rather than maintaining a separate path.
+- [ ] Add remaining scalar and array/tensor formats to the same Dataset/MP4
+  lifecycle and concurrency model; do not add a parallel storage path.
+- [ ] Extend tests for multiple data sample descriptions, empty data tracks,
+  error propagation and resource ownership. Expand the Python facade on top
+  of the same core rather than maintaining a separate path.
 
-### M6 — P1 Packaging and distribution
+### M6 — Stage 1 Packaging and distribution
 
 **Planned, not yet completed.** Treat deployable artifacts as an active
 milestone, distinct from codec/performance implementation.
 
-- [ ] Define supported C++ library, Python extension/wheel and WASM outputs
-  with reproducible build and installation checks.
+- [ ] Define and build installable native C++, Python wheel, and JS/WASM
+  package outputs, with reproducible builds and clean-install checks.
 - [ ] Resolve GStreamer/Orc runtime distribution and native CUDA dependency
   boundaries without shipping benchmark-only replacements as production.
-- [ ] Validate packaged artifacts on each claimed platform; keep unverified
-  browsers/hardware explicitly marked as such.
+- [ ] Run Dataset round-trips using the installed Python and JS packages,
+  not just the source-tree build. Validate each claimed platform and keep
+  unverified browsers/hardware explicitly marked as such.
 
 ## Platform and implementation evidence
 

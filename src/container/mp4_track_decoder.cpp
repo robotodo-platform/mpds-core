@@ -62,29 +62,40 @@ MP4TrackDecoder::MP4TrackDecoder(MP4Container& container, TrackIndex track_index
                                  std::function<codecs::Decoder()> make_decoder,
                                  utils::Schedule executor)
     : container_(container), track_index_(track_index), make_decoder_(std::move(make_decoder)),
+      kind_(container.track_kind(track_index)),
       executor_(std::move(executor)), context_available_(std::make_shared<utils::AsyncEvent>()),
       reads_drained_(std::make_shared<utils::AsyncEvent>()) {
     if (!this->executor_)
         throw std::invalid_argument("track decoder requires an executor");
     if (!this->make_decoder_)
         throw std::invalid_argument("track decoder requires a decoder factory");
-    auto decoder = this->make_decoder_();
-    if (auto* video = std::get_if<std::unique_ptr<VideoDecoder>>(&decoder)) {
-        this->kind_ = MP4Container::TrackKind::Video;
-        if (!*video || (*video)->state() == CodecState::Closed)
-            throw std::invalid_argument("track decoder factory returned an invalid decoder");
-        auto context = std::make_unique<Context>();
-        context->decoder = std::move(*video);
+    switch (this->kind_) {
+    case MP4Container::TrackKind::Video: {
+        auto context = this->make_context();
         this->available_.push_back(context.get());
         this->contexts_.push_back(std::move(context));
-    } else {
-        this->kind_ = MP4Container::TrackKind::Data;
-        if (!std::get<std::unique_ptr<codecs::DataDecoder>>(decoder))
-            throw std::invalid_argument("track decoder factory returned a null decoder");
+        break;
+    }
+    case MP4Container::TrackKind::Data: {
+        auto decoder = this->make_decoder_();
+        auto* data = std::get_if<std::unique_ptr<codecs::DataDecoder>>(&decoder);
+        if (!data) {
+            if (auto* video = std::get_if<std::unique_ptr<VideoDecoder>>(&decoder); video && *video)
+                (*video)->close();
+            throw std::invalid_argument("MP4 data track requires a data decoder");
+        }
+        if (!*data || (*data)->state() == CodecState::Closed)
+            throw std::invalid_argument("data decoder factory returned an invalid decoder");
+        this->data_decoder_ = std::move(*data);
+        break;
+    }
+    case MP4Container::TrackKind::Other:
+        throw std::invalid_argument("unsupported MP4 track kind");
     }
 }
 
 MP4TrackDecoder::~MP4TrackDecoder() {
+    std::unique_ptr<codecs::DataDecoder> data_decoder;
     std::vector<std::unique_ptr<Context>> contexts;
     {
         std::lock_guard lock(this->mutex_);
@@ -92,19 +103,26 @@ MP4TrackDecoder::~MP4TrackDecoder() {
             std::terminate();
         this->closed_ = true;
         contexts = std::move(this->contexts_);
+        data_decoder = std::move(this->data_decoder_);
         this->available_.clear();
     }
     for (auto& context : contexts)
         if (context->decoder)
             context->decoder->close();
+    if (data_decoder)
+        data_decoder->close();
 }
 
 std::unique_ptr<MP4TrackDecoder::Context> MP4TrackDecoder::make_context() {
     auto context = std::make_unique<Context>();
     auto decoder = this->make_decoder_();
-    if (!std::holds_alternative<std::unique_ptr<VideoDecoder>>(decoder))
+    auto* video = std::get_if<std::unique_ptr<VideoDecoder>>(&decoder);
+    if (!video) {
+        if (auto* data = std::get_if<std::unique_ptr<codecs::DataDecoder>>(&decoder); data && *data)
+            (*data)->close();
         throw std::invalid_argument("video track requires a video decoder");
-    context->decoder = std::move(std::get<std::unique_ptr<VideoDecoder>>(decoder));
+    }
+    context->decoder = std::move(*video);
     if (!context->decoder)
         throw std::runtime_error("video decoder factory returned null");
     if (context->decoder->state() == CodecState::Closed)
@@ -203,17 +221,21 @@ utils::Task<std::optional<DatasetValue>> MP4TrackDecoder::read(utils::Fraction t
         co_return DatasetValue{std::move(image)};
     }
     case MP4Container::TrackKind::Data: {
-        auto decoder_variant = this->make_decoder_();
-        auto& decoder = std::get<std::unique_ptr<codecs::DataDecoder>>(decoder_variant);
         auto stored = this->container_.read(this->track_index_, *target, true);
         if (!stored.config || !std::holds_alternative<codecs::DataConfig>(*stored.config))
             throw std::runtime_error("MP4 data sample is missing its decoder configuration");
         auto config = std::get<codecs::DataConfig>(std::move(*stored.config));
-        decoder->decode({
+        std::lock_guard lock(this->data_mutex_);
+        auto& decoder = *this->data_decoder_;
+        // A read is an independent decode operation. Reset before applying the
+        // sample's complete configuration so concurrent reads cannot share
+        // queued output or decoder state.
+        decoder.reset();
+        decoder.decode({
             .config = std::move(config),
             .packet = std::move(stored.packet),
         });
-        auto decoded = decoder->try_receive();
+        auto decoded = decoder.try_receive();
         if (!decoded)
             throw std::runtime_error("data decoder returned no value");
         auto* object = std::get_if<Object>(&decoded->value);
@@ -323,6 +345,7 @@ utils::Task<void> MP4TrackDecoder::close() {
     co_await utils::schedule_on(this->executor_);
 
     std::vector<std::unique_ptr<Context>> contexts;
+    std::unique_ptr<codecs::DataDecoder> data_decoder;
     for (;;) {
         const auto observed = this->reads_drained_->version();
         {
@@ -332,6 +355,7 @@ utils::Task<void> MP4TrackDecoder::close() {
             if (this->active_reads_ == 0) {
                 this->closed_ = true;
                 contexts = std::move(this->contexts_);
+                data_decoder = std::move(this->data_decoder_);
                 this->available_.clear();
                 break;
             }
@@ -342,6 +366,8 @@ utils::Task<void> MP4TrackDecoder::close() {
     for (auto& context : contexts)
         if (context->decoder)
             context->decoder->close();
+    if (data_decoder)
+        data_decoder->close();
 }
 
 } // namespace mpds::av

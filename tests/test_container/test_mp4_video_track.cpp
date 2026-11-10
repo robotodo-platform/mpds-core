@@ -1,6 +1,7 @@
 #include "../../src/container/mp4_track_decoder.hpp"
 #include "../../src/container/mp4_track_encoder.hpp"
 #include "../support/dataset_test_support.hpp"
+#include "mpds/codecs/data_codec.hpp"
 #include "mpds/codecs/gstreamer.hpp"
 
 #include <array>
@@ -9,12 +10,95 @@
 #include <cassert>
 #include <cmath>
 #include <memory>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 using namespace mpds;
 using namespace mpds::av;
 
-int main() {
+namespace {
+
+void verify_data_track_decoder(const utils::Schedule& schedule) {
+    auto file = std::make_shared<utils::MemoryFile>();
+    {
+        MP4Container storage(file, MP4Container::Mode::Write);
+        const auto track = storage.add_track({
+            .title = "json",
+            .kind = TrackKind::Data,
+            .timescale = 25,
+        });
+        const auto first = std::string(R"({"value":1})");
+        const auto second = std::string(R"({"value":2})");
+        storage.write(track, {
+            .config = codecs::CodecConfig{codecs::DataConfig{.codec_uri = "urn:ietf:rfc:8259"}},
+            .packet = Packet{.data = Bytes(first.begin(), first.end()),
+                             .timestamp = utils::Fraction(0, 25)},
+        });
+        storage.write(track, {
+            .packet = Packet{.data = Bytes(second.begin(), second.end()),
+                             .timestamp = utils::Fraction(1, 25)},
+        });
+        storage.finalize();
+    }
+
+    {
+        MP4Container storage(file);
+        const auto track = storage.find_track_by_title("json");
+        assert(track && storage.track_kind(*track) == TrackKind::Data);
+        std::size_t factory_calls = 0;
+        MP4TrackDecoder reader(
+            storage, *track,
+            [&factory_calls] {
+                ++factory_calls;
+                return codecs::Decoder{std::make_unique<codecs::JsonDecoder>()};
+            },
+            schedule);
+        // The one decoder created during construction is retained and reused.
+        assert(factory_calls == 1);
+        auto first_read = reader.read(utils::Fraction(0, 25), MP4Container::SearchMode::Exact);
+        auto second_read = reader.read(utils::Fraction(1, 25), MP4Container::SearchMode::Exact);
+        std::barrier read_start(2);
+        std::thread first_thread([&] {
+            read_start.arrive_and_wait();
+            first_read.start();
+        });
+        std::thread second_thread([&] {
+            read_start.arrive_and_wait();
+            second_read.start();
+        });
+        first_thread.join();
+        second_thread.join();
+        const auto first = first_read.get();
+        const auto second = second_read.get();
+        assert(first && std::get<Object>(*first) == Object::parse(R"({"value":1})"));
+        assert(second && std::get<Object>(*second) == Object::parse(R"({"value":2})"));
+        assert(factory_calls == 1);
+        reader.close().get();
+    }
+
+    {
+        MP4Container storage(file);
+        const auto track = storage.find_track_by_title("json");
+        assert(track);
+        bool rejected = false;
+        try {
+            MP4TrackDecoder reader(
+                storage, *track,
+                [schedule] {
+                    return codecs::Decoder{make_gstreamer_decoder({}, {}, schedule)};
+                },
+                schedule);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        assert(rejected);
+    }
+}
+
+} // namespace
+
+void test_main(int, char**) {
     constexpr std::size_t frame_count = 32;
     auto file = std::make_shared<utils::MemoryFile>();
     TestExecutor executor;
@@ -84,6 +168,17 @@ int main() {
         MP4Container storage(file);
         const auto track = storage.find_track_by_title("video");
         assert(track && storage.count_samples(*track) == frame_count);
+        bool rejected = false;
+        try {
+            MP4TrackDecoder mismatch(
+                storage, *track,
+                [] { return codecs::Decoder{std::make_unique<codecs::JsonDecoder>()}; },
+                schedule);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        assert(rejected);
+
         MP4TrackDecoder reader(
             storage, *track,
             [schedule] {
@@ -129,4 +224,6 @@ int main() {
         }
         close.get();
     }
+
+    verify_data_track_decoder(schedule);
 }

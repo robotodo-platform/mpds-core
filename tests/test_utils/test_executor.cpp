@@ -31,7 +31,7 @@ Task<void> scheduled_start(Schedule executor, std::atomic<int>& entered) {
     ++entered;
 }
 
-int main() {
+void test_main(int, char**) {
     auto executor = test_schedule();
     {
         auto event = std::make_shared<AsyncEvent>();

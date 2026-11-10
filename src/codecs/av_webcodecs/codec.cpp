@@ -2,6 +2,7 @@
 #include "../video_codec_id.hpp"
 #include "mpds/codecs/av_codec.hpp"
 #include "mpds/codecs/webcodecs.hpp"
+#include "mpds/errors.hpp"
 
 #ifdef __EMSCRIPTEN__
 #include "image.hpp"
@@ -528,7 +529,7 @@ make_browser_decoder_session(PixelFormat mode) {
     state->output_pixel_format = mode;
     state->id = next_id.fetch_add(1);
     if (!wc_create(state->id))
-        throw std::runtime_error(
+        throw UnsupportedError(
             "WebCodecs unavailable: install web/webcodecs.mjs and use a supported browser");
     registry.emplace(state->id, state);
 

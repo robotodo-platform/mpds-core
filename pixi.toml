@@ -24,11 +24,11 @@ gst-plugins-bad = ">=1.28.8,<2"
 
 [tasks]
 submodules = "git submodule update --init --recursive"
-format = "clang-format -i --style=file include/mpds/*.hpp include/mpds/codecs/*.hpp include/mpds/container/*.hpp include/mpds/datatypes/*.hpp include/mpds/utils/*.hpp src/*.cpp src/codecs/av_common/*.cpp src/codecs/av_common/*.hpp src/codecs/av_gstreamer/*.cpp src/codecs/av_webcodecs/*.cpp src/container/*.cpp src/datatypes/*.cpp src/utils/*.cpp tests/*.cpp tests/*.hpp benchmarks/*.cpp"
-format-check = "clang-format --dry-run --Werror --style=file include/mpds/*.hpp include/mpds/codecs/*.hpp include/mpds/container/*.hpp include/mpds/datatypes/*.hpp include/mpds/utils/*.hpp src/*.cpp src/codecs/av_common/*.cpp src/codecs/av_common/*.hpp src/codecs/av_gstreamer/*.cpp src/codecs/av_webcodecs/*.cpp src/container/*.cpp src/datatypes/*.cpp src/utils/*.cpp tests/*.cpp tests/*.hpp benchmarks/*.cpp"
+format = "find include src tests benchmarks bindings/python -type f \\( -name '*.hpp' -o -name '*.cpp' \\) -print0 | xargs -0 -r clang-format -i --style=file"
+format-check = "find include src tests benchmarks bindings/python -type f \\( -name '*.hpp' -o -name '*.cpp' \\) -print0 | xargs -0 -r clang-format --dry-run --Werror --style=file"
 configure = { cmd = "cmake -S . -B build/pixi -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=ON -DMPDS_WITH_GSTREAMER=ON -DMPDS_CORE_SHARED=ON -DMPDS_BUILD_PYTHON=ON -DCMAKE_INSTALL_PREFIX=$CONDA_PREFIX -DCMAKE_PREFIX_PATH=$CONDA_PREFIX -DPython3_ROOT_DIR=$CONDA_PREFIX", depends-on = ["submodules"] }
 build = { cmd = "cmake --build build/pixi -j && cmake --install build/pixi", depends-on = ["configure"] }
 test = { cmd = "ctest --test-dir build/pixi --output-on-failure", depends-on = ["build"] }
 
 benchmark = "cmake -S . -B build/bench -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DMPDS_BUILD_BENCHMARKS=ON -DMPDS_WITH_GSTREAMER=ON 1>&2 && cmake --build build/bench --target mpds_dataset_bench -j 1>&2 && ./build/bench/mpds_dataset_bench"
-benchmark-smoke = { cmd = "ctest --test-dir build/pixi -R mpds_dataset_benchmark_smoke --output-on-failure", depends-on = ["build"] }
+benchmark-smoke = { cmd = "cmake -S . -B build/pixi -DMPDS_BUILD_BENCHMARKS=ON && cmake --build build/pixi --target mpds_dataset_bench && ctest --test-dir build/pixi -R mpds_dataset_benchmark_smoke --output-on-failure", depends-on = ["configure"] }

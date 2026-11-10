@@ -2093,18 +2093,18 @@ void test_gstreamer_codec_backend() {
         throw std::runtime_error("unsupported decoder device requirement accepted");
 }
 
-int main(int argc, char** argv) {
+void test_main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--nvenc-cuda-handoff") {
         test_nvenc_native_cuda_handoff();
-        return 0;
+        return;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--nvenc-rgb-gray") {
         test_nvenc_rgb_gray_inputs();
-        return 0;
+        return;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--v4l2-rgb-gray") {
         test_nvenc_rgb_gray_inputs(true);
-        return 0;
+        return;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--native-image") {
         test_native_image_output();
@@ -2112,7 +2112,7 @@ int main(int argc, char** argv) {
         test_native_nv12_input();
         test_native_planar_images();
 
-        return 0;
+        return;
     }
     if (argc == 2) {
         auto arg = std::string_view(argv[1]);
@@ -2129,7 +2129,7 @@ int main(int argc, char** argv) {
                 test_nvidia_dataset_roundtrip(0, context, v4l2);
             if (!b0_only)
                 test_nvidia_dataset_roundtrip(2, context, v4l2);
-            return 0;
+            return;
         }
     }
     // Programmatic construction must validate factories and typed properties

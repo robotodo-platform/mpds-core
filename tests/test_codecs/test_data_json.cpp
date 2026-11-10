@@ -9,7 +9,7 @@
 
 using namespace mpds;
 
-int main() {
+void test_main(int, char**) {
     codecs::JsonEncoder encoder;
     codecs::JsonDecoder decoder;
     encoder.configure();

@@ -1,15 +1,16 @@
 # Architecture and API boundaries
 
-**Status:** The AV API defines separate typed VideoDecoder and VideoEncoder
-interfaces, async-pull output and ordered configuration/flush. Dataset uses
-the V2-only DatasetSpec with Images for video columns and JSON objects for structured data.
-V1 metadata parsing, Dataset overloads and compatibility dispatch have been
-removed; V1 files are rejected. JSON data is supported by the native data codec.
-A minimal native Python Dataset/Image binding is implemented; see the
-[Dataset API review](reports/dataset-api-review.md) and
-[Python binding evaluation](reports/python-dataset-bindings.md).
-Native and real-browser validation results are recorded in the current
-development reports. GPU hardware platforms require separate verification.
+**Status:** The codec API defines separate typed VideoDecoder/VideoEncoder and
+DataDecoder/DataEncoder interfaces. Video uses async-pull output and ordered
+configuration/flush. Dataset uses the V2-only DatasetSpec with `Image` columns
+for video and JSON `Object` columns for structured data. V1 metadata parsing,
+Dataset overloads and compatibility dispatch have been removed; V1 files are
+rejected. JSON data is supported by the native data codec. The minimal native
+Python binding covers Image and JSON Object round-trips; see the [Dataset API
+review](reports/dataset-api-review.md) and [Python binding
+evaluation](reports/python-dataset-bindings.md). Native and real-browser
+validation results are recorded in the current development reports. GPU
+hardware platforms require separate verification.
 
 ## Source organization
 
@@ -45,7 +46,7 @@ mpds-core/
 │   └── browser/              # Real browser runner + C++ WASM fixtures
 ├── bindings/
 │   ├── README.md
-│   └── python/               # Minimal native pybind Dataset/Image proof of concept
+│   └── python/               # Minimal native pybind Dataset Image/JSON proof of concept
 ├── benchmarks/
 ├── thirdparty/
 └── docs/
@@ -73,7 +74,7 @@ before Dataset reads. The Python binding lives in `bindings/python/`.
 
 | Layer | Owns | Excludes |
 | --- | --- | --- |
-| `codecs` | Media encode/decode, backend/device selection, raw frame negotiation, asynchronous codec lifecycle; future data codecs | MP4 sample indexing and Dataset selection |
+| `codecs` | Video/data encoding and decoding; video backend/device selection, raw-frame negotiation and async lifecycle | MP4 sample indexing and Dataset selection |
 | `container` | MP4 track IDs, samples, sample descriptions, timing/indexing, seeking, persistence | Feature serialization and codec policies |
 | `datatypes` | `Buffer`, `Tensor`, virtual `Image`, `TensorImage`, pixel format, ownership | Codec- or backend-specific behavior |
 | `DatasetSpec` / `DType` | The sole ordered named-column schema, scalar/image/array type descriptions and V2 JSON serialization | Runtime buffers, MP4 track IDs, codec choice |
@@ -135,53 +136,60 @@ Arbitrary `mett`, `metx` and opaque sample-entry remuxing is deliberately out
 of scope. Unrecognized media tracks can be enumerated as `TrackKind::Other`,
 but cannot be authored or decoded through the codec-facing interface.
 
-`MP4TrackDecoder` owns one track's decode policy and a bounded pool of up
-to four independent decoder contexts. It creates one context when opened and
-adds up to three more on demand. Each context owns its decoder, seek
-progression, reorder cache and pending flush; overlapping reads never share a
-decoder. Context acquisition is asynchronous, and contexts are reused.
-`MP4TrackEncoder` owns one stateful encoder per track. Concurrent
+`MP4TrackDecoder` takes the actual `TrackKind` from `MP4Container` as its
+source of truth and validates the decoder factory against that kind at
+construction. Video tracks use a bounded pool of up to four independent decoder
+contexts; each owns seek progression, reorder cache and pending flush. Data
+tracks retain one `DataDecoder`; independent sample reads reset and use it under
+a per-track lock rather than constructing a decoder for every read.
+`MP4TrackEncoder` owns one typed video or data encoder per track. Concurrent
 configuration/write submissions are dispatched through its serial schedule,
 linearized in dispatch order, and checked against strictly increasing
 timestamps. Flush and close drain previously accepted operations. Both track
 components are thread-safe; individual codec instances remain serialized.
 
-Dataset admits overlapping reads and write submissions. Reads acquire
-independent contexts from each track's bounded decoder pool; cancellation
-returns the context and releases the Dataset operation lease. Writes are
-linearized by a FIFO row gate, preserving strict per-track timestamp order
-while MP4Container synchronizes mutations to its GPAC handle. Close rejects
-new operations, drains accepted work, then flushes/finalizes and closes the
-tracks. Concurrent close callers share completion. The Dataset coroutine
-dispatcher remains serial for coordinating schema and lifecycle state; a
-cancelled close leader releases ownership so another caller can take over.
-The GStreamer encoder graph's native bounded queue supplies parallel
-streaming execution across tracks without MPDS-managed encoder threads.
+Dataset admits overlapping reads and write submissions. Video reads acquire
+independent contexts from each track's bounded decoder pool; data reads are
+serialized through their retained per-track decoder. Cancelling a video read
+returns its context; every read releases the Dataset operation lease. Writes
+are linearized by a FIFO row gate, preserving strict per-track timestamp order
+while MP4Container synchronizes
+mutations to its GPAC handle. Close rejects new operations, drains accepted
+work, then flushes/finalizes and closes the tracks. Concurrent close callers
+share completion. The Dataset coroutine dispatcher remains serial for
+coordinating schema and lifecycle state; a cancelled close leader releases
+ownership so another caller can take over. The GStreamer encoder graph's native
+bounded queue supplies parallel streaming execution across tracks without
+MPDS-managed encoder threads.
 
 Use native MP4 `trak/udta/name` as the column identity.
-`MP4Container::track_for_title()` resolves names and rejects ambiguity;
-physical indexes and track IDs are not schema identities. Reserve a track
-only after the Dataset knows its timescale (first nonzero timestamp, or
-an explicit runtime override); the container already reserves video tracks
-before decoder parameters are known. No scalar/array encoding is implemented
-at this stage. The persistence semantics for zero-sample datasets and
+`MP4Container::find_track_by_title()` resolves names and rejects ambiguity;
+physical indexes and track IDs are not schema identities. Dataset creates
+tracks eagerly, using the per-column timescale override or the container's
+1,000,000-tick default; it does not infer track clocks from the first write.
+JSON Object columns are implemented; additional scalar and array/tensor
+encodings remain open work. Persistence semantics for zero-sample datasets and
 zero-sample tracks have not yet been decided.
 
 ## Codec and Dataset API
 
-`codecs/av_codec.hpp` contains VideoDecoder, VideoEncoder, their configuration,
-backend-selection factories, VideoFrame, Packet and output metadata. It contains
-no mixed raw/encoded buffer, polling session, backend configuration, raw-input
-descriptor or capability query. Packet uses Key/Delta and exact
-Fraction timestamps; optional decode_timestamp is an explicit native/container
-extension because WebCodecs does not expose DTS. JPEG-in-MP4 uses GPAC's codec
-string `mp4v.6C`; H.264/HEVC/AV1 use their RFC 6381 codec strings.
+`codecs/av_codec.hpp` defines VideoDecoder, VideoEncoder, VideoFrame and the
+video configuration/output types. The concrete backend factories live in
+`codecs/gstreamer.hpp` and `codecs/webcodecs.hpp`; `codecs/codec.hpp` defines
+the typed Video/Data encoder and decoder variants plus their shared encoded
+sample/configuration types. The AV header contains no mixed raw/encoded buffer,
+polling session, backend configuration, raw-input descriptor or capability
+query. Packet uses Key/Delta and exact Fraction timestamps; optional
+`decode_timestamp` is an explicit native/container extension because WebCodecs
+does not expose DTS. JPEG-in-MP4 uses GPAC's codec string `mp4v.6C`; H.264/HEVC/AV1
+use their RFC 6381 codec strings.
 
 Configure before decode/encode. Calls on an individual codec instance are
 serialized; independent decoder/encoder instances may progress concurrently.
-Outputs and errors run on the caller-owned, asynchronous serial schedule.
-flush queues immediately and resolves after prior
-inputs and their output callbacks, retaining configuration. A decoder requires
+Video outputs and errors run on the caller-owned asynchronous serial schedule.
+The JSON data codec produces output synchronously. Video flush queues immediately
+and resolves after prior inputs and their output callbacks, retaining configuration.
+A decoder requires
 a key chunk after configure/flush. reset aborts queued work/flushes and returns
 to Unconfigured; close is final and idempotent. Backend errors close the codec.
 Queued callbacks from an old configuration are suppressed. Callback code may
@@ -256,8 +264,9 @@ components; numeric use validates, and component access reduces without mutable
 caches. Parsing validates external clocks immediately. Whole-row keys/types and
 clock representability are checked before submission; downstream failures after
 side effects make a writer unusable. Dimension/layout checks remain codec-owned.
-Concurrent reads/writes remain future work; a custom data-codec registry is
-deferred outside the active video-only milestone path.
+Dataset supports overlapping reads and ordered writes through the M4
+concurrency model. No generic data-codec registry is needed: Dataset selects
+its concrete typed video/data codecs through the per-column selector.
 
 **3 November 2026 — source-breaking changes:** The combined `VideoCodecOptions`
 and the generic factory signature mixing selector, stream configuration and
@@ -275,9 +284,9 @@ former `open_impl()`/shared-options-copy workaround has been removed.
 - Preserve useful Python-facing Dataset semantics while migrating its
   schema/storage implementation to V2 DatasetSpec. Do not add V1 metadata
   compatibility or mechanically port PyAV stream hooks.
-- When typed data codecs are reintroduced, validate JSON, NPY and
-  ArrayCodec against independent fixtures; reject pickled/object NPY
-  arrays by default. Until then, Dataset rejects nonvideo columns.
+- JSON Object columns are implemented. For additional data codecs, validate
+  NPY and ArrayCodec against independent fixtures; reject pickled/object NPY
+  arrays by default. Dataset currently rejects scalar and array/tensor columns.
 - Preflight a whole row's keys, values and timestamp representability
   before submitting to codecs; fail closed after partial side effects.
 - Make sparse/multitrack seeking correct with independent keyframe

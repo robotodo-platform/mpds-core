@@ -26,7 +26,7 @@ template <typename Function> void rejects(Function&& action) {
 
 } // namespace
 
-int main(int argc, char** argv) {
+void test_main(int argc, char** argv) {
     assert(argc == 2);
 
     const std::filesystem::path output(argv[1]);
