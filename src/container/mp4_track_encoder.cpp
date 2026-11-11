@@ -97,7 +97,6 @@ void MP4TrackEncoder::configure_locked(const DatasetValue& value) {
 utils::Task<void> MP4TrackEncoder::configure(const DatasetValue& value) {
     this->begin_operation();
     utils::ScopeExit operation([this] { this->finish_operation(); });
-    co_await utils::schedule_on(this->executor_);
     std::lock_guard lock(this->mutex_);
     try {
         this->configure_locked(value);
@@ -105,6 +104,7 @@ utils::Task<void> MP4TrackEncoder::configure(const DatasetValue& value) {
         this->failed_ = true;
         throw;
     }
+    co_return;
 }
 
 void MP4TrackEncoder::write_outputs_locked() {
