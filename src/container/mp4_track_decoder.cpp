@@ -342,7 +342,6 @@ utils::Task<void> MP4TrackDecoder::close() {
             co_return;
         this->closing_ = true;
     }
-    co_await utils::schedule_on(this->executor_);
 
     std::vector<std::unique_ptr<Context>> contexts;
     std::unique_ptr<codecs::DataDecoder> data_decoder;

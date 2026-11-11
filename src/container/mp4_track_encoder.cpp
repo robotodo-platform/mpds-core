@@ -180,7 +180,6 @@ utils::Task<void> MP4TrackEncoder::flush() {
     }
 
     utils::ScopeExit failed([this] { this->finish_flush(true); });
-    co_await utils::schedule_on(this->executor_);
     for (;;) {
         const auto observed = this->state_changed_->version();
         {
@@ -213,7 +212,6 @@ utils::Task<void> MP4TrackEncoder::close() {
             co_return;
         this->closing_ = true;
     }
-    co_await utils::schedule_on(this->executor_);
 
     for (;;) {
         const auto observed = this->state_changed_->version();
