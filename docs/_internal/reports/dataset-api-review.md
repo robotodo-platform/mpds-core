@@ -81,9 +81,11 @@ The previous `VideoCodecOptions` and user codec factory overloads are removed.
 without façade instances or a resolver registry. The empty selector selects
 the platform default and `gstreamer:<plugin>` explicitly selects a native
 plugin. Unqualified codec-family selectors (`h264`, `hevc`, `h265`, `av1`,
-`jpeg`) are removed; this is an intentional source-breaking change. Typed
-backend options pass through `std::any` without interpretation in the factory.
-The backend alone chooses codec defaults and negotiates output. The encoder is configured
+`jpeg`) are removed; this is an intentional source-breaking change. Per-column
+encoder and decoder options are `std::map<std::string, std::string>` values;
+device selection remains an explicit `Device`. Dataset passes backend options
+to the selected backend, which validates and interprets them. The backend alone
+chooses codec defaults and negotiates output. The encoder is configured
 *after construction* using `VideoEncoderConfig`; actual encoded stream metadata
 is returned in `VideoSample::config` and persisted by MP4. Codec preferences,
 per-column timescales and bitrate/framerate remain runtime-only, not schema.

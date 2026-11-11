@@ -5,7 +5,6 @@
 #include "mpds/device.hpp"
 #include "mpds/utils/fraction.hpp"
 #include "mpds/utils/task.hpp"
-#include <any>
 #include <cstddef>
 #include <cstdint>
 #include <exception>

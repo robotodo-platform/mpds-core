@@ -69,7 +69,9 @@ std::shared_ptr<mpds::test::CodecCollector> encoder(int bframes) {
         },
         {mpds::av::detail::GStreamerElement{
              .factory = "x264enc",
-             .properties = {{"bframes", bframes}, {"key-int-max", 12}, {"speed-preset", 1}}},
+             .properties = {{"bframes", std::to_string(bframes)},
+                            {"key-int-max", "12"},
+                            {"speed-preset", "1"}}},
          mpds::av::detail::GStreamerElement{.factory = "h264parse"}},
         mpds::av::detail::GStreamerCaps{
             .media_type = "video/x-h264",
@@ -92,7 +94,8 @@ std::shared_ptr<mpds::test::CodecCollector> decoder() {
     // Zero requests FFmpeg's automatic count; override for a separate
     // within-MPDS throughput study on a given CPU.
     const auto* threads = std::getenv("MPDS_BENCH_DECODER_THREADS");
-    config.elements[0].properties.push_back({"max-threads", threads ? std::atoi(threads) : 1});
+    config.elements[0].properties.insert_or_assign(
+        "max-threads", std::to_string(threads ? std::atoi(threads) : 1));
     return std::shared_ptr<mpds::test::CodecCollector>(
         mpds::test::make_gstreamer_codec(std::move(config)));
 }

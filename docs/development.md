@@ -12,11 +12,12 @@ pixi run build
 ```
 
 `pixi install` creates the development environment with the native GStreamer
-toolchain, Python, NumPy and nanobind. Jupyter kernel packages are not project
-dependencies. `pixi run build` initializes the GPAC submodule, configures
-CMake, builds and installs the shared `mpds_core` and Python
-extension into the environment.
-All build products stay under `build/pixi`.
+toolchain. Jupyter kernel packages are not project dependencies.
+`pixi run build` initializes GPAC, builds the shared `mpds_core` library and
+installs it into the environment. Python bindings are owned by `mpds-python`.
+Build outputs stay under `build/` (`build/tests/` and `build/benchmarks/` for
+standalone tests and benchmarks). Pixi installs the library into its environment;
+ordinary CMake installations retain the platform-default prefix (`/usr/local` on Linux).
 
 The three local samples are `workspaces/python_dataset.ipynb`,
 `workspaces/python_cuda_dataset.ipynb` (NVIDIA hardware), and
@@ -25,14 +26,14 @@ columns. In VS Code, select a compatible **C++20**
 kernel for C++ notebooks or the project's Python environment for Python
 notebooks, then run the cells. Kernel installation/registration belongs to
 the notebook environment, not Pixi's MPDS dependency manifest. All notebooks
-can use the same installed native core without manual library-path setup.
+can use the same installed native core; Python notebooks also require the
+separately installed Python bindings.
 The entire `workspaces/` directory is gitignored and user-owned: the build
 never creates, copies, overwrites or limits samples. A fresh checkout does
 not contain anyone else's workspace.
 
-The optional shared-library build is for interactive C++ kernel loading; it
-uses the existing core implementation, not another engine. The default CMake
-library type remains static when `MPDS_CORE_SHARED` is disabled.
+The core uses CMake's standard `BUILD_SHARED_LIBS` switch (static by default).
+Pixi builds the shared variant for interactive C++ kernel loading.
 
 `pixi run test` builds and runs CTest after setup.
 
@@ -47,7 +48,7 @@ audio and device integrations disabled. Its link dependencies are explicit
 CMake targets rather than a host-dependent search for optional libraries.
 `pixi.toml` defines the environment and build commands. The root `.clang-format`
 is intentionally discoverable by editors. `pixi.lock` pins development packages.
-CMake exports `compile_commands.json` under `build/pixi`.
+CMake exports `compile_commands.json` under `build/`.
 
 GPAC reads seekable file-like objects through `gfio://`; its output-block
 callbacks write into the same `FileIO` abstraction.
@@ -115,12 +116,12 @@ bindings are needed for this verification.
 
 ## Concurrent reader validation
 
-`ctest --test-dir build/pixi -R mpds_test_container_test_concurrent_reader --output-on-failure`
+`ctest --test-dir build/tests -R mpds_test_container_test_concurrent_reader --output-on-failure`
 checks the shareable read index and independent GPAC contexts. To repeat the
 concurrency tests (including a simulated slow offset-addressed source):
 
 ```sh
-ctest --test-dir build/pixi -j4 --repeat until-fail:25 --output-on-failure
+ctest --test-dir build/tests -j4 --repeat until-fail:25 --output-on-failure
 ```
 
 The shared indexes are snapshots for **immutable** input files. Do not mutate
@@ -130,8 +131,8 @@ and serial executor.
 
 ## Dataset benchmarks
 
-`pixi run test` runs the source and binding test suites. Benchmarks are
-built separately with `MPDS_BUILD_BENCHMARKS=ON`.
+`pixi run test` builds and runs the standalone C++ test project.
+`pixi run benchmark` builds the independent `benchmarks/` project.
 For performance, measure the actual **Dataset API** in a separate
 optimized build: video encoding/decoding (B=0/B=2), sequential and
 random seeks, sparse JSON/Tensor columns and mixed tracks. Compare
@@ -181,9 +182,9 @@ On a supported CUDA machine with the CUDA development toolkit and
 `gstreamer-cuda-1.0` development package, enable the opt-in native Dataset tests:
 
 ```sh
-cmake -S . -B build/pixi -DMPDS_TEST_NVIDIA=ON -DMPDS_WITH_GSTREAMER_CUDA=ON
-cmake --build build/pixi --target mpds_test_codecs_test_av_gstreamer_test_codec
-ctest --test-dir build/pixi -R 'mpds_nvidia_.*tests' --output-on-failure
+cmake -S tests -B build/tests -DMPDS_TEST_NVIDIA=ON -DMPDS_WITH_GSTREAMER_CUDA=ON
+cmake --build build/tests --target mpds_test_codecs_test_av_gstreamer_test_codec
+ctest --test-dir build/tests -R 'mpds_nvidia_.*tests' --output-on-failure
 ```
 
 They verify native NVENC/NVDEC B=0/B=2 Dataset encode/decode,

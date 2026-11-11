@@ -50,7 +50,10 @@ std::string default_codec(const DType& spec) {
 // Codec selection is a Dataset construction detail, not a container API.
 codecs::Encoder make_encoder(ColumnCreateOptions options, utils::Schedule executor) {
     if (options.encoder == "json") {
-        auto encoder = std::make_unique<codecs::JsonEncoder>(std::move(options.encoder_options));
+        if (!options.encoder_options.empty() || options.device)
+            throw std::invalid_argument(
+                "JSON encoder does not support options or device selection");
+        auto encoder = std::make_unique<codecs::JsonEncoder>();
         encoder->configure();
         return encoder;
     }
@@ -58,8 +61,18 @@ codecs::Encoder make_encoder(ColumnCreateOptions options, utils::Schedule execut
     constexpr std::string_view prefix = "gstreamer:";
     if (options.encoder.starts_with(prefix)) {
 #ifdef MPDS_WITH_GSTREAMER
+        av::GStreamerEncoderOptions backend_options;
+        backend_options.properties = std::move(options.encoder_options);
+        backend_options.device = std::move(options.device);
+        // Dataset's pixel_format option controls the raw format selected by
+        // the GStreamer pipeline; it is not a GObject plugin property.
+        if (auto pixel_format = backend_options.properties.find("pixel_format");
+            pixel_format != backend_options.properties.end()) {
+            backend_options.pixel_format = std::move(pixel_format->second);
+            backend_options.properties.erase(pixel_format);
+        }
         return av::make_gstreamer_encoder(std::string_view(options.encoder).substr(prefix.size()),
-                                          std::move(options.encoder_options), std::move(executor));
+                                          std::move(backend_options), std::move(executor));
 #else
         throw UnsupportedError("GStreamer is unavailable");
 #endif
@@ -67,6 +80,8 @@ codecs::Encoder make_encoder(ColumnCreateOptions options, utils::Schedule execut
     constexpr std::string_view web_prefix = "webcodecs:";
     if (options.encoder.starts_with(web_prefix)) {
 #ifdef __EMSCRIPTEN__
+        if (options.device)
+            throw UnsupportedError("WebCodecs does not support explicit device selection");
         return av::make_webcodecs_encoder(
             std::string_view(options.encoder).substr(web_prefix.size()), std::move(executor),
             std::move(options.encoder_options));
@@ -79,14 +94,20 @@ codecs::Encoder make_encoder(ColumnCreateOptions options, utils::Schedule execut
 
 codecs::Decoder make_decoder(ColumnOpenOptions options, utils::Schedule executor) {
     if (options.decoder == "json") {
-        return std::make_unique<codecs::JsonDecoder>(std::move(options.decoder_options));
+        if (!options.decoder_options.empty() || options.device)
+            throw std::invalid_argument(
+                "JSON decoder does not support options or device selection");
+        return std::make_unique<codecs::JsonDecoder>();
     }
 
     constexpr std::string_view prefix = "gstreamer:";
     if (options.decoder.starts_with(prefix)) {
 #ifdef MPDS_WITH_GSTREAMER
+        av::GStreamerDecoderOptions backend_options;
+        backend_options.properties = std::move(options.decoder_options);
+        backend_options.device = std::move(options.device);
         return av::make_gstreamer_decoder(std::string_view(options.decoder).substr(prefix.size()),
-                                          std::move(options.decoder_options), std::move(executor));
+                                          std::move(backend_options), std::move(executor));
 #else
         throw UnsupportedError("GStreamer is unavailable");
 #endif
@@ -94,6 +115,8 @@ codecs::Decoder make_decoder(ColumnOpenOptions options, utils::Schedule executor
     constexpr std::string_view web_prefix = "webcodecs:";
     if (options.decoder.starts_with(web_prefix)) {
 #ifdef __EMSCRIPTEN__
+        if (options.device)
+            throw UnsupportedError("WebCodecs does not support explicit device selection");
         return av::make_webcodecs_decoder(
             std::string_view(options.decoder).substr(web_prefix.size()), std::move(executor),
             std::move(options.decoder_options));

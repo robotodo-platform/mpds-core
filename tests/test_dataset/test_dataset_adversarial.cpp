@@ -144,14 +144,13 @@ void test_main(int, char**) {
         auto options = video_create_options();
         options.spec = video_schema({"a", "b"});
         options.columns["a"].encoder = "gstreamer:x264enc";
-        options.columns["a"].encoder_options =
-            av::GStreamerEncoderOptions{.properties = {{"bframes", 0}, {"key-int-max", 5}}};
+        options.columns["a"].encoder_options = {
+            {"bframes", "0"}, {"key-int-max", "5"}, {"pixel_format", "I420"}};
         options.columns["a"].timescale = 25'000;
 
         options.columns["b"].encoder = "gstreamer:x264enc";
-        options.columns["b"].encoder_options = av::GStreamerEncoderOptions{
-            .properties = {
-                {"bframes", 2}, {"key-int-max", 9}, {"option-string", "open-gop=1:scenecut=0"}}};
+        options.columns["b"].encoder_options = {
+            {"bframes", "2"}, {"key-int-max", "9"}, {"option-string", "open-gop=1:scenecut=0"}};
         options.columns["b"].timescale = 30'000;
 
         auto writer = create_dataset(file, std::move(options));

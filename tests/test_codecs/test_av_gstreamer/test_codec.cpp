@@ -86,7 +86,9 @@ mpds::test::Pipeline encoder_pipeline(int bframes, int gop) {
                                                     }},
              mpds::av::detail::GStreamerElement{
                  .factory = "x264enc",
-                 .properties = {{"bframes", bframes}, {"key-int-max", gop}, {"speed-preset", 1}}},
+                 .properties = {{"bframes", std::to_string(bframes)},
+                                {"key-int-max", std::to_string(gop)},
+                                {"speed-preset", "1"}}},
              mpds::av::detail::GStreamerElement{.factory = "h264parse"}},
             encoded_caps()};
 }
@@ -109,7 +111,7 @@ mpds::test::Pipeline avc_decoder_pipeline(int workers = 0) {
                                 mpds::av::detail::GStreamerCaps{.media_type = "video/x-raw",
                                                                 .strings = {{"format", "I420"}}}};
     if (workers > 0)
-        config.elements[0].properties.push_back({"max-threads", workers});
+        config.elements[0].properties.emplace("max-threads", std::to_string(workers));
     return config;
 }
 
@@ -142,7 +144,7 @@ void test_async_backend_error() {
                 {
                     mpds::av::detail::GStreamerElement{
                         .factory = "identity",
-                        .properties = {{"error-after", 1}},
+                        .properties = {{"error-after", "1"}},
                     },
                     mpds::av::detail::GStreamerElement{.factory = "avdec_h264"},
                 },
@@ -452,7 +454,7 @@ void test_parallel_direct_encoders() {
 void test_typed_ordered_reconfigure() {
     using namespace mpds::av;
     auto encoder =
-        make_gstreamer_encoder("x264enc", {.properties = {{"bframes", 2}}}, test_schedule());
+        make_gstreamer_encoder("x264enc", {.properties = {{"bframes", "2"}}}, test_schedule());
     encoder->configure({.codec_id = "", .width = 64, .height = 64});
     for (int i = 0; i < 12; ++i) {
         if (i == 6)
@@ -812,7 +814,7 @@ void test_native_nv12_input() {
     using namespace mpds::av;
     for (const auto* raw : {"I420", "NV12"}) {
         auto encoder = make_gstreamer_encoder(
-            "x264enc", {.properties = {{"bframes", 0}}, .pixel_format = raw}, test_schedule());
+            "x264enc", {.properties = {{"bframes", "0"}}, .pixel_format = raw}, test_schedule());
         encoder->configure({.codec_id = "", .width = 64, .height = 64});
         for (int i = 0; i < 8; ++i)
             encoder->encode({
@@ -847,7 +849,7 @@ void test_native_planar_images() {
     for (const auto format : {mpds::PixelFormat::YUV420P, mpds::PixelFormat::NV12}) {
         auto encoder = make_gstreamer_encoder(
             "x264enc",
-            {.properties = {{"bframes", 0}},
+            {.properties = {{"bframes", "0"}},
              .pixel_format = format == mpds::PixelFormat::YUV420P ? "I420" : "NV12"},
             test_schedule());
         encoder->configure(
@@ -902,7 +904,7 @@ void test_native_planar_images() {
         // copying the pixel planes into a new CPU Image.
         auto passthrough = make_gstreamer_encoder(
             "x264enc",
-            {.properties = {{"bframes", 0}},
+            {.properties = {{"bframes", "0"}},
              .pixel_format = format == mpds::PixelFormat::YUV420P ? "I420" : "NV12"},
             test_schedule());
         passthrough->configure(
@@ -1550,8 +1552,8 @@ void test_bframes() {
     const mpds::utils::Fraction period = N(40'000'000);
 
     auto encoder_config = encoder_pipeline(2, 30);
-    encoder_config.elements[1].properties.push_back({"byte-stream", 1});
-    encoder_config.elements[2].properties.push_back({"config-interval", -1});
+    encoder_config.elements[1].properties.emplace("byte-stream", "true");
+    encoder_config.elements[2].properties.emplace("config-interval", "-1");
     encoder_config.output_caps = encoded_caps("video/x-h264", "byte-stream");
     auto encoder = mpds::test::make_gstreamer_codec(std::move(encoder_config));
 
@@ -1799,7 +1801,8 @@ void test_nvidia_dataset_roundtrip(
     mpds::test::Pipeline encoder{
         raw,
         {mpds::av::detail::GStreamerElement{.factory = "nvh264enc",
-                                            .properties = {{"bframes", bframes}, {"gop-size", 8}}},
+                                            .properties = {{"bframes", std::to_string(bframes)},
+                                                           {"gop-size", "8"}}},
          mpds::av::detail::GStreamerElement{.factory = "h264parse"}},
         encoded_caps()};
     mpds::test::Pipeline decoder{encoded_caps(),
@@ -1812,13 +1815,13 @@ void test_nvidia_dataset_roundtrip(
     if (v4l2) {
         // H.264 Baseline (V4L2 default profile=0) forbids B-frames.
         // Thor R38.2 otherwise accepts num-B-Frames>0 and stalls on EOS.
-        const mpds::av::GStreamerProperties h264_properties =
-            bframes ? mpds::av::GStreamerProperties{{"iframeinterval", 8},
-                                                    {"idrinterval", 8},
-                                                    {"num-B-Frames", bframes},
-                                                    {"profile", 2}}
-                    : mpds::av::GStreamerProperties{
-                          {"iframeinterval", 8}, {"idrinterval", 8}, {"num-B-Frames", 0}};
+        const std::map<std::string, std::string> h264_properties =
+            bframes ? std::map<std::string, std::string>{{"iframeinterval", "8"},
+                                                         {"idrinterval", "8"},
+                                                         {"num-B-Frames", std::to_string(bframes)},
+                                                         {"profile", "2"}}
+                    : std::map<std::string, std::string>{
+                          {"iframeinterval", "8"}, {"idrinterval", "8"}, {"num-B-Frames", "0"}};
         encoder.elements = {
             mpds::av::detail::GStreamerElement{
                 .factory = "nvvidconv",
@@ -1947,11 +1950,11 @@ void test_gstreamer_codec_backend() {
     using namespace mpds::av;
     const auto schedule = test_schedule();
 
-    // The backend accepts plugin and typed properties without configuring
+    // The backend accepts textual plugin properties without configuring
     // the encoder or guessing a codec string.
     auto encoder = make_gstreamer_encoder(
         "x264enc",
-        GStreamerEncoderOptions{.properties = {{"option-string", "cabac=0"}, {"bframes", 0}}},
+        GStreamerEncoderOptions{.properties = {{"option-string", "cabac=0"}, {"bframes", "0"}}},
         schedule);
     assert(encoder->state() == CodecState::Unconfigured);
     encoder->configure({.codec_id = "", .width = 64, .height = 64});
@@ -2132,7 +2135,7 @@ void test_main(int argc, char** argv) {
             return;
         }
     }
-    // Programmatic construction must validate factories and typed properties
+    // Programmatic construction must validate factories and textual properties
     // without leaking elements from a partially assembled pipeline.
     std::size_t invalid_pipeline_case = 0;
     for (auto config : {
@@ -2142,12 +2145,12 @@ void test_main(int argc, char** argv) {
              mpds::test::Pipeline{mpds::av::detail::GStreamerCaps{.media_type = "video/x-h264"},
                                   {mpds::av::detail::GStreamerElement{
                                       .factory = "identity",
-                                      .properties = {{"nonexistent-property", 1}},
+                                      .properties = {{"nonexistent-property", "1"}},
                                   }}},
              mpds::test::Pipeline{mpds::av::detail::GStreamerCaps{.media_type = "video/x-h264"},
                                   {mpds::av::detail::GStreamerElement{
                                       .factory = "identity",
-                                      .properties = {{"error-after", -2}},
+                                      .properties = {{"error-after", "-2"}},
                                   }}},
              mpds::test::Pipeline{mpds::av::detail::GStreamerCaps{
                                       .media_type = "video/x-raw",
@@ -2226,7 +2229,7 @@ void test_main(int argc, char** argv) {
     test_async_backend_error();
     test_decoder_caps_change();
     auto frame_threaded = decoder_pipeline();
-    frame_threaded.elements[1].properties = {{"max-threads", 4}, {"thread-type", 1}};
+    frame_threaded.elements[1].properties = {{"max-threads", "4"}, {"thread-type", "1"}};
     test_dataset_codec_read(1, std::move(frame_threaded));
     if (gst_element_factory_find("avdec_h265") && gst_element_factory_find("h265parse"))
         test_dataset_codec_read(2, decoder_pipeline(true));

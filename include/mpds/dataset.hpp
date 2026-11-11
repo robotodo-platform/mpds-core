@@ -2,11 +2,11 @@
 
 #include "mpds/datatypes/image.hpp"
 #include "mpds/datatypes/value.hpp"
+#include "mpds/device.hpp"
 #include "mpds/spec.hpp"
 #include "mpds/utils/fraction.hpp"
 #include "mpds/utils/io.hpp"
 #include "mpds/utils/task.hpp"
-#include <any>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -52,7 +52,11 @@ enum class ReadMode { Exact, Previous };
 
 struct ColumnCreateOptions {
     std::string encoder;
-    std::any encoder_options;
+    // Backend-specific textual options. GStreamer reserves "pixel_format" for
+    // its encoder output format; other keys are plugin properties. WebCodecs
+    // currently recognizes "key_frame_interval".
+    std::map<std::string, std::string> encoder_options;
+    std::optional<Device> device;
     std::optional<std::uint32_t> timescale;
 };
 
@@ -64,7 +68,9 @@ struct CreateOptions {
 
 struct ColumnOpenOptions {
     std::string decoder;
-    std::any decoder_options;
+    // Backend-specific textual decoder options; WebCodecs currently accepts none.
+    std::map<std::string, std::string> decoder_options;
+    std::optional<Device> device;
 };
 
 struct OpenOptions {

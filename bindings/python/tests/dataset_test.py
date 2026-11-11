@@ -5,10 +5,28 @@ from pathlib import Path
 
 import numpy as np
 
-from mpds_core import Dataset, DatasetSpec, Fraction, TensorImage, ImageSpec, PixelFormat
+from mpds_core import (
+    ColumnCreateOptions,
+    ColumnOpenOptions,
+    Dataset,
+    DatasetSpec,
+    Fraction,
+    TensorImage,
+    ImageSpec,
+    PixelFormat,
+)
 
 
 def main(path: Path) -> None:
+    encoder_options = ColumnCreateOptions(
+        "gstreamer:x264enc", encoder_options={"bframes": "0"}
+    )
+    decoder_options = ColumnOpenOptions(
+        "gstreamer:avdec_h264", decoder_options={"max-threads": "4"}
+    )
+    assert encoder_options.encoder_options == {"bframes": "0"}
+    assert decoder_options.decoder_options == {"max-threads": "4"}
+
     assert PixelFormat.RGB == PixelFormat.RGB24
     assert PixelFormat.L == PixelFormat.GRAY8
     assert not hasattr(PixelFormat, "I420")

@@ -7,6 +7,7 @@
 #include "mpds/codecs/webcodecs.hpp"
 #include "test_image.hpp"
 #include <deque>
+#include <map>
 #include <mutex>
 #include <utility>
 #ifdef __EMSCRIPTEN__
@@ -253,11 +254,12 @@ class CodecCollector {
         return dataset_selector_;
     }
 
-    const av::GStreamerProperties& dataset_properties() const noexcept {
+    const std::map<std::string, std::string>& dataset_properties() const noexcept {
         return dataset_properties_;
     }
 
-    void set_dataset_selection(std::string selector, av::GStreamerProperties properties = {}) {
+    void set_dataset_selection(std::string selector,
+                               std::map<std::string, std::string> properties = {}) {
         dataset_selector_ = std::move(selector);
         dataset_properties_ = std::move(properties);
     }
@@ -356,7 +358,7 @@ class CodecCollector {
     EncoderFactory encoder_factory_;
     av::VideoConfig config_;
     std::string dataset_selector_;
-    av::GStreamerProperties dataset_properties_;
+    std::map<std::string, std::string> dataset_properties_;
     PixelFormat input_pixel_format_ = PixelFormat::RGB;
     bool images_ = false;
     PixelFormat output_pixel_format_ = PixelFormat::RGB;
@@ -427,7 +429,9 @@ inline std::unique_ptr<CodecCollector>
 make_browser_webcodecs_encoder(BrowserH264EncoderConfig config) {
     return std::make_unique<CodecCollector>(
         [config](av::VideoConfig, utils::Schedule init) {
-            return av::make_webcodecs_encoder({}, std::move(init), {config.keyframe_interval});
+            return av::make_webcodecs_encoder(
+                {}, std::move(init),
+                {{"key_frame_interval", std::to_string(config.keyframe_interval)}});
         },
         av::VideoConfig{.codec_id = "avc1.4d001f",
                         .codec_privdata = {},

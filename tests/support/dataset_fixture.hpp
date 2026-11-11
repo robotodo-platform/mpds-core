@@ -66,7 +66,7 @@ class DatasetFixture {
         auto& column = options_.columns[name];
         column.timescale = info.timescale;
         column.encoder = codec->dataset_selector();
-        column.encoder_options = codec_options(*codec, true);
+        column.encoder_options = codec_options(*codec);
         encoders_.emplace(std::move(name), std::move(codec));
         co_return;
     }
@@ -108,7 +108,8 @@ class DatasetFixture {
         schema_ = std::move(spec);
         source_titles_.insert_or_assign(index, name);
         decoder_options_.insert_or_assign(
-            name, ColumnOpenOptions{codec->dataset_selector(), codec_options(*codec, false)});
+            name, ColumnOpenOptions{.decoder = codec->dataset_selector(),
+                                    .decoder_options = codec_options(*codec)});
         decoders_.insert_or_assign(std::move(name), std::move(codec));
         co_return;
     }
@@ -160,19 +161,8 @@ class DatasetFixture {
     }
 
   private:
-    static std::any codec_options(const CodecCollector& codec, bool encoding) {
-#ifndef __EMSCRIPTEN__
-        if (codec.dataset_selector().starts_with("gstreamer:") ||
-            !codec.dataset_properties().empty()) {
-            if (encoding)
-                return av::GStreamerEncoderOptions{.properties = codec.dataset_properties()};
-            return av::GStreamerDecoderOptions{.properties = codec.dataset_properties()};
-        }
-#else
-        (void)codec;
-        (void)encoding;
-#endif
-        return {};
+    static std::map<std::string, std::string> codec_options(const CodecCollector& codec) {
+        return codec.dataset_properties();
     }
 
     utils::Task<void> open_writer() {
@@ -193,8 +183,8 @@ class DatasetFixture {
             auto& column = options.columns[name];
             if (column.encoder.empty())
                 column.encoder = codec->dataset_selector();
-            if (!column.encoder_options.has_value())
-                column.encoder_options = codec_options(*codec, true);
+            if (column.encoder_options.empty())
+                column.encoder_options = codec_options(*codec);
             encoders_.insert_or_assign(name, std::move(codec));
         }
         dataset_ = co_await Dataset::create(file_, std::move(options));
@@ -238,8 +228,9 @@ class DatasetFixture {
                                                               : found->second;
             if (!codec)
                 continue;
-            options.columns.try_emplace(name, codec->dataset_selector(),
-                                        codec_options(*codec, false));
+            options.columns.try_emplace(
+                name, ColumnOpenOptions{.decoder = codec->dataset_selector(),
+                                        .decoder_options = codec_options(*codec)});
             decoders_.insert_or_assign(name, std::move(codec));
         }
         dataset_ = co_await Dataset::open(file_, std::move(options));

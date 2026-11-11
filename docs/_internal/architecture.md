@@ -230,9 +230,12 @@ Dataset selects codecs with `make_encoder(ColumnCreateOptions, Schedule)` and
 resolves empty user selectors from the schema *before* calling either factory.
 The supported selector forms are `json`, `gstreamer:<plugin>`, and
 `webcodecs:<codec>`; an empty backend suffix selects that backend's default.
-The factories do not accept `DType`, and forward opaque backend options without
-interpreting them. Backend implementations own codec configuration and
-negotiation; the selected encoder determines the container track kind.
+The factories do not accept `DType`. Per-column encoder/decoder options are
+string maps, and device selection is explicit through `Device`. Dataset maps
+GStreamer options to plugin properties and WebCodecs options to its recognized
+configuration keys; each backend validates its own options. Backend
+implementations own codec configuration and negotiation; the selected encoder
+determines the container track kind.
 `CreateOptions` holds `DatasetSpec`, per-column encoder selectors,
 backend-specific options, timescales and a `Schedule`.
 `OpenOptions` holds per-column decoder choices and a `Schedule`. Both remain

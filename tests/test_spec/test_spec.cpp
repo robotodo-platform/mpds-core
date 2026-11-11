@@ -42,7 +42,11 @@ void test_main(int, char**) {
     assert(json.find("\"pixel_format\":\"rgb24\"") != std::string::npos);
     assert(json.find("\"pixel_format\":\"yuv420p\"") != std::string::npos);
     assert(json.find("\"pixel_format\":\"nv12\"") != std::string::npos);
-    assert(json.find("\"type\":{\"name\":\"float32\"}") != std::string::npos);
+    assert(json.find("\"index\":{\"type\":\"fraction\"}") != std::string::npos);
+    assert(json.find("\"columns\":{\"camera\":{") != std::string::npos);
+    assert(json.find("\"temperature\":{\"type\":\"float32\"}") != std::string::npos);
+    assert(json.find("\"imu\":{\"type\":\"array\",\"shape\":[3],\"dtype\":\"float32\"}") !=
+           std::string::npos);
     const auto parsed = DatasetSpec::parse(json);
     assert(parsed.index == DataType::Fraction);
     assert(parsed.columns.size() == spec.columns.size());
@@ -62,9 +66,10 @@ void test_main(int, char**) {
             },
     };
     const auto partial_json = partial.serialize();
-    assert(partial_json.find(R"("type":{"name":"image"})") != std::string::npos);
-    assert(partial_json.find(R"("type":{"name":"image","shape":[32,48,3]})") != std::string::npos);
-    assert(partial_json.find(R"("type":{"name":"image","pixel_format":"gray"})") !=
+    assert(partial_json.find(R"("none":{"type":"image"})") != std::string::npos);
+    assert(partial_json.find(R"("shape_only":{"type":"image","shape":[32,48,3]})") !=
+           std::string::npos);
+    assert(partial_json.find(R"("format_only":{"type":"image","pixel_format":"gray"})") !=
            std::string::npos);
     assert(DatasetSpec::parse(partial_json).columns == partial.columns);
     assert(DatasetSpec::parse(partial_json).serialize() == partial_json);
@@ -104,42 +109,46 @@ void test_main(int, char**) {
         legacy.replace(start, 6, std::string("\"") + name + "\"");
         rejects([&] { (void)DatasetSpec::parse(legacy); });
     }
-    rejects([&] {
-        DatasetSpec::parse(
-            R"({"version":"2.0.0","index":{"type":{"name":"fraction"}},"columns":[{"name":"x","type":{"name":"image","unexpected":1}}]})");
-    });
+    // Parse a schema written independently of our serializer.
+    const auto example = DatasetSpec::parse(R"({
+        "version": "2.0.0",
+        "index": {"type": "fraction"},
+        "columns": {
+            "some_camera": {"type": "image", "shape": [480, 640, 3], "pixel_format": "rgb24"},
+            "some_state": {"type": "object"}
+        }
+    })");
+    assert(example.columns.size() == 2);
+    assert(example.columns[0].first == "some_camera");
+    assert(example.columns[0].second ==
+           DType(ImageSpec{.shape = std::vector<std::size_t>{480, 640, 3},
+                           .pixel_format = PixelFormat::RGB24}));
+    assert(example.columns[1].first == "some_state");
+    assert(example.columns[1].second == DType(DataType::Object));
+    assert(DatasetSpec::parse(example.serialize()).columns == example.columns);
 
-    rejects([&] {
-        DatasetSpec::parse(
-            R"({"version":"2.0.0","index":{"type":{"name":"datetime"}},"columns":[]})");
-    });
-    rejects([&] {
-        DatasetSpec::parse(R"({"version":"2.0.0","index":{"type":{"name":"int64"}},"columns":[]})");
-    });
-    rejects([&] {
-        DatasetSpec::parse(
-            R"({"version":"1.0.0","index":{"type":{"name":"fraction"}},"columns":[]})");
-    });
-    rejects([&] {
-        DatasetSpec::parse(
-            R"({"version":"2.0.0","index":{"type":{"name":"fraction"}},"columns":[{"name":"x","type":{"name":"oops"}}]})");
-    });
-    rejects([&] {
-        DatasetSpec::parse(
-            R"({"version":"2.0.0","index":{"type":{"name":"fraction"}},"columns":[{"name":"x","type":{"name":"int64"}},{"name":"x","type":{"name":"int64"}}]})");
-    });
-    rejects([&] {
-        DatasetSpec::parse(
-            R"({"version":"2.0.0","index":{"type":{"name":"fraction"}},"columns":[{"name":"x","type":{"name":"image","shape":[3,0,3],"pixel_format":"RGB24"}}]})");
-    });
-    rejects([&] {
-        DatasetSpec::parse(
-            R"({"version":"2.0.0","index":{"type":{"name":"fraction"}},"columns":[{"name":"x","type":{"name":"image","shape":[4,5,3],"pixel_format":"unknown"}}]})");
-    });
-    rejects([&] {
-        DatasetSpec::parse(
-            R"({"version":"2.0.0","index":{"type":{"name":"fraction"}},"columns":[{"name":"x","type":{"name":"float32","extra":1}}]})");
-    });
+    for (
+        const auto invalid : {
+            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"image","unexpected":1}}})",
+            R"({"version":"2.0.0","index":{"type":"datetime"},"columns":{}})",
+            R"({"version":"2.0.0","index":{"type":"int64"},"columns":{}})",
+            R"({"version":"1.0.0","index":{"type":"fraction"},"columns":{}})",
+            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"oops"}}})",
+            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"int64"},"x":{"type":"int64"}}})",
+            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"":{"type":"object"}}})",
+            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"image","shape":[3,0,3]}}})",
+            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"image","shape":[4,5,3],"pixel_format":"unknown"}}})",
+            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"float32","extra":1}}})",
+            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"array","shape":[3]}}})",
+            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"array","shape":[3],"dtype":"object"}}})",
+            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":[]})",
+            R"({"version":"2.0.0","index":{"type":{"name":"fraction"}},"columns":{}})",
+            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":[{"name":"x","type":{"name":"object"}}]})",
+            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"object","type":"image"}}})",
+            R"({"version":"2.0.0","index":{"type":"fraction"},"index":{"type":"fraction"},"columns":{}})",
+        }) {
+        rejects([&] { (void)DatasetSpec::parse(invalid); });
+    }
     rejects([&] {
         auto bad = spec;
         bad.columns.emplace_back("camera", DataType::Bool);

@@ -11,7 +11,7 @@ nanobind_add_module(mpds_python module.cpp)
 set_target_properties(mpds_python PROPERTIES
   OUTPUT_NAME mpds_core
   LIBRARY_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
-target_link_libraries(mpds_python PRIVATE mpds::core)
+target_link_libraries(mpds_python PRIVATE mpds_core)
 if(MPDS_WITH_GSTREAMER_CUDA)
   target_include_directories(mpds_python PRIVATE "${PROJECT_SOURCE_DIR}/src")
   target_link_libraries(mpds_python PRIVATE CUDA::cuda_driver)

@@ -108,10 +108,8 @@ void test_main(int, char**) {
                                      ImageSpec{.shape = std::vector<std::size_t>{180, 320, 3},
                                                .pixel_format = PixelFormat::RGB24});
     create.columns["camera"].encoder = "gstreamer:nvh264enc";
-    create.columns["camera"].encoder_options = av::GStreamerEncoderOptions{
-        .properties = {{"bframes", 0}},
-        .device = Device{.type = DeviceType::CUDA, .index = 0},
-    };
+    create.columns["camera"].encoder_options = {{"bframes", "0"}};
+    create.columns["camera"].device = Device{.type = DeviceType::CUDA, .index = 0};
 
     auto writer = Dataset::create(file, std::move(create)).get();
     for (int i = 0; i < 6; ++i) {
@@ -122,9 +120,7 @@ void test_main(int, char**) {
 
     OpenOptions open;
     open.columns["camera"].decoder = "gstreamer:nvh264dec";
-    open.columns["camera"].decoder_options = av::GStreamerDecoderOptions{
-        .device = Device{.type = DeviceType::CUDA, .index = 0},
-    };
+    open.columns["camera"].device = Device{.type = DeviceType::CUDA, .index = 0};
     auto reader = Dataset::open(file, std::move(open)).get();
     auto first =
         std::get<std::shared_ptr<const Image>>(reader->read(Timestamp(1, 25)).get().at("camera"))

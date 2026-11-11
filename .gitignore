@@ -7,3 +7,4 @@ cmake-build-*/
 __pycache__/
 *.py[cod]
 pixi.lock
+.vscode/

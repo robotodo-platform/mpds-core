@@ -1,5 +1,6 @@
 # TODO: Empty Video Track Persistence
 
+**Classification:** Enhancement — non-blocking; not P0 or an M1 correctness gate.
 **Status:** Deferred — 3 November 2026; no implementation decision.
 
 ## Problem

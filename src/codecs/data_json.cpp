@@ -9,11 +9,6 @@ namespace {
 constexpr std::string_view JsonCodecUri = "urn:ietf:rfc:8259";
 }
 
-JsonEncoder::JsonEncoder(std::any options) {
-    if (options.has_value())
-        throw std::invalid_argument("JSON encoder does not support options");
-}
-
 void JsonEncoder::configure() {
     if (this->state_ == CodecState::Closed)
         throw std::logic_error("JSON encoder is closed");
@@ -67,11 +62,6 @@ void JsonEncoder::reset() {
 void JsonEncoder::close() noexcept {
     this->output_.clear();
     this->state_ = CodecState::Closed;
-}
-
-JsonDecoder::JsonDecoder(std::any options) {
-    if (options.has_value())
-        throw std::invalid_argument("JSON decoder does not support options");
 }
 
 void JsonDecoder::decode(DataSample sample) {

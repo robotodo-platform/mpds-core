@@ -3,10 +3,12 @@
 #include <array>
 #include <cstdint>
 #include <jsoncons/json.hpp>
+#include <jsoncons/json_cursor.hpp>
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
 #include <unordered_set>
+#include <vector>
 
 namespace mpds {
 namespace {
@@ -100,14 +102,14 @@ Json encode_dtype(const DType& dtype) {
         [&](const auto& type) {
             using T = std::decay_t<decltype(type)>;
             if constexpr (std::is_same_v<T, DataType>) {
-                result["name"] = name_of(type, scalar_names);
+                result["type"] = name_of(type, scalar_names);
             } else if constexpr (std::is_same_v<T, ArraySpec>) {
-                result["name"] = "array";
+                result["type"] = "array";
                 result["shape"] = encode_shape(type.shape);
                 result["dtype"] = name_of(type.dtype, scalar_names);
             } else {
                 type.validate();
-                result["name"] = "image";
+                result["type"] = "image";
                 if (type.shape)
                     result["shape"] = encode_shape(*type.shape);
                 if (type.pixel_format)
@@ -119,11 +121,10 @@ Json encode_dtype(const DType& dtype) {
 }
 
 DType decode_dtype(const Json& value) {
-    const auto name = string_field(value, "name");
+    const auto name = string_field(value, "type");
     if (name == "image") {
-        const auto expected_fields =
-            1u + static_cast<unsigned>(value.contains("shape")) +
-            static_cast<unsigned>(value.contains("pixel_format"));
+        const auto expected_fields = 1u + static_cast<unsigned>(value.contains("shape")) +
+                                     static_cast<unsigned>(value.contains("pixel_format"));
         size_is(value, expected_fields);
         ImageSpec image;
         if (value.contains("shape"))
@@ -142,6 +143,30 @@ DType decode_dtype(const Json& value) {
     }
     size_is(value, 1);
     return from_name(name, scalar_names);
+}
+
+// The DOM parser replaces duplicate object keys. Reject them before accepting
+// a schema so an ambiguous column declaration cannot silently disappear.
+void reject_duplicate_keys(const std::string& json) {
+    jsoncons::json_string_cursor cursor(json);
+    std::vector<std::unordered_set<std::string>> keys;
+    while (!cursor.done()) {
+        switch (cursor.current().event_type()) {
+        case jsoncons::staj_event_type::begin_object:
+            keys.emplace_back();
+            break;
+        case jsoncons::staj_event_type::end_object:
+            keys.pop_back();
+            break;
+        case jsoncons::staj_event_type::key:
+            if (!keys.back().insert(cursor.current().get<std::string>()).second)
+                throw std::invalid_argument("duplicate MPDS JSON key");
+            break;
+        default:
+            break;
+        }
+        cursor.next();
+    }
 }
 } // namespace
 
@@ -175,21 +200,19 @@ std::string DatasetSpec::serialize() const {
     this->validate();
     Json document = Json::object();
     document["version"] = "2.0.0";
-    document["index"]["type"]["name"] = "fraction";
-    document["columns"] = Json::array();
-    for (const auto& [name, type] : this->columns) {
-        Json column = Json::object();
-        column["name"] = name;
-        column["type"] = encode_dtype(type);
-        document["columns"].push_back(std::move(column));
-    }
+    document["index"]["type"] = "fraction";
+    document["columns"] = Json::object();
+    for (const auto& [name, type] : this->columns)
+        document["columns"][name] = encode_dtype(type);
     return document.to_string();
 }
 
 DatasetSpec DatasetSpec::parse(std::string_view text) {
     Json document;
     try {
-        document = Json::parse(std::string(text));
+        const std::string json(text);
+        reject_duplicate_keys(json);
+        document = Json::parse(json);
     } catch (const std::exception& e) {
         throw std::invalid_argument(std::string("invalid MPDS JSON: ") + e.what());
     }
@@ -198,25 +221,21 @@ DatasetSpec DatasetSpec::parse(std::string_view text) {
         throw std::invalid_argument("unsupported MPDS schema version");
     const auto& index = field(document, "index");
     size_is(index, 1);
-    const auto& index_type = field(index, "type");
-    size_is(index_type, 1);
-    const auto index_name = string_field(index_type, "name");
+    const auto index_name = string_field(index, "type");
     const auto index_dtype = from_name(index_name, scalar_names);
     if (index_dtype != DataType::Fraction)
         throw std::invalid_argument("only fraction indexes are supported");
 
     const auto& columns = field(document, "columns");
-    if (!columns.is_array())
-        throw std::invalid_argument("MPDS columns must be an array");
+    if (!columns.is_object())
+        throw std::invalid_argument("MPDS columns must be an object");
     DatasetSpec spec;
     spec.index = index_dtype;
-    std::unordered_set<std::string> names;
-    for (const auto& column : columns.array_range()) {
-        size_is(column, 2);
-        auto name = string_field(column, "name");
-        if (name.empty() || !names.insert(name).second)
-            throw std::invalid_argument("MPDS column names must be nonempty and unique");
-        spec.columns.emplace_back(std::move(name), decode_dtype(field(column, "type")));
+    for (const auto& column : columns.object_range()) {
+        auto name = std::string(column.key());
+        if (name.empty())
+            throw std::invalid_argument("MPDS column names must be nonempty");
+        spec.columns.emplace_back(std::move(name), decode_dtype(column.value()));
     }
     return spec;
 }

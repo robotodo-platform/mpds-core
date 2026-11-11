@@ -83,12 +83,12 @@ TensorImage::TensorImage(const Tensor& tensor, PixelFormat format)
         if (view.strides[view.ndim - 1] != 1 ||
             (rgb && view.strides[1] != 3) ||
             view.strides[0] < 0 ||
-            view.strides[0] > INT_MAX ||
+            view.strides[0] > std::numeric_limits<int>::max() ||
             static_cast<std::uint64_t>(view.strides[0]) < row_bytes)
             throw std::invalid_argument("tensor image layout requires packed pixels and rows");
         row_stride = static_cast<std::size_t>(view.strides[0]);
     }
-    if (row_stride > INT_MAX)
+    if (row_stride > std::numeric_limits<int>::max())
         throw std::invalid_argument("tensor image row stride exceeds supported range");
 
     const auto handle = std::shared_ptr<DLManagedTensorVersioned>(

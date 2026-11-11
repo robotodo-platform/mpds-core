@@ -3,7 +3,6 @@
 #include "mpds/codecs/codec.hpp"
 #include "mpds/datatypes/value.hpp"
 #include "mpds/utils/task.hpp"
-#include <any>
 #include <deque>
 #include <optional>
 #include <string>
@@ -48,7 +47,7 @@ class DataDecoder {
 // JavaScript text bridge is involved. Output is available synchronously.
 class JsonEncoder final : public DataEncoder {
   public:
-    explicit JsonEncoder(std::any options = {});
+    JsonEncoder() = default;
 
     CodecState state() const noexcept override {
         return this->state_;
@@ -69,7 +68,7 @@ class JsonEncoder final : public DataEncoder {
 
 class JsonDecoder final : public DataDecoder {
   public:
-    explicit JsonDecoder(std::any options = {});
+    JsonDecoder() = default;
 
     CodecState state() const noexcept override {
         return this->state_;

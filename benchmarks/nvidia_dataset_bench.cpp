@@ -51,13 +51,13 @@ encoder(bool gpu, int w, int h, int bf,
         in,
         gpu ? std::vector<mpds::av::detail::GStreamerElement>{
                   {.factory = "nvh264enc",
-                   .properties = {{"bframes", bf}, {"gop-size", 16}}},
+                   .properties = {{"bframes", std::to_string(bf)}, {"gop-size", "16"}}},
                   {.factory = "h264parse"}}
             : std::vector<mpds::av::detail::GStreamerElement>{
                   {.factory = "x264enc",
-                   .properties = {{"bframes", bf},
-                                  {"key-int-max", 16},
-                                  {"speed-preset", 1}}},
+                   .properties = {{"bframes", std::to_string(bf)},
+                                  {"key-int-max", "16"},
+                                  {"speed-preset", "1"}}},
                   {.factory = "h264parse"}},
         avc_caps(),
     };
@@ -70,7 +70,7 @@ encoder(bool gpu, int w, int h, int bf,
                                       .memory_feature = "memory:NVMM",
                                   }},
                              {.factory = "nvv4l2h264enc",
-                              .properties = {{"iframeinterval", 16}, {"idrinterval", 16}}},
+                              .properties = {{"iframeinterval", "16"}, {"idrinterval", "16"}}},
                              {.factory = "h264parse"}};
     } else if (gpu) {
         pipeline.cuda_context = shared_context;
@@ -91,7 +91,7 @@ decoder(bool gpu,
                   {.factory = "videoconvert"}}
             : std::vector<mpds::av::detail::GStreamerElement>{
                   {.factory = "h264parse"},
-                  {.factory = "avdec_h264", .properties = {{"max-threads", 4}}},
+                  {.factory = "avdec_h264", .properties = {{"max-threads", "4"}}},
                   {.factory = "videoconvert"}},
         GStreamerCaps{
             .media_type = "video/x-raw",

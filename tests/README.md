@@ -17,18 +17,18 @@ CTest enumerates the executables automatically, not individual assertions.
 - `fixtures/`: reusable data for tests, such as MP4 and MessagePack files.
 - `scripts/` (project root): FFprobe and browser transport helpers, not
   independently discovered C++ tests.
-- `test_codecs/test_av_webcodecs/`: C++ fixtures built for Emscripten when
-  `MPDS_BUILD_WEB_TEST_FIXTURES` is enabled.
+- `test_codecs/test_av_webcodecs/`: C++ fixtures built by the standalone
+  Emscripten test project.
 - `test_codecs/test_av_gstreamer/`: GStreamer-specific C++ tests; hardware
   modes are gated by backend capabilities and opt-in hardware options.
 
 Run registered native tests:
 
 ```sh
-ctest --test-dir build/pixi --output-on-failure
-ctest --test-dir build/pixi -L unit --output-on-failure
-ctest --test-dir build/pixi -L integration --output-on-failure
-ctest --test-dir build/pixi -L hardware --output-on-failure
+ctest --test-dir build/tests --output-on-failure
+ctest --test-dir build/tests -L unit --output-on-failure
+ctest --test-dir build/tests -L integration --output-on-failure
+ctest --test-dir build/tests -L hardware --output-on-failure
 ```
 
 The CMake Tools extension exposes these CTest entries in VS Code's

@@ -3,9 +3,9 @@
 #ifdef MPDS_TEST_GSTREAMER_IMAGE
 #include "mpds/codecs/gstreamer.hpp"
 #endif
-#include <any>
 #include <array>
 #include <cassert>
+#include <map>
 #include <stdexcept>
 #include <string>
 
@@ -96,13 +96,11 @@ void verify_round_trip(bool video) {
 }
 
 void verify_encoder_selection() {
-    auto expect_invalid_selector = [](DType spec, std::string encoder,
-                                      std::any encoder_options = {}) {
+    auto expect_invalid_selector = [](DType spec, std::string encoder) {
         auto file = std::make_shared<utils::MemoryFile>();
         CreateOptions options;
         options.spec.columns.emplace_back("value", std::move(spec));
         options.columns["value"].encoder = std::move(encoder);
-        options.columns["value"].encoder_options = std::move(encoder_options);
         try {
             (void)test::create_dataset(file, std::move(options));
             assert(false && "invalid encoder selector should be rejected");
@@ -123,6 +121,18 @@ void verify_encoder_selection() {
         } catch (const std::invalid_argument&) {
         }
     }
+    {
+        auto file = std::make_shared<utils::MemoryFile>();
+        CreateOptions options;
+        options.spec.columns.emplace_back("annotations", DataType::Object);
+        options.columns["annotations"].encoder = "json";
+        options.columns["annotations"].encoder_options = {{"unsupported", "1"}};
+        try {
+            (void)test::create_dataset(file, std::move(options));
+            assert(false && "JSON encoder must reject unsupported options");
+        } catch (const std::invalid_argument&) {
+        }
+    }
 #ifdef MPDS_TEST_GSTREAMER_IMAGE
     {
         auto file = std::make_shared<utils::MemoryFile>();
@@ -138,8 +148,6 @@ void verify_encoder_selection() {
     }
     expect_invalid_selector(test::video_image_spec(), "h264");
     expect_invalid_selector(test::video_image_spec(), "gstreamer");
-    expect_invalid_selector(test::video_image_spec(), "gstreamer:x264enc",
-                            av::GStreamerDecoderOptions{});
     {
         auto file = std::make_shared<utils::MemoryFile>();
         CreateOptions options;
@@ -190,6 +198,23 @@ void verify_encoder_selection() {
         }
     }
 #endif
+    {
+        auto file = std::make_shared<utils::MemoryFile>();
+        CreateOptions options;
+        options.spec.columns.emplace_back("annotations", DataType::Object);
+        auto writer = test::create_dataset(file, std::move(options));
+        writer->write(Timestamp{0, 25}, Row{{"annotations", annotation("car", 90)}}).get();
+        writer->close().get();
+
+        OpenOptions invalid;
+        invalid.columns["annotations"].decoder = "json";
+        invalid.columns["annotations"].decoder_options = {{"unsupported", "1"}};
+        try {
+            (void)test::open_dataset(file, std::move(invalid));
+            assert(false && "JSON decoder must reject unsupported options");
+        } catch (const std::invalid_argument&) {
+        }
+    }
 }
 
 } // namespace

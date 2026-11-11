@@ -240,52 +240,12 @@ void configure_element(GstElement* element, const GStreamerElement& spec) {
         const auto type = G_PARAM_SPEC_VALUE_TYPE(property);
         GValue value = G_VALUE_INIT;
         g_value_init(&value, type);
-        const bool converted = std::visit(
-            [&](const auto& v) -> bool {
-                using T = std::decay_t<decltype(v)>;
-                if constexpr (std::is_same_v<T, std::string>) {
-                    if (type == G_TYPE_STRING) {
-                        g_value_set_string(&value, v.c_str());
-                        return true;
-                    }
-                    return gst_value_deserialize(&value, v.c_str());
-                } else if constexpr (std::is_same_v<T, bool>) {
-                    if (type != G_TYPE_BOOLEAN)
-                        return false;
-                    g_value_set_boolean(&value, v);
-                    return true;
-                } else if constexpr (std::is_same_v<T, double>) {
-                    if (type == G_TYPE_DOUBLE)
-                        g_value_set_double(&value, v);
-                    else if (type == G_TYPE_FLOAT)
-                        g_value_set_float(&value, static_cast<float>(v));
-                    else
-                        return false;
-                    return true;
-                } else {
-                    if (G_TYPE_IS_ENUM(type) && v >= INT_MIN && v <= INT_MAX)
-                        g_value_set_enum(&value, static_cast<int>(v));
-                    else if (G_TYPE_IS_FLAGS(type) && v >= 0 && v <= UINT_MAX)
-                        g_value_set_flags(&value, static_cast<guint>(v));
-                    else if (type == G_TYPE_UINT && v >= 0 && v <= UINT_MAX)
-                        g_value_set_uint(&value, static_cast<guint>(v));
-                    else if (type == G_TYPE_INT && v >= INT_MIN && v <= INT_MAX)
-                        g_value_set_int(&value, static_cast<int>(v));
-                    else if (type == G_TYPE_INT64)
-                        g_value_set_int64(&value, v);
-                    else if (type == G_TYPE_UINT64 && v >= 0)
-                        g_value_set_uint64(&value, static_cast<guint64>(v));
-                    else if (type == G_TYPE_BOOLEAN)
-                        g_value_set_boolean(&value, v != 0);
-                    else
-                        return false;
-                    return true;
-                }
-            },
-            input.value);
+        const bool converted = type == G_TYPE_STRING
+                                   ? (g_value_set_string(&value, input.c_str()), true)
+                                   : gst_value_deserialize(&value, input.c_str());
         if (!converted) {
             g_value_unset(&value);
-            throw std::invalid_argument("unsupported GStreamer property type: " + name);
+            throw std::invalid_argument("invalid GStreamer property value: " + name);
         }
 
         // GObject otherwise clamps some out-of-range values (or merely
@@ -2263,11 +2223,9 @@ std::string default_decoder(std::string_view media, std::optional<Device> device
     throw std::invalid_argument("unsupported GStreamer decoder media: " + std::string(media));
 }
 
-void append_property(GStreamerProperties& properties, std::string key, int value) {
-    for (const auto& [name, _] : properties)
-        if (name == key)
-            throw std::invalid_argument("conflicting GStreamer property: " + key);
-    properties.emplace_back(std::move(key), value);
+void append_property(std::map<std::string, std::string>& properties, std::string key, int value) {
+    if (!properties.emplace(key, std::to_string(value)).second)
+        throw std::invalid_argument("conflicting GStreamer property: " + key);
 }
 
 std::string select_device_plugin(std::string plugin, std::optional<Device> device) {
@@ -2319,7 +2277,7 @@ std::string select_device_plugin(std::string plugin, std::optional<Device> devic
     throw std::invalid_argument("selected GStreamer codec cannot target the requested CUDA device");
 }
 
-void apply_device(GStreamerProperties& properties, std::string_view plugin,
+void apply_device(std::map<std::string, std::string>& properties, std::string_view plugin,
                   std::optional<Device> device) {
     if (device && device->type == DeviceType::CUDA &&
         nvidia_backend(plugin) == NvidiaBackend::V4L2)
@@ -2400,9 +2358,9 @@ GStreamerPipeline encoder_pipeline(const VideoConfig& config,
                         .strings = {{"format", "RGB"}},
                     },
             });
-        GStreamerProperties cuda_properties;
+        std::map<std::string, std::string> cuda_properties;
         if (options.device && options.device->type == DeviceType::CUDA)
-            cuda_properties.emplace_back("cuda-device-id", options.device->index);
+            cuda_properties.emplace("cuda-device-id", std::to_string(options.device->index));
         pipeline.elements.push_back(
             GStreamerElement{.factory = "cudaupload", .properties = cuda_properties});
         pipeline.elements.push_back(GStreamerElement{

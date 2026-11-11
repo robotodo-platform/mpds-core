@@ -9,6 +9,7 @@
 #include "decode_order_clock.hpp"
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <climits>
 #include <cmath>
 #include <deque>
@@ -653,6 +654,26 @@ namespace {
 using DecoderSession = WebCodecsCodecBackend<Packet, VideoFrame>;
 using EncoderSession = WebCodecsCodecBackend<EncoderInput, Packet>;
 
+struct WebCodecsEncoderOptions {
+    std::uint32_t key_frame_interval = 30;
+};
+
+WebCodecsEncoderOptions parse_encoder_options(std::map<std::string, std::string> options) {
+    WebCodecsEncoderOptions result;
+    if (auto interval = options.find("key_frame_interval"); interval != options.end()) {
+        const auto& text = interval->second;
+        const auto [end, error] =
+            std::from_chars(text.data(), text.data() + text.size(), result.key_frame_interval);
+        if (error != std::errc{} || end != text.data() + text.size() ||
+            result.key_frame_interval == 0)
+            throw std::invalid_argument("invalid WebCodecs key_frame_interval: " + text);
+        options.erase(interval);
+    }
+    if (!options.empty())
+        throw std::invalid_argument("unknown WebCodecs encoder option: " + options.begin()->first);
+    return result;
+}
+
 BrowserH264EncoderConfig browser_config(const VideoConfig& config,
                                         WebCodecsEncoderOptions options) {
     if (config.input_pixel_format != PixelFormat::RGB24 &&
@@ -722,7 +743,7 @@ class DecoderState {
 
 class BrowserVideoDecoder final : public VideoDecoder {
   public:
-    explicit BrowserVideoDecoder(std::string codec, utils::Schedule init, WebCodecsDecoderOptions)
+    explicit BrowserVideoDecoder(std::string codec, utils::Schedule init)
         : schedule_(std::move(init)), state_(std::make_shared<DecoderState>()),
           codec_(std::move(codec)) {
         if (!schedule_)
@@ -1155,13 +1176,17 @@ class BrowserVideoEncoder final : public VideoEncoder {
 } // namespace
 
 std::unique_ptr<VideoDecoder> make_webcodecs_decoder(std::string_view codec, utils::Schedule init,
-                                                     WebCodecsDecoderOptions options) {
-    return std::make_unique<BrowserVideoDecoder>(std::string(codec), std::move(init), options);
+                                                     std::map<std::string, std::string> options) {
+    if (!options.empty())
+        throw std::invalid_argument("WebCodecs decoder does not support option: " +
+                                    options.begin()->first);
+    return std::make_unique<BrowserVideoDecoder>(std::string(codec), std::move(init));
 }
 
 std::unique_ptr<VideoEncoder> make_webcodecs_encoder(std::string_view codec, utils::Schedule init,
-                                                     WebCodecsEncoderOptions options) {
-    return std::make_unique<BrowserVideoEncoder>(std::string(codec), std::move(init), options);
+                                                     std::map<std::string, std::string> options) {
+    return std::make_unique<BrowserVideoEncoder>(std::string(codec), std::move(init),
+                                                 parse_encoder_options(std::move(options)));
 }
 
 } // namespace mpds::av

@@ -1,77 +1,84 @@
 # Development Plan R3
 
-**Goal:** Deliver `mpds-core` as the C++ video/MP4 correctness and performance
-engine for `mpds-python`, including native NVIDIA/Jetson and real
-WebAssembly/WebCodecs backends. Dataset currently supports video `Image` columns
-and structured JSON `Object` columns; additional scalar, array/tensor and
-structured-data formats remain active P0 work. The V2 `DatasetSpec` is the sole
-metadata model. V1 compatibility, generic handler registries and custom codec
-registration remain out of scope.
+**Goal:** Close the functionality gap with the currently shipped
+`mpds-python` `MPDataset` implementation (`packages/mpds/dataset/stdv1.py`)
+using `mpds-core` as the native engine, and validate the resulting Dataset
+workflows on CUDA and Jetson. Preserve the useful Python API and behavior,
+not the V1 storage implementation or handler architecture. The V2
+`DatasetSpec` remains the only native metadata contract. JS/WASM delivery,
+general performance tuning and unrelated enhancements follow this work.
 
-**Status — 9 November 2026:** M0 API consolidation and the MP4 video/data
+**Status — 11 November 2026:** M0 API consolidation and the MP4 video/data
 sample contracts are in place. The native x86 build passed **24/24 configured
 CTest cases**, including Python Dataset and JSON Dataset tests; this build does
 not enable NVIDIA hardware tests. M3a's Python binding has Image and JSON Object
-round-trip coverage. This is native test evidence, **not** M1/M2 completion or
-performance parity. Earlier targeted async/Fraction/adversarial ASAN passes had
-leak detection disabled. Real Chromium/Firefox verification remains open; a
-host-only WASM syntax check is not a browser test. **Jetson/NVMM validation is
-deferred by decision**, and prior results in [platforms.md](platforms.md) are
-historical, configuration-specific evidence. Performance reports were
-checkpointed before the Dataset cleanup.
+round-trip coverage. The schema JSON was simplified to string types and
+name-keyed columns; the latest targeted native CTest run passed 19/19 tests.
+This is native test evidence, **not** mpds-python feature parity or current
+Jetson/CUDA verification. Earlier hardware and browser results in
+[platforms.md](platforms.md) are configuration-specific historical evidence.
 
-**P1.5 — Image/tensor interoperability:** Replace the bespoke C++
-`Tensor` implementation with a thin DLPack-capable storage/view wrapper for
-both Images and future tensor-valued Dataset columns. `Image::tensor()` returns
-**one** tensor: it may convert pixel formats and allocate when needed, but
-must preserve zero-copy for compatible layouts. CPU/CUDA lifetime and stream
-ownership must be correct. [Architecture and test plan](reports/image-tensor-interop.md).
+**Interop implementation checkpoint:** The core DLPack-capable CPU/CUDA image
+path exists. Its **current-tree CUDA/Jetson validation is now P0**, tied to
+Python parity rather than a later optional optimization. `Image::tensor()`
+returns one tensor and may convert pixel formats, but must preserve zero-copy
+for compatible layouts. See [interop evidence](reports/image-tensor-interop.md).
 
-## Stage 1 — Deliver a usable release
+## Immediate priorities — Python parity and hardware validation
 
-Stage 1 is a **delivery gate**, ordered by dependency rather than by the old
-engineering milestone numbers:
+1. **P0 — Python functionality parity (M3b + M5).** Compare the exported
+   `mpds-python` `MPDataset` behavior against the native core and thin binding.
+   Close missing data-format and Dataset API gaps, retaining existing Python
+   convenience operations in Python rather than duplicating them in C++.
+   Test equivalent workloads against the existing implementation. Do **not**
+   implement V1 parsing or carry over the PyAV/handler pipeline.
+2. **P0 — CUDA and Jetson validation (M0.5 + M1).** Exercise *current-tree*
+   C++ and Python Dataset create/write/close/reopen/read, exact timestamps,
+   random seeks, CPU/GPU Image ownership and DLPack stream semantics on
+   available RTX CUDA and Jetson hardware. Report support by device, BSP,
+   GStreamer version, codec and pixel format. Distinguish known upstream
+   failures from MPDS regressions; do not add device-specific workarounds.
+3. **P1 — Packaging required for parity testing (M6).** Validate the actual
+   installed Python/native package and its GStreamer dependencies on target
+   systems; stabilize broader distribution after parity and hardware gates.
 
-1. **Correctness (M1, with only necessary M0 cleanup).** Complete the supported
-   Dataset write/close/open/read contract, seek/frame identity, error handling,
-   filesystem and empty-writer semantics. Verify native C++ and real-browser
-   WebCodecs paths. Do not expand the format or hardware matrix to declare this
-   gate complete; document precisely what ships and what is unsupported.
-2. **Python and JavaScript bindings (M3).** Ship thin, usable bindings over the
-   same C++ Dataset implementation. Complete the Python facade and implement
-   the JS/WASM facade, with matching supported Image/JSON data semantics,
-   async behavior appropriate to each runtime, and runnable round-trip examples.
-   Do not create an independent Python or JS storage/codec engine.
-3. **Packaging (M6).** Produce reproducible installable native C++ artifacts,
-   Python wheels, and a JS/WASM package; verify fresh installs, runtime
-   dependencies, and end-to-end round-trips from the installed artifacts.
+**Parity inventory (current `mpds-python` public implementation):**
 
-**Stage 1 exit:** A user can install the supported Python and JS packages and
-successfully create, close, reopen, and read a Dataset on their supported
-platform, with known failure cases handled correctly. Passing in-tree tests
-alone does not constitute delivery.
+| Behavior | Current mpds-core / proof-of-concept | Next work |
+| --- | --- | --- |
+| Video/Image + JSON Object read/write | Native and Python PoC round-trips | Python API equivalence and hardware validation |
+| Tensor/NumPy and ArrayCodec data tracks | DLPack interop exists; Dataset data codecs absent | Implement standards-aligned nonvideo Dataset storage/round-trips |
+| Schema/metadata and per-column configuration | V2 `DatasetSpec`, runtime backend options | Expose consistent Python schema and device/codec choices |
+| `append` (including implicit time), intervals | Explicit timestamp `write` only | Restore Python append semantics and define clock/duration mapping |
+| `get`, selection, views, sparse column access | Native `read` exact/previous; thin Python PoC | Complete Python facade and matching missing-value errors |
+| `traverse`, iteration, count, timeline, time bases | Native batch/range primitives; Python PoC lacks facade | Expose count/coordinate queries and Python iteration/views |
+| Interpolation, NumPy/pandas conversions, display | Python-side functionality in existing implementation | Reuse/adapt Python-level conveniences; no C++ equivalents |
+| Path and file-like resource handling | Native path/FileIO; Python PoC path only | Validate required file-like I/O and lifetime behavior |
 
-**Stage 2:** Performance-parity tuning (M2), remaining nonvideo formats (M5),
-broader DLPack/CUDA/multi-GPU/Jetson coverage (M0.5), and further backend
-optimization. Address Stage 2 issues during Stage 1 only if they block
-correctness, binding usability, or packaging on a supported platform. Existing
-implemented JSON, concurrency, and interop work is retained; Stage 2 is not a
-reason to remove working features.
+**Immediate exit gate:** The new Python facade passes representative
+equivalence/round-trip tests for the supported feature set and the current
+native Dataset passes explicit CUDA and Jetson test matrices. Unimplemented
+features and unsupported hardware combinations are reported, not silently
+reclassified as working. A successful x86 CTest run alone is insufficient.
+
+**After these gates:** JS/WASM facade (M3c), comprehensive distribution (M6),
+remaining performance parity/tuning (M2) and non-blocking enhancements.
 
 ## Milestones
 
 | Priority / milestone | Scope | Exit criterion |
 | --- | --- | --- |
-| **Stage 1 prerequisite — M0, active** | Consolidate only what delivery needs | One current Dataset path; no redundant codec or storage engines; native correctness tests pass |
-| **Stage 1 / 1 — M1, active** | Correctness and persistence | Native and supported WebCodecs round-trips, seeking, EOS, error handling, and agreed filesystem/empty-writer semantics |
-| **Stage 1 / 2 — M3a, PoC passed** | Python Dataset proof of concept | Runnable Image and JSON Object round-trips through the C++ Dataset |
-| **Stage 1 / 2 — M3b, active** | Deliver mpds-python binding | Usable thin Python API with installed-package round-trips and appropriate runtime/error behavior |
-| **Stage 1 / 2 — M3c, planned** | Deliver mpds-js binding | Usable JS/WASM Dataset API using the same C++ implementation, verified in a real browser |
-| **Stage 1 / 3 — M6, planned** | Packaging and distribution | Installable, reproducible native, Python, and JS/WASM packages with clean-install integration checks |
+| **M0 — mostly complete** | Core API/architecture | One Dataset engine and codec/container contract; native tests |
+| **P0 — M3b, active** | Bridge existing mpds-python API | Existing public Dataset operations and Python value semantics work via core |
+| **P0 — M5, partial** | Fill nonvideo functionality gap | Tensor/array data formats and corresponding Python round-trips |
+| **P0 — M0.5 + M1, active** | Current-tree CUDA and Jetson validation | Device-specific end-to-end correctness and ownership matrix |
+| **M3a — PoC passed** | Minimal Python Dataset binding | Image and JSON Object native round-trips |
+| **M1 — ongoing** | Core correctness for supported operations | Native round-trips, seeking, EOS, error handling |
+| **P1 — M6, partial** | Python/native packaging for validation | Installed-package round-trips on CUDA/Jetson and development hosts |
+| **Later — M3c** | Deliver mpds-js binding | Usable JS/WASM Dataset API using the same C++ implementation, verified in a real browser |
+| **Later — M6** | Broader packaging/distribution | Reproducible C++, Python, JS/WASM releases |
 | **M4 — P1 — completed 6 November 2026** | Add Dataset concurrency where needed | Overlapping reads on one Dataset, ordered concurrent write submissions, parallel direct encoders; no live read/write of unfinished MP4 |
-| **Stage 2 — M2** | Performance parity and tuning | Matched PyAV/TorchCodec baselines; address measured overhead without relaxing correctness |
-| **Stage 2 — M5, JSON implemented** | Additional nonvideo formats | Standard-compliant scalar, array/tensor and other data columns with round-trip validation |
-| **Stage 2 — M0.5, core implemented** | Broader DLPack/CUDA interop | Extend already implemented CPU/CUDA paths to more devices/frameworks as separately validated |
+| **Later — M2** | Performance parity and tuning | Matched PyAV/TorchCodec baselines; address measured overhead without relaxing correctness |
 
 ### M0 — Current consolidation and API gate
 
@@ -133,10 +140,10 @@ reason to remove working features.
 - [ ] Review whether encoder bitrate/framerate preferences should be
   separated further from required stream configuration. Keep the existing
   concrete typed backend factories; no additional hierarchy or adapter.
-- [ ] Rerun the current tree on actual WASM/browser targets; distinguish
-  unsupported codec combinations from regressions. Jetson is explicitly
-  deferred. Do not claim full cross-platform M0 completion from native-only
-  tests.
+- [ ] Revalidate the current tree on CUDA and Jetson as part of the P0
+  hardware matrix; rerun actual WASM/browser tests before claiming browser
+  support for the changed API. Do not claim cross-platform completion from
+  native x86 tests.
 - [ ] Remove stale contracts/docs as part of every affected change. Avoid
   additional legacy, compatibility, or workaround paths.
 
@@ -176,8 +183,11 @@ reason to remove working features.
   consumer stream. CUDA events replace context-wide host synchronization.
   A consumer omitting `stream` retains a stream-local blocking fallback.
   CuPy is an optional test dependency.
-- [ ] Validate PyTorch CUDA (unavailable locally), multi-GPU/cross-device
-  behavior, and end-to-end transfer/throughput overhead. Synthetic stream
+- [ ] **P0 hardware validation:** Retest the current Dataset and Python
+  binding on CUDA and Jetson, including stream-aware DLPack ownership,
+  mixed CPU/GPU input, device-resident output and frame/timestamp identity.
+  Cover PyTorch CUDA when installed, and document untested multi-GPU or
+  cross-device behavior rather than inferring support. Synthetic stream
   benchmarks on RTX 4060: event handoff 0.365 µs/call vs idle
   `cuCtxSynchronize()` 0.160 µs/call (3000 iterations); with an unrelated
   128 MiB GPU transfer, event submission 4.82 µs vs a context barrier
@@ -185,7 +195,8 @@ reason to remove working features.
   Standalone native CUDA
   NV12/I420 `Image::tensor()` one-shot conversion is not supported;
   NVDEC's GPU-output pipeline performs RGB24 conversion via `cudaconvert`.
-  Jetson/NVMM remains deferred; WASM must not acquire CUDA/Torch dependencies.
+  Jetson/NVMM is now an explicit validation target; WASM must not acquire
+  CUDA/Torch dependencies.
 
 Source-level contract, evaluated alternatives, feasibility blockers and
 acceptance tests: [P0 interop review](reports/image-tensor-interop.md).
@@ -204,13 +215,6 @@ acceptance tests: [P0 interop review](reports/image-tensor-interop.md).
   tests pass in the current build; remaining M1 items below are still open.
   Non-blocking test-quality follow-ups are backlogged in
   [Dataset seek test hardening](todos/dataset-seek-test-hardening.md).
-- [ ] Establish failure-safe filesystem creation. Currently opening a new
-  `DiskFile` can truncate the target before all schema/codec validation.
-  Preflight ordering and atomic commit/rollback are **architecture decisions**;
-  do not silently introduce a new persistence policy.
-- [ ] Define zero-sample track/dataset finalization at the codec/container
-  boundary and writer destruction without `close()`; do not silently treat
-  a failed/unfinished write as committed.
 - [ ] Reverify independent seeking when track keyframe boundaries differ,
   B-frame reorder and exact PTS/DTS identity, open-GOP roll/preroll semantics,
   EOS/delayed output, cancellation, failure recovery and actual sample-entry
@@ -219,15 +223,25 @@ acceptance tests: [P0 interop review](reports/image-tensor-interop.md).
 - [ ] Verify WebCodecs-originated asynchronous errors, long-stream resource
   limits and unusual frame geometry/color metadata in real browsers. HEVC
   remains unverified on an HEVC-capable browser.
-- [ ] Retest hardware device ownership, frame mapping and exact seek/encode
-  on validated Jetson software/BSP configurations. Thor V4L2 B-frame PTS/DTS
+- [ ] **P0:** Retest hardware device ownership, frame mapping and exact
+  seek/encode on validated Jetson software/BSP configurations. Thor V4L2 B-frame PTS/DTS
   mapping and Orin R35 trailing-group/picture identity are upstream problems;
   use only independently validated combinations, with no MPDS-side
   timestamp substitution or hidden workaround.
 - [ ] Validate external CUDA tensor ownership/synchronization and cross-GPU
   input handling. Mixed CPU/CUDA RGB24 and NV12 input to one NVENC stream,
-  including caps renegotiation, is validated on RTX 4060. Jetson/NVMM tests
-  remain deferred.
+  including caps renegotiation, is validated on RTX 4060. Run current-tree
+  Jetson/NVMM and CUDA Dataset integration tests independently.
+
+### Non-blocking Dataset enhancements (not P0)
+
+- [ ] Ordinary MP4 schema inference and optional complete schema override in
+  `OpenOptions`. See [proposal](todos/dataset-schema-inference-override.md).
+- [ ] Failure-safe file creation/atomic commit policy; current path-based
+  creation can truncate a target before schema/codec preflight. Specify the
+  desired persistence contract before implementation.
+- [ ] Empty-track and zero-sample Dataset persistence, plus incomplete-writer
+  lifecycle semantics. See [proposal](todos/empty-video-track-persistence.md).
 
 ### M2 — Performance and independent comparison
 
@@ -467,7 +481,7 @@ acceptance tests: [P0 interop review](reports/image-tensor-interop.md).
   Preliminary CPU-only PyAV 19/libavcodec 63 controls on the same MP4 bytes
   show similar performance to MPDS, but differ in demux/materialization
   boundaries. Broader and fully matched PyAV/lifecycle comparisons remain
-  outstanding; Jetson is deferred.
+  outstanding; Jetson benchmarking was not part of that comparison.
 - [ ] Investigate native HD seek/reset, unnecessary decoding/flushes,
   repeated encoder/decoder initialization, CPU I420 packing, GPU-to-CPU
   transfers and device context ownership. Preserve the existing direct-input
@@ -502,21 +516,33 @@ acceptance tests: [P0 interop review](reports/image-tensor-interop.md).
 
 Detailed PoC boundary and sequence: [Python binding evaluation](reports/python-dataset-bindings.md).
 
-### M3b — Stage 1 Python binding delivery (after correctness gate)
+### M3b — P0 Python functionality parity with existing mpds-python
 
 - [ ] Reuse and extend the M3a binding; do not introduce a second native
   engine or duplicate the Dataset call paths.
-- [ ] Preserve the existing Python-facing Image and JSON Object behavior,
-  including missing-coordinate errors, while migrating the remaining facade
-  to V2; no V1 translator, parallel PyAV engine, handler registry or
-  speculative feature-codec support.
-- [ ] Verify create/write/close/open/read and supported Image/JSON value
-  conversions through the installed Python binding, including error paths.
-  Python file-object I/O and device-array expansion require separate
-  justification; performance comparisons belong to Stage 2.
+- [ ] Use `packages/mpds/dataset/stdv1.py` and its public tests as the
+  functional baseline, not a blueprint for internal architecture. Map and
+  port equivalent tests for creation/opening, metadata, selection, count,
+  timeline, read/get, sparse access, traversal, append and resource lifetime.
+- [ ] Expose the existing native range/batch/previous-sample primitives and
+  any narrowly needed per-column timestamp/count queries. Implement Python
+  views, interpolation, conversion to NumPy/pandas, display, and ergonomic
+  indexing in Python; do not duplicate them in C++.
+- [ ] Recover implicit per-column timestamps and intervals from the existing
+  Python contract. Specify how exact Fraction clocks, MP4 timescales and
+  sample duration interact before implementing a default; no silent rounding.
+- [ ] Support Python Image/NumPy/tensor input/output, JSON objects and the
+  missing data formats tracked under M5. Preserve missing-coordinate and
+  unsupported-type errors; never silently substitute values or copy GPU
+  memory to CPU.
+- [ ] Verify path and required Python file-like resource handling, data
+  ownership after Dataset close, and native device/codec option forwarding.
+  Run equivalent workload fixtures against current mpds-python and the new
+  facade, plus clean-install tests on supported CUDA/Jetson configurations.
+  No V1 translator, parallel PyAV engine or handler registry.
   See [Python binding evaluation](reports/python-dataset-bindings.md).
 
-### M3c — Stage 1 JavaScript/WASM binding delivery
+### M3c — Later JavaScript/WASM binding delivery
 
 - [ ] Expose the same supported V2 Dataset operations and Image/JSON values
   through a thin JS facade over the Emscripten/WebCodecs implementation.
@@ -572,12 +598,13 @@ dependency-only suppressions.
 Finalized MP4 readers are in scope. Live reading of an MP4 while it is still
 being written is not.
 
-### M5 — P0 Additional nonvideo Dataset formats
+### M5 — P0 Nonvideo format parity with current mpds-python
 
-**Partially implemented: JSON Object columns are supported end-to-end.** Add
-remaining scalar, array/tensor and structured-data formats to the existing V2
-Dataset path; do not revive V1, add a parallel Dataset engine, or introduce a
-generic codec registry merely to accommodate new types.
+**Partially implemented: JSON Object columns are supported end-to-end.**
+Prioritize the tensor/NumPy and ArrayCodec round-trips provided by the current
+Python handlers, then remaining scalar/array representations needed by real
+Python Dataset workflows. Use the existing V2 Dataset path; do not revive V1,
+add another storage engine, or introduce a generic codec registry.
 
 **9 November 2026 MP4 foundation:** The container now has one `add_track`
 contract (`TrackInfo{title, kind, timescale}`) and one codec-facing read/write
@@ -597,8 +624,10 @@ sample-entry authoring and lossless remuxing are intentionally unsupported.
 The V2 `Dataset` API remains unchanged. GPAC interleaving correctness still
 depends on the pinned dependency fix documented in the interleaving TODO.
 
-- [ ] Specify scalar, array/tensor, and additional structured-data
-  representations (including NPY where appropriate) against existing MP4/ISO
+- [ ] Compare current `mpds-python` JSON, NumPy and ArrayCodec handler
+  fixtures with the native value/storage contracts. Specify scalar,
+  array/tensor and additional structured-data representations (including NPY
+  where appropriate) against existing MP4/ISO
   BMFF sample-entry and metadata standards. JSON already uses the RFC 8259
   media codec URI. Preserve standards-compliant track and sample-description
   flexibility; do not invent a hardcoded MPDS-only interpretation.
@@ -615,22 +644,23 @@ depends on the pinned dependency fix documented in the interleaving TODO.
   video and `urim` data codecs, with no obsolete remux path.
 - [ ] Add remaining scalar and array/tensor formats to the same Dataset/MP4
   lifecycle and concurrency model; do not add a parallel storage path.
-- [ ] Extend tests for multiple data sample descriptions, empty data tracks,
-  error propagation and resource ownership. Expand the Python facade on top
-  of the same core rather than maintaining a separate path.
+- [ ] Extend tests for multiple data sample descriptions, error propagation
+  and resource ownership. Expand the Python facade on top of the same core
+  rather than maintaining a separate path. Empty-track persistence is a
+  [non-blocking enhancement](todos/empty-video-track-persistence.md).
 
-### M6 — Stage 1 Packaging and distribution
+### M6 — P1 Installed-package validation; broader distribution later
 
 **Planned, not yet completed.** Treat deployable artifacts as an active
 milestone, distinct from codec/performance implementation.
 
-- [ ] Define and build installable native C++, Python wheel, and JS/WASM
-  package outputs, with reproducible builds and clean-install checks.
+- [ ] Prioritize reproducible native and Python package installation for
+  current-tree parity/CUDA/Jetson tests; broaden to JS/WASM after those gates.
 - [ ] Resolve GStreamer/Orc runtime distribution and native CUDA dependency
   boundaries without shipping benchmark-only replacements as production.
-- [ ] Run Dataset round-trips using the installed Python and JS packages,
-  not just the source-tree build. Validate each claimed platform and keep
-  unverified browsers/hardware explicitly marked as such.
+- [ ] Run Dataset round-trips using installed Python artifacts on the selected
+  hardware, not just the source-tree build. Add JS installed-package checks
+  when the later JS facade is ready; mark unverified platforms explicitly.
 
 ## Platform and implementation evidence
 

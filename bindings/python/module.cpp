@@ -1,5 +1,4 @@
 #include "mpds/dataset.hpp"
-#include "mpds/codecs/gstreamer.hpp"
 #ifdef MPDS_HAS_GSTREAMER_CUDA
 #include "utils/cuda_sync.hpp"
 #endif
@@ -159,24 +158,34 @@ NB_MODULE(mpds_core, module) {
     nb::class_<ColumnCreateOptions>(module, "ColumnCreateOptions")
         .def(
             "__init__",
-            [](ColumnCreateOptions* self, std::string encoder, std::optional<Device> device) {
+            [](ColumnCreateOptions* self, std::string encoder, std::optional<Device> device,
+               std::map<std::string, std::string> encoder_options) {
                 new (self) ColumnCreateOptions();
                 self->encoder = std::move(encoder);
-                if (device)
-                    self->encoder_options = av::GStreamerEncoderOptions{.device = *device};
+                self->device = std::move(device);
+                self->encoder_options = std::move(encoder_options);
             },
-            "encoder"_a = "", "device"_a = nb::none());
+            "encoder"_a = "", "device"_a = nb::none(),
+            "encoder_options"_a = std::map<std::string, std::string>{})
+        .def_rw("encoder", &ColumnCreateOptions::encoder)
+        .def_rw("device", &ColumnCreateOptions::device)
+        .def_rw("encoder_options", &ColumnCreateOptions::encoder_options);
 
     nb::class_<ColumnOpenOptions>(module, "ColumnOpenOptions")
         .def(
             "__init__",
-            [](ColumnOpenOptions* self, std::string decoder, std::optional<Device> device) {
+            [](ColumnOpenOptions* self, std::string decoder, std::optional<Device> device,
+               std::map<std::string, std::string> decoder_options) {
                 new (self) ColumnOpenOptions();
                 self->decoder = std::move(decoder);
-                if (device)
-                    self->decoder_options = av::GStreamerDecoderOptions{.device = *device};
+                self->device = std::move(device);
+                self->decoder_options = std::move(decoder_options);
             },
-            "decoder"_a = "", "device"_a = nb::none());
+            "decoder"_a = "", "device"_a = nb::none(),
+            "decoder_options"_a = std::map<std::string, std::string>{})
+        .def_rw("decoder", &ColumnOpenOptions::decoder)
+        .def_rw("device", &ColumnOpenOptions::device)
+        .def_rw("decoder_options", &ColumnOpenOptions::decoder_options);
 
     nb::class_<ImageSpec>(module, "ImageSpec")
         .def(

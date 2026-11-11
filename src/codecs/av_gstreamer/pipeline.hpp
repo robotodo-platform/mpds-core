@@ -19,7 +19,7 @@ struct GStreamerCaps {
 
 struct GStreamerElement {
     std::string factory{};
-    GStreamerProperties properties{};
+    std::map<std::string, std::string> properties{};
     std::optional<GStreamerCaps> output_caps{};
 };
 

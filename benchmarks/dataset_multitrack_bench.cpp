@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -49,9 +50,9 @@ double run_once(std::size_t tracks, int bframes) {
     auto file = std::make_shared<mpds::utils::MemoryFile>();
 
     mpds::CreateOptions options;
-    mpds::av::GStreamerEncoderOptions encoder_options{
-        .properties = {
-            {"threads", 1}, {"speed-preset", 1}, {"bframes", bframes}, {"key-int-max", 16}}};
+    std::map<std::string, std::string> encoder_options{
+        {"threads", "1"}, {"speed-preset", "1"}, {"bframes", std::to_string(bframes)},
+        {"key-int-max", "16"}};
     for (std::size_t track = 0; track < tracks; ++track) {
         const auto name = "camera" + std::to_string(track);
         options.spec.columns.emplace_back(

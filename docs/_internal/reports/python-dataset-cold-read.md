@@ -96,9 +96,10 @@ first-read gap. The native cross-library comparison below fixes the FFmpeg
 worker count to one on both sides.
 
 `gst-inspect-1.0 avdec_h264` reports `max-threads=0` (automatic) and
-`thread-type=auto` by default. The Python `ColumnOpenOptions` binding only
-exposes decoder name and device; it cannot pass
-`GStreamerDecoderOptions.properties`. In contrast,
+`thread-type=auto` by default. At the time of this A/B measurement, the Python
+`ColumnOpenOptions` binding exposed only decoder name and device, so the notebook
+could not pass plugin properties. The binding now exposes `decoder_options` as
+a string dictionary. In contrast,
 `benchmarks/dataset_bench.cpp` explicitly sets `max-threads=1` by default
 for its matched CPU benchmark. Thus the notebook's default path and the
 one-worker benchmark were not using the same decoder configuration.

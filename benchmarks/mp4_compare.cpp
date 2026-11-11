@@ -69,12 +69,12 @@ std::unique_ptr<mpds::test::CodecCollector> decoder(bool cuda) {
         : extra_stages
             ? std::vector<mpds::av::detail::GStreamerElement>{{.factory = "h264parse"},
                                                               {.factory = "avdec_h264",
-                                                               .properties = {{"max-threads", 1},
-                                                                              {"thread-type", 2}}},
+                                                               .properties = {{"max-threads", "1"},
+                                                                              {"thread-type", "2"}}},
                                                               {.factory = "videoconvert"}}
             : std::vector<mpds::av::detail::GStreamerElement>{{.factory = "avdec_h264",
-                                                               .properties = {{"max-threads", 1},
-                                                                              {"thread-type", 2}}}},
+                                                               .properties = {{"max-threads", "1"},
+                                                                              {"thread-type", "2"}}}},
         mpds::av::detail::GStreamerCaps{.media_type = "video/x-raw",
                                         .strings = {{"format", "I420"}}}};
     config.image_output = std::getenv("MPDS_COMPARE_NATIVE_IMAGE") != nullptr;

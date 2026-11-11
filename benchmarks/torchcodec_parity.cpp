@@ -12,6 +12,7 @@
 #include <future>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -70,14 +71,14 @@ void check(const Row& row, int index, bool gpu) {
 OpenOptions open_options(utils::Schedule executor, bool gpu) {
     OpenOptions options;
     options.executor = executor;
-    av::GStreamerDecoderOptions backend;
-    backend.device = gpu ? Device{.type = DeviceType::CUDA, .index = 0}
-                         : Device{.type = DeviceType::CPU, .index = 0};
+    std::map<std::string, std::string> backend_options;
     if (!gpu)
-        backend.properties.emplace_back("max-threads", 1);
+        backend_options.emplace("max-threads", "1");
     options.columns.emplace(
         "video", ColumnOpenOptions{.decoder = gpu ? "gstreamer:nvh264dec" : "gstreamer:avdec_h264",
-                                   .decoder_options = backend});
+                                   .decoder_options = std::move(backend_options),
+                                   .device = gpu ? Device{.type = DeviceType::CUDA, .index = 0}
+                                                 : Device{.type = DeviceType::CPU, .index = 0}});
     return options;
 }
 
@@ -88,11 +89,12 @@ utils::Task<void> generate(const std::filesystem::path& file, int bframes,
     options.spec.columns.emplace_back("video",
                                       ImageSpec{.shape = std::vector<std::size_t>{height, width, 3},
                                                 .pixel_format = PixelFormat::RGB24});
-    av::GStreamerEncoderOptions encoder;
-    encoder.device = Device{.type = DeviceType::CUDA, .index = 0};
-    encoder.properties = {{"bframes", bframes}, {"gop-size", 16}};
+    std::map<std::string, std::string> encoder_options{
+        {"bframes", std::to_string(bframes)}, {"gop-size", "16"}};
     options.columns.emplace(
-        "video", ColumnCreateOptions{.encoder = "gstreamer:nvh264enc", .encoder_options = encoder});
+        "video", ColumnCreateOptions{.encoder = "gstreamer:nvh264enc",
+                                     .encoder_options = std::move(encoder_options),
+                                     .device = Device{.type = DeviceType::CUDA, .index = 0}});
     auto writer = co_await Dataset::create(file, std::move(options));
     for (int i = 0; i < frames; ++i) {
         std::shared_ptr<const Image> image = std::make_shared<TensorImage>(
