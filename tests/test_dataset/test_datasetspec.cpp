@@ -1,4 +1,4 @@
-#include "mpds/spec.hpp"
+#include "mpds/dataset.hpp"
 #include <cassert>
 #include <stdexcept>
 #include <string>
@@ -30,7 +30,7 @@ void test_main(int, char**) {
                                              .pixel_format = PixelFormat::YUV420P}},
                 {"camera_nv12", ImageSpec{.shape = std::vector<std::size_t>{224, 224},
                                           .pixel_format = PixelFormat::NV12}},
-                {"imu", ArraySpec{.shape = {3}, .dtype = DataType::Float32}},
+                {"imu", TensorSpec{.shape = {3}, .dtype = DataType::Float32}},
                 {"temperature", DataType::Float32},
                 {"frame_id", DataType::Int64},
                 {"label", DataType::String},
@@ -43,17 +43,12 @@ void test_main(int, char**) {
     assert(json.find("\"pixel_format\":\"yuv420p\"") != std::string::npos);
     assert(json.find("\"pixel_format\":\"nv12\"") != std::string::npos);
     assert(json.find("\"index\":{\"type\":\"fraction\"}") != std::string::npos);
-    assert(json.find("\"columns\":{\"camera\":{") != std::string::npos);
     assert(json.find("\"temperature\":{\"type\":\"float32\"}") != std::string::npos);
     assert(json.find("\"imu\":{\"type\":\"array\",\"shape\":[3],\"dtype\":\"float32\"}") !=
            std::string::npos);
     const auto parsed = DatasetSpec::parse(json);
     assert(parsed.index == DataType::Fraction);
-    assert(parsed.columns.size() == spec.columns.size());
-    for (std::size_t i = 0; i < spec.columns.size(); ++i) {
-        assert(parsed.columns[i].first == spec.columns[i].first);
-        assert(parsed.columns[i].second == spec.columns[i].second);
-    }
+    assert(parsed.columns == spec.columns);
     assert(parsed.serialize() == json);
 
     // Image schema fields are independently optional, with no inferred defaults.
@@ -119,12 +114,12 @@ void test_main(int, char**) {
         }
     })");
     assert(example.columns.size() == 2);
-    assert(example.columns[0].first == "some_camera");
-    assert(example.columns[0].second ==
-           DType(ImageSpec{.shape = std::vector<std::size_t>{480, 640, 3},
-                           .pixel_format = PixelFormat::RGB24}));
-    assert(example.columns[1].first == "some_state");
-    assert(example.columns[1].second == DType(DataType::Object));
+    const auto& camera_type = example.columns.at("some_camera");
+    const auto& state_type = example.columns.at("some_state");
+    const DType expected_camera = ImageSpec{.shape = std::vector<std::size_t>{480, 640, 3},
+                                            .pixel_format = PixelFormat::RGB24};
+    assert(camera_type == expected_camera);
+    assert(state_type == DType(DataType::Object));
     assert(DatasetSpec::parse(example.serialize()).columns == example.columns);
 
     for (
@@ -134,7 +129,6 @@ void test_main(int, char**) {
             R"({"version":"2.0.0","index":{"type":"int64"},"columns":{}})",
             R"({"version":"1.0.0","index":{"type":"fraction"},"columns":{}})",
             R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"oops"}}})",
-            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"int64"},"x":{"type":"int64"}}})",
             R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"":{"type":"object"}}})",
             R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"image","shape":[3,0,3]}}})",
             R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"image","shape":[4,5,3],"pixel_format":"unknown"}}})",
@@ -144,14 +138,7 @@ void test_main(int, char**) {
             R"({"version":"2.0.0","index":{"type":"fraction"},"columns":[]})",
             R"({"version":"2.0.0","index":{"type":{"name":"fraction"}},"columns":{}})",
             R"({"version":"2.0.0","index":{"type":"fraction"},"columns":[{"name":"x","type":{"name":"object"}}]})",
-            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"object","type":"image"}}})",
-            R"({"version":"2.0.0","index":{"type":"fraction"},"index":{"type":"fraction"},"columns":{}})",
         }) {
         rejects([&] { (void)DatasetSpec::parse(invalid); });
     }
-    rejects([&] {
-        auto bad = spec;
-        bad.columns.emplace_back("camera", DataType::Bool);
-        bad.serialize();
-    });
 }

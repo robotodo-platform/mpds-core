@@ -16,7 +16,8 @@
 #include <vector>
 
 using namespace mpds;
-using namespace mpds::av;
+using namespace mpds::container;
+using namespace mpds::codecs;
 
 // Slow offset-based storage with no shared cursor and no lock around read_at().
 class SlowFile final : public utils::FileIO {
@@ -225,7 +226,7 @@ void test_main(int, char**) {
     constexpr std::size_t dataset_frames = 40;
     {
         auto options = mpds::test::video_create_options();
-        options.columns["video"].timescale = 25;
+        options.column_options["video"].timescale = 25;
         options.spec = mpds::test::video_schema({"video"});
         auto writer = mpds::test::create_dataset(dataset_memory, std::move(options));
         for (std::size_t i = 0; i < dataset_frames; ++i)
@@ -246,7 +247,7 @@ void test_main(int, char**) {
             try {
                 TestExecutor executor;
                 auto dataset =
-                    mpds::Dataset::open(slow_dataset_file, {.executor = executor.schedule()}).get();
+                    mpds::Dataset::open(slow_dataset_file).get();
                 for (std::size_t i = 0; i < dataset_frames; ++i) {
                     const auto row = dataset->read(mpds::Timestamp(i, 25)).get();
                     if (std::abs(int(mpds::test::pixel(row.at("video"))) - int(32 + i * 3)) > 5)

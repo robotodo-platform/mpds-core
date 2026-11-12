@@ -2,7 +2,7 @@
 #include "../tests/support/dataset_fixture.hpp"
 #include "../tests/support/test_executor.hpp"
 #include "../tests/support/test_image.hpp"
-#include "mpds/codecs/gstreamer.hpp"
+#include "mpds/codecs/av_gstreamer.hpp"
 #include "mpds/dataset.hpp"
 
 #include <algorithm>
@@ -21,7 +21,7 @@
 
 using Clock = std::chrono::steady_clock;
 using mpds::Timestamp;
-using mpds::av::detail::GStreamerCaps;
+using mpds::codecs::detail::GStreamerCaps;
 using mpds::test::Pipeline;
 
 namespace {
@@ -40,7 +40,7 @@ GStreamerCaps avc_caps() {
 
 std::shared_ptr<mpds::test::CodecCollector>
 encoder(bool gpu, int w, int h, int bf,
-        const std::shared_ptr<mpds::av::GStreamerCudaContext>& shared_context, bool v4l2) {
+        const std::shared_ptr<mpds::codecs::GStreamerCudaContext>& shared_context, bool v4l2) {
     const GStreamerCaps in{
         .media_type = "video/x-raw",
         .strings = {{"format", "RGB"}},
@@ -49,11 +49,11 @@ encoder(bool gpu, int w, int h, int bf,
     };
     Pipeline pipeline{
         in,
-        gpu ? std::vector<mpds::av::detail::GStreamerElement>{
+        gpu ? std::vector<mpds::codecs::detail::GStreamerElement>{
                   {.factory = "nvh264enc",
                    .properties = {{"bframes", std::to_string(bf)}, {"gop-size", "16"}}},
                   {.factory = "h264parse"}}
-            : std::vector<mpds::av::detail::GStreamerElement>{
+            : std::vector<mpds::codecs::detail::GStreamerElement>{
                   {.factory = "x264enc",
                    .properties = {{"bframes", std::to_string(bf)},
                                   {"key-int-max", "16"},
@@ -81,15 +81,15 @@ encoder(bool gpu, int w, int h, int bf,
 
 std::shared_ptr<mpds::test::CodecCollector>
 decoder(bool gpu,
-        const std::shared_ptr<mpds::av::GStreamerCudaContext>& shared_context, bool v4l2) {
+        const std::shared_ptr<mpds::codecs::GStreamerCudaContext>& shared_context, bool v4l2) {
     Pipeline pipeline{
         avc_caps(),
-        gpu ? std::vector<mpds::av::detail::GStreamerElement>{
+        gpu ? std::vector<mpds::codecs::detail::GStreamerElement>{
                   {.factory = "h264parse"},
                   {.factory = "nvh264dec"},
                   {.factory = "cudadownload"},
                   {.factory = "videoconvert"}}
-            : std::vector<mpds::av::detail::GStreamerElement>{
+            : std::vector<mpds::codecs::detail::GStreamerElement>{
                   {.factory = "h264parse"},
                   {.factory = "avdec_h264", .properties = {{"max-threads", "4"}}},
                   {.factory = "videoconvert"}},
@@ -147,11 +147,11 @@ struct Case {
 std::shared_ptr<mpds::utils::MemoryFile>
 write_mp4(const std::vector<mpds::Bytes>& frames, int w, int h, int bframes, bool gpu,
           double& elapsed, double& setup,
-          const std::shared_ptr<mpds::av::GStreamerCudaContext>& shared_context, bool v4l2) {
+          const std::shared_ptr<mpds::codecs::GStreamerCudaContext>& shared_context, bool v4l2) {
     const auto setup_begin = Clock::now();
     auto file = std::make_shared<mpds::utils::MemoryFile>();
-    mpds::test::DatasetFixture dataset(file, mpds::av::MP4Container::Mode::Write, test_schedule());
-    mpds::av::TrackInfo track;
+    mpds::test::DatasetFixture dataset(file, mpds::container::MP4Container::Mode::Write);
+    mpds::container::TrackInfo track;
     track.timescale = 25000;
     dataset.add_track("video", track, encoder(gpu, w, h, bframes, shared_context, v4l2)).get();
     setup = ms(setup_begin, Clock::now());
@@ -163,7 +163,7 @@ write_mp4(const std::vector<mpds::Bytes>& frames, int w, int h, int bframes, boo
             .get();
     dataset.close().get();
     elapsed = ms(begin, Clock::now());
-    auto check = std::make_shared<mpds::av::MP4Container>(file);
+    auto check = std::make_shared<mpds::container::MP4Container>(file);
     if (check->count_samples(0) != frames.size())
         throw std::runtime_error("encoder produced wrong MP4 frame count");
     return file;
@@ -172,13 +172,13 @@ write_mp4(const std::vector<mpds::Bytes>& frames, int w, int h, int bframes, boo
 Case measure_decode(std::shared_ptr<mpds::utils::MemoryFile> file,
                     const std::vector<mpds::Bytes>& originals, int w, int h, bool gpu,
                     int queries, std::uint32_t seed,
-                    const std::shared_ptr<mpds::av::GStreamerCudaContext>& shared_context,
+                    const std::shared_ptr<mpds::codecs::GStreamerCudaContext>& shared_context,
                     bool v4l2) {
     Case result;
     const int n = static_cast<int>(originals.size());
     auto make_reader = [&]() {
         return std::make_unique<mpds::test::DatasetFixture>(
-            std::make_shared<mpds::av::MP4Container>(file), test_schedule());
+            std::make_shared<mpds::container::MP4Container>(file));
     };
     auto check = [&](const mpds::Row& row, int f) {
         const auto pixels = mpds::test::image_bytes(row.at("video"));
@@ -260,10 +260,10 @@ void print(const std::string& label, const char* step, double ms_value) {
 void run(int w, int h, int frames, int queries, int bf) {
     const auto originals = generate(w, h, frames);
     const bool v4l2 = std::getenv("MPDS_BENCH_JETSON_V4L2") != nullptr;
-    std::shared_ptr<mpds::av::GStreamerCudaContext> shared_context;
+    std::shared_ptr<mpds::codecs::GStreamerCudaContext> shared_context;
     if (!v4l2 && std::getenv("MPDS_BENCH_SHARE_CUDA_CONTEXT")) {
         const auto begin = Clock::now();
-        shared_context = mpds::av::make_gstreamer_cuda_context();
+        shared_context = mpds::codecs::make_gstreamer_cuda_context();
         print("configuration", "cuda_context_initialization_ms", ms(begin, Clock::now()));
     }
     for (bool hwenc : {false, true}) {

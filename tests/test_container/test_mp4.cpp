@@ -9,7 +9,8 @@
 #include <vector>
 
 using namespace mpds;
-using namespace mpds::av;
+using namespace mpds::container;
+using namespace mpds::codecs;
 
 namespace {
 

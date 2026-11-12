@@ -45,7 +45,7 @@ void test_main(int argc, char** argv) {
 
     {
         auto options = video_create_options();
-        options.columns["video"].timescale = 25;
+        options.column_options["video"].timescale = 25;
         options.spec = video_schema({"video"});
         auto dataset = create_dataset(memory, std::move(options));
         dataset->write(stamp, {{"video", video_frame(42)}}).get();

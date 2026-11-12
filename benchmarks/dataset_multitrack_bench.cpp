@@ -1,4 +1,4 @@
-#include "mpds/codecs/gstreamer.hpp"
+#include "mpds/codecs/av_gstreamer.hpp"
 #include "mpds/container/mp4.hpp"
 #include "mpds/dataset.hpp"
 
@@ -55,10 +55,10 @@ double run_once(std::size_t tracks, int bframes) {
         {"key-int-max", "16"}};
     for (std::size_t track = 0; track < tracks; ++track) {
         const auto name = "camera" + std::to_string(track);
-        options.spec.columns.emplace_back(
+        options.spec.columns.emplace(
             name, mpds::ImageSpec{.shape = std::vector<std::size_t>{height, width, 3},
                                   .pixel_format = mpds::PixelFormat::RGB});
-        options.columns.emplace(
+        options.column_options.emplace(
             name, mpds::ColumnCreateOptions{.encoder = "gstreamer:x264enc",
                                             .encoder_options = encoder_options,
                                             .timescale = static_cast<std::uint32_t>(fps)});
@@ -79,7 +79,7 @@ double run_once(std::size_t tracks, int bframes) {
     // Verify per-track sample counts, presentation clocks and payload identity
     // after the complete multi-track MP4 has been finalized.
     {
-        mpds::av::MP4Container storage(file);
+        mpds::container::MP4Container storage(file);
         for (std::size_t track = 0; track < tracks; ++track) {
             const auto name = "camera" + std::to_string(track);
             const auto index = storage.find_track_by_title(name);

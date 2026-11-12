@@ -27,9 +27,3 @@ template <class Config> struct EncodedSample {
 };
 
 } // namespace mpds
-
-namespace mpds::av {
-using ::mpds::Bytes;
-using ::mpds::Packet;
-using ::mpds::PacketType;
-} // namespace mpds::av

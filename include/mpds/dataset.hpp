@@ -1,9 +1,9 @@
 #pragma once
 
 #include "mpds/datatypes/image.hpp"
-#include "mpds/datatypes/value.hpp"
+#include "mpds/datatypes/object.hpp"
+#include "mpds/datatypes/tensor.hpp"
 #include "mpds/device.hpp"
-#include "mpds/spec.hpp"
 #include "mpds/utils/fraction.hpp"
 #include "mpds/utils/io.hpp"
 #include "mpds/utils/task.hpp"
@@ -19,22 +19,36 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
-namespace mpds::av {
+namespace mpds::container {
 class MP4Container;
 class MP4TrackDecoder;
 class MP4TrackEncoder;
-} // namespace mpds::av
+} // namespace mpds::container
 
 namespace mpds::utils {
 class AsyncEvent;
-class SerialExecutor;
 } // namespace mpds::utils
 
 namespace mpds {
+
+using DType = std::variant<DataType, TensorSpec, ImageSpec>;
+
+// Column descriptions are keyed by name. Container details and runtime
+// codec configuration do not belong in the Dataset schema.
+struct DatasetSpec {
+    DataType index = DataType::Fraction;
+    std::map<std::string, DType> columns;
+
+    void validate() const;
+    std::string serialize() const;
+    static DatasetSpec parse(std::string_view json);
+};
 
 using Timestamp = utils::Fraction;
 using Row = std::unordered_map<std::string, DatasetValue>;
@@ -62,8 +76,7 @@ struct ColumnCreateOptions {
 
 struct CreateOptions {
     DatasetSpec spec;
-    std::map<std::string, ColumnCreateOptions> columns;
-    utils::Schedule executor;
+    std::map<std::string, ColumnCreateOptions> column_options;
 };
 
 struct ColumnOpenOptions {
@@ -74,8 +87,7 @@ struct ColumnOpenOptions {
 };
 
 struct OpenOptions {
-    std::map<std::string, ColumnOpenOptions> columns;
-    utils::Schedule executor;
+    std::map<std::string, ColumnOpenOptions> column_options;
 };
 
 class Dataset {
@@ -137,9 +149,9 @@ class Dataset {
   private:
     void initialize(DatasetSpec spec, const std::map<std::string, ColumnCreateOptions>& options);
     void set_schema(DatasetSpec spec);
-    explicit Dataset(utils::Schedule schedule);
-    utils::Task<Row> read_scheduled(Timestamp timestamp,
-                                    std::optional<std::vector<std::string>> columns, ReadMode mode);
+    Dataset();
+    utils::Task<Row> read_row(Timestamp timestamp, std::optional<std::vector<std::string>> columns,
+                              ReadMode mode);
     utils::Task<Row> read_impl(Timestamp timestamp, std::optional<std::vector<std::string>> columns,
                                ReadMode mode);
     utils::Task<std::vector<Row>> read_batch_impl(std::vector<Timestamp> timestamps,
@@ -151,11 +163,7 @@ class Dataset {
     utils::Task<void> acquire_write();
     void cancel_write(std::uint64_t ticket);
     void release_write();
-#ifndef __EMSCRIPTEN__
-    std::shared_ptr<utils::SerialExecutor> owned_executor_;
-#endif
-    utils::Schedule executor_;
-    std::unique_ptr<av::MP4Container> storage_;
+    std::unique_ptr<container::MP4Container> storage_;
     mutable std::mutex state_mutex_;
     std::shared_ptr<utils::AsyncEvent> state_changed_;
     std::size_t active_operations_ = 0;
@@ -166,8 +174,8 @@ class Dataset {
     std::deque<std::uint64_t> write_waiters_;
     std::exception_ptr close_error_;
     DatasetSpec spec_;
-    std::unordered_map<std::string, std::unique_ptr<av::MP4TrackEncoder>> writers_;
-    std::unordered_map<std::string, std::unique_ptr<av::MP4TrackDecoder>> readers_;
+    std::unordered_map<std::string, std::unique_ptr<container::MP4TrackEncoder>> writers_;
+    std::unordered_map<std::string, std::unique_ptr<container::MP4TrackDecoder>> readers_;
     bool closed_ = false;
     bool writer_failed_ = false;
 };

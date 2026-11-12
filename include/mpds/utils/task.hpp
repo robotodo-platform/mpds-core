@@ -13,8 +13,8 @@
 
 namespace mpds::utils {
 
-// Must enqueue callbacks for later serial execution, never invoke inline.
-// The caller owns the executor and keeps it alive until all Tasks finish.
+// Codec callbacks must be deferred, never invoked inline. The backend or
+// caller supplying a schedule keeps its execution context alive.
 using Schedule = std::function<void(std::function<void()>)>;
 
 namespace detail {
@@ -112,7 +112,7 @@ class ScheduleAwaiter {
 
     template <class P> bool await_suspend(std::coroutine_handle<P> h) {
         if (!*schedule)
-            throw std::invalid_argument("Dataset requires a serial executor");
+            throw std::invalid_argument("asynchronous operation requires a scheduler");
         pending = std::make_shared<Continuation>(Continuation{h.promise().execution_gate(), h});
         auto state = pending;
         (*schedule)([state] { state->run(); });

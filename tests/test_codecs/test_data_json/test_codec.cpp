@@ -1,4 +1,4 @@
-#include "mpds/codecs/data_codec.hpp"
+#include "mpds/codecs/data_json.hpp"
 #include "mpds/container/mp4.hpp"
 #include "mpds/utils/io.hpp"
 #include <cassert>
@@ -34,16 +34,16 @@ void test_main(int, char**) {
     auto source_file = std::make_shared<utils::MemoryFile>();
     const Bytes source_bytes(std::istreambuf_iterator<char>{fixture}, {});
     source_file->write_at(0, source_bytes);
-    av::MP4Container source(source_file);
+    container::MP4Container source(source_file);
     auto file = std::make_shared<utils::MemoryFile>();
     {
-        av::MP4Container mp4(file, av::MP4Container::Mode::Write);
+        container::MP4Container mp4(file, container::MP4Container::Mode::Write);
         auto video_info = source.tracks().at(1);
         video_info.title = "camera";
         const auto video_track = mp4.add_track(video_info);
         const auto json_track = mp4.add_track({
             .title = "annotations",
-            .kind = av::TrackKind::Data,
+            .kind = container::TrackKind::Data,
             .timescale = 1000,
         });
         for (std::size_t i = 0; i < 5; ++i)
@@ -63,13 +63,13 @@ void test_main(int, char**) {
         mp4.finalize();
     }
 
-    av::MP4Container mp4(file);
+    container::MP4Container mp4(file);
     auto video_track = mp4.find_track_by_title("camera");
     auto json_track = mp4.find_track_by_title("annotations");
     assert(video_track && json_track);
     assert(mp4.count_samples(*video_track) == 5);
     assert(mp4.count_samples(*json_track) == 2);
-    assert(mp4.tracks().at(*json_track).kind == av::TrackKind::Data);
+    assert(mp4.tracks().at(*json_track).kind == container::TrackKind::Data);
 
     const auto first = mp4.read(*json_track, 0);
     assert(first.config && first.packet);
@@ -125,9 +125,9 @@ void test_main(int, char**) {
         .codec_privdata = {9, 8, 7},
     };
     {
-        av::MP4Container writer(binary_file, av::MP4Container::Mode::Write);
+        container::MP4Container writer(binary_file, container::MP4Container::Mode::Write);
         const auto track =
-            writer.add_track({.title = "arrays", .kind = av::TrackKind::Data, .timescale = 1000});
+            writer.add_track({.title = "arrays", .kind = container::TrackKind::Data, .timescale = 1000});
         writer.write(track, {.config = codecs::CodecConfig{binary_a}, .packet = std::nullopt});
         assert(writer.count_samples(track) == 0);
         writer.write(track, {
@@ -145,7 +145,7 @@ void test_main(int, char**) {
                      });
         writer.finalize();
     }
-    av::MP4Container binary_reader(binary_file);
+    container::MP4Container binary_reader(binary_file);
     assert(std::get<codecs::DataConfig>(*binary_reader.read(0, 0).config) == binary_a);
     assert(std::get<codecs::DataConfig>(*binary_reader.read(0, 1).config) == binary_b);
     assert(std::get<codecs::DataConfig>(*binary_reader.read(0, 2).config) == binary_a);

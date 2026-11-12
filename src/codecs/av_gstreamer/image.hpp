@@ -4,7 +4,7 @@
 #include <gst/video/video.h>
 #include <memory>
 
-namespace mpds::av::detail {
+namespace mpds::codecs::detail {
 
 // The decoded GstSample retains its native allocation, including CUDA/NVMM.
 // Nothing is mapped or copied by image construction or destruction.
@@ -38,4 +38,4 @@ inline GstSample* native_image_sample(const Image& image) noexcept {
     return native ? native->sample_.get() : nullptr;
 }
 
-} // namespace mpds::av::detail
+} // namespace mpds::codecs::detail

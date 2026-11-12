@@ -1,4 +1,4 @@
-#include "mpds/codecs/gstreamer.hpp"
+#include "mpds/codecs/av_gstreamer.hpp"
 #include "mpds/dataset.hpp"
 
 #include <cassert>
@@ -104,12 +104,12 @@ void test_main(int, char**) {
     cuda_check(cuInit(0));
     auto file = std::make_shared<utils::MemoryFile>();
     CreateOptions create;
-    create.spec.columns.emplace_back("camera",
+    create.spec.columns.emplace("camera",
                                      ImageSpec{.shape = std::vector<std::size_t>{180, 320, 3},
                                                .pixel_format = PixelFormat::RGB24});
-    create.columns["camera"].encoder = "gstreamer:nvh264enc";
-    create.columns["camera"].encoder_options = {{"bframes", "0"}};
-    create.columns["camera"].device = Device{.type = DeviceType::CUDA, .index = 0};
+    create.column_options["camera"].encoder = "gstreamer:nvh264enc";
+    create.column_options["camera"].encoder_options = {{"bframes", "0"}};
+    create.column_options["camera"].device = Device{.type = DeviceType::CUDA, .index = 0};
 
     auto writer = Dataset::create(file, std::move(create)).get();
     for (int i = 0; i < 6; ++i) {
@@ -119,8 +119,8 @@ void test_main(int, char**) {
     writer->close().get();
 
     OpenOptions open;
-    open.columns["camera"].decoder = "gstreamer:nvh264dec";
-    open.columns["camera"].device = Device{.type = DeviceType::CUDA, .index = 0};
+    open.column_options["camera"].decoder = "gstreamer:nvh264dec";
+    open.column_options["camera"].device = Device{.type = DeviceType::CUDA, .index = 0};
     auto reader = Dataset::open(file, std::move(open)).get();
     auto first =
         std::get<std::shared_ptr<const Image>>(reader->read(Timestamp(1, 25)).get().at("camera"))

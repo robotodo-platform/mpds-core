@@ -5,11 +5,11 @@ DataDecoder/DataEncoder interfaces. Video uses async-pull output and ordered
 configuration/flush. Dataset uses the V2-only DatasetSpec with `Image` columns
 for video and JSON `Object` columns for structured data. V1 metadata parsing,
 Dataset overloads and compatibility dispatch have been removed; V1 files are
-rejected. JSON data is supported by the native data codec. The minimal native
-Python binding covers Image and JSON Object round-trips; see the [Dataset API
-review](reports/dataset-api-review.md) and [Python binding
-evaluation](reports/python-dataset-bindings.md). Native and real-browser
-validation results are recorded in the current development reports. GPU
+rejected. JSON data is supported by the native data codec. Language bindings
+are owned by the separate `mpds-python` and `mpds-js` projects; historical
+binding experiments are described in the [Dataset API review](reports/dataset-api-review.md)
+and [Python binding evaluation](reports/python-dataset-bindings.md). Native and
+real-browser validation results are recorded in the development reports. GPU
 hardware platforms require separate verification.
 
 ## Source organization
@@ -23,7 +23,7 @@ mpds-core/
 │   └── utils/
 ├── src/
 │   ├── codecs/
-│   │   ├── data_json.cpp     # JSON codec
+│   │   ├── data_json/        # JSON codec
 │   │   ├── av_gstreamer/     # Native GStreamer codec and pipeline internals
 │   │   │   ├── codec.cpp     # Pipeline ownership and async codec lifecycle
 │   │   │   ├── image.hpp
@@ -40,13 +40,9 @@ mpds-core/
 │   │   ├── tensor.cpp
 │   │   └── image.cpp
 │   ├── utils/                # Fraction, IO, async primitives
-│   ├── spec.cpp
-│   └── dataset.cpp
-├── tests/
-│   └── browser/              # Real browser runner + C++ WASM fixtures
-├── bindings/
-│   ├── README.md
-│   └── python/               # Minimal native pybind Dataset Image/JSON proof of concept
+│   └── dataset.cpp          # Dataset and DatasetSpec implementation
+├── tests/                   # C++ tests including WebCodecs WASM fixtures
+├── scripts/                 # C++ WebCodecs browser test harness
 ├── benchmarks/
 ├── thirdparty/
 └── docs/
@@ -68,7 +64,8 @@ and handles live directly in `mp4.cpp`. Dataset has no container constructor,
 track-registration hooks, test friendship or DatasetAccess layer. Tests use
 public create/open factories. Reference-test convenience code belongs in
 `tests/`; plain MP4 reference inputs are explicitly remuxed with an MPDS schema
-before Dataset reads. The Python binding lives in `bindings/python/`.
+before Dataset reads. Python bindings are developed in the separate `mpds-python`
+project; JavaScript/TypeScript Dataset bindings belong in `mpds-js`.
 
 ## Responsibilities
 
@@ -77,7 +74,7 @@ before Dataset reads. The Python binding lives in `bindings/python/`.
 | `codecs` | Video/data encoding and decoding; video backend/device selection, raw-frame negotiation and async lifecycle | MP4 sample indexing and Dataset selection |
 | `container` | MP4 track IDs, samples, sample descriptions, timing/indexing, seeking, persistence | Feature serialization and codec policies |
 | `datatypes` | `Buffer`, `Tensor`, virtual `Image`, `TensorImage`, pixel format, ownership | Codec- or backend-specific behavior |
-| `DatasetSpec` / `DType` | The sole ordered named-column schema, scalar/image/array type descriptions and V2 JSON serialization | Runtime buffers, MP4 track IDs, codec choice |
+| `DatasetSpec` / `DType` | Named-column schema map, scalar/image/tensor type descriptions and V2 JSON serialization | Runtime buffers, MP4 track IDs, codec choice |
 | `Dataset` | V2 schema-driven column resolution, asynchronous reads/writes, sparse coordinates, independent seeks, lifetime and errors | GStreamer, GPAC and codec-specific internals |
 
 **Native video frame layout:** `Image` is the four-method virtual interface:
@@ -90,7 +87,10 @@ YUV420P/NV12 use their conventional chroma-plane order. The `PixelFormat` enum u
 `GRAY8`, `RGB24`, `YUV420P`, and `NV12`, with `L` and `RGB` aliases. The V2
 schema serializes these using FFmpeg-style strings `gray`, `rgb24`, `yuv420p`,
 and `nv12`; pre-rename strings are intentionally unsupported. Dataset
-specs use logical shape (RGB HWC, others HW).
+specs use logical shape (RGB HWC, others HW). `ImageSpec` is declared in
+`datatypes/image.hpp`, `TensorSpec` (formerly `ArraySpec`) and `DataType`
+in `datatypes/tensor.hpp`, and `DatasetSpec` / `DType` in `dataset.hpp`.
+The V2 `"array"` wire type is unchanged.
 GStreamer retains `GstSample` natively; a compatible native source and encoder
 input can share the same `GstMemory` through a shallow `GstBuffer` header copy.
 GStreamer uses one input mechanism for both directions: `gst_pad_push()`
@@ -143,10 +143,10 @@ contexts; each owns seek progression, reorder cache and pending flush. Data
 tracks retain one `DataDecoder`; independent sample reads reset and use it under
 a per-track lock rather than constructing a decoder for every read.
 `MP4TrackEncoder` owns one typed video or data encoder per track. Concurrent
-configuration/write submissions are dispatched through its serial schedule,
-linearized in dispatch order, and checked against strictly increasing
-timestamps. Flush and close drain previously accepted operations. Both track
-components are thread-safe; individual codec instances remain serialized.
+configuration/write submissions are protected by its lock, ordered by the
+Dataset write gate, and checked against strictly increasing timestamps. Flush
+and close drain previously accepted operations. Both track components are
+thread-safe; individual codec instances remain serialized.
 
 Dataset admits overlapping reads and write submissions. Video reads acquire
 independent contexts from each track's bounded decoder pool; data reads are
@@ -156,11 +156,10 @@ are linearized by a FIFO row gate, preserving strict per-track timestamp order
 while MP4Container synchronizes
 mutations to its GPAC handle. Close rejects new operations, drains accepted
 work, then flushes/finalizes and closes the tracks. Concurrent close callers
-share completion. The Dataset coroutine dispatcher remains serial for
-coordinating schema and lifecycle state; a cancelled close leader releases
-ownership so another caller can take over. The GStreamer encoder graph's native
-bounded queue supplies parallel streaming execution across tracks without
-MPDS-managed encoder threads.
+share completion. Dataset has no executor or worker thread: state coordination
+uses locks and inline event notification after unlocking. A cancelled close
+leader releases ownership so another caller can take over. GStreamer's native
+bounded encoder queue supplies parallel streaming execution across tracks.
 
 Use native MP4 `trak/udta/name` as the column identity.
 `MP4Container::find_track_by_title()` resolves names and rejects ambiguity;
@@ -173,20 +172,32 @@ zero-sample tracks have not yet been decided.
 
 ## Codec and Dataset API
 
-`codecs/av_codec.hpp` defines VideoDecoder, VideoEncoder, VideoFrame and the
-video configuration/output types. The concrete backend factories live in
-`codecs/gstreamer.hpp` and `codecs/webcodecs.hpp`; `codecs/codec.hpp` defines
-the typed Video/Data encoder and decoder variants plus their shared encoded
-sample/configuration types. The AV header contains no mixed raw/encoded buffer,
+`include/mpds/codecs/common.hpp` declares the generic VideoEncoder, VideoDecoder,
+DataEncoder and DataDecoder interfaces, frame/configuration types, typed sample
+aliases, and codec state. Backend-specific options and factories live in
+`include/mpds/codecs/av_gstreamer.hpp` and
+`include/mpds/codecs/av_webcodecs.hpp`; concrete JSON codecs are declared in
+`include/mpds/codecs/data_json.hpp`. Those are the only four public codec
+headers. Internal backend implementation remains under `src/codecs/`.
+Encoded packets and sample envelopes belong to
+`container/common.hpp`, not the codec layer. Generic codec contracts contain no mixed raw/encoded buffer,
 polling session, backend configuration, raw-input descriptor or capability
 query. Packet uses Key/Delta and exact Fraction timestamps; optional
 `decode_timestamp` is an explicit native/container extension because WebCodecs
 does not expose DTS. JPEG-in-MP4 uses GPAC's codec string `mp4v.6C`; H.264/HEVC/AV1
 use their RFC 6381 codec strings.
 
+All video and data codec interfaces and internal factories live in `mpds::codecs`.
+MP4 container and track interfaces live in `mpds::container`. There is no
+`mpds::av` namespace or compatibility alias. Shared packet value types remain
+in `mpds`, declared by `container/common.hpp`.
+
 Configure before decode/encode. Calls on an individual codec instance are
 serialized; independent decoder/encoder instances may progress concurrently.
-Video outputs and errors run on the caller-owned asynchronous serial schedule.
+Video outputs and errors are delivered through backend-owned deferred dispatch
+(GStreamer's task pool or the browser event loop). Backend factories also
+allow an explicit scheduler for callers and tests; their default dispatch
+remains backend-owned. Dataset never supplies or owns a scheduler.
 The JSON data codec produces output synchronously. Video flush queues immediately
 and resolves after prior inputs and their output callbacks, retaining configuration.
 A decoder requires
@@ -201,8 +212,10 @@ pipeline before resolving. The shared implementation also recreates browser
 transports at that boundary. This cost has not been benchmarked. Reusable native flush and key requests have direct typed API coverage.
 Hardware resource/state transitions still require fresh validation.
 
-GStreamer caps/elements/CUDA contexts and typed factories are in
-`codecs/gstreamer.hpp`; browser factories are in `codecs/webcodecs.hpp`.
+GStreamer CUDA context handles/options and typed factories are declared in
+`include/mpds/codecs/av_gstreamer.hpp`; browser factories are declared in
+`include/mpds/codecs/av_webcodecs.hpp`.
+Pipeline caps/elements remain private in `src/codecs/av_gstreamer/`.
 The shared `Device { DeviceType, index }` type lives in `mpds/device.hpp`,
 not in datatypes. GStreamer encoder/decoder options take an optional explicit
 `Device`: CPU selects software, CUDA selects NVIDIA hardware on the required
@@ -255,12 +268,13 @@ metadata fails closed. MP4 persists changes by selecting or adding sample
 descriptions. Dataset's single-encoder-per-column policy is unchanged; codec
 backends still determine which reconfiguration transitions they can decode.
 
-Dataset constructs its container internally. Native callers can omit the serial
-schedule; WASM callers must supply one. Creation and opening are awaitable on
-that executor and perform no internal blocking Task `.get()`. GPAC/FileIO
-operations remain synchronous once dispatched: a coroutine does not make MP4
-parsing or filesystem access intrinsically nonblocking. Callers should not
-invoke the synchronous `.get()` adapter from their own serial executor thread.
+Dataset constructs its container internally. Neither native nor WASM Dataset
+callers supply an executor. Dataset coroutines begin on the calling thread and
+resume on whichever thread/context completes their awaited operation; there is
+no promised caller-thread affinity. GPAC/FileIO operations remain synchronous:
+an awaitable Dataset operation is not guaranteed nonblocking. Synchronous
+`.get()` belongs at external non-event-loop boundaries; in browsers, use
+asynchronous completion instead of blocking the event loop.
 
 Each column has its own exact Fraction clock. Construction only stores the
 components; numeric use validates, and component access reduces without mutable

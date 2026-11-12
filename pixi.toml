@@ -41,9 +41,6 @@ pkg-config = "*"
 cxx-compiler = "*"
 c-compiler = "*"
 make = "*"
-python = "3.10.*"
-nanobind = ">=2.15,<3"
-numpy = "*"
 gstreamer = "*"
 gst-plugins-base = "*"
 glib = "*"
@@ -55,8 +52,8 @@ gst-plugins-good = ">=1.28.8,<2"
 
 [tasks]
 submodules = "git submodule update --init --recursive"
-format = "find include src tests benchmarks bindings/python -type f \\( -name '*.hpp' -o -name '*.cpp' \\) -print0 | xargs -0 -r clang-format -i --style=file"
-format-check = "find include src tests benchmarks bindings/python -type f \\( -name '*.hpp' -o -name '*.cpp' \\) -print0 | xargs -0 -r clang-format --dry-run --Werror --style=file"
+format = "find include src tests benchmarks -type f \\( -name '*.hpp' -o -name '*.cpp' \\) -print0 | xargs -0 -r clang-format -i --style=file"
+format-check = "find include src tests benchmarks -type f \\( -name '*.hpp' -o -name '*.cpp' \\) -print0 | xargs -0 -r clang-format --dry-run --Werror --style=file"
 configure = { cmd = "PKG_CONFIG_LIBDIR=$CONDA_PREFIX/lib/pkgconfig:$CONDA_PREFIX/share/pkgconfig cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_SHARED_LIBS=ON -DCMAKE_INSTALL_PREFIX=$CONDA_PREFIX -DCMAKE_PREFIX_PATH=$CONDA_PREFIX", depends-on = ["submodules"] }
 build = { cmd = "cmake --build build -j && cmake --install build", depends-on = ["configure"] }
 test = { cmd = "PKG_CONFIG_LIBDIR=$CONDA_PREFIX/lib/pkgconfig:$CONDA_PREFIX/share/pkgconfig cmake -S tests -B build/tests -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_PREFIX_PATH=$CONDA_PREFIX && cmake --build build/tests -j && ctest --test-dir build/tests --output-on-failure", depends-on = ["submodules"] }

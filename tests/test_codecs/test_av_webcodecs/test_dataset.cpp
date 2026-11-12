@@ -2,15 +2,14 @@
 // production Dataset API and asynchronously decodes/looks up samples.
 // No native threads and no mock codec sessions.
 #include "../../support/test_image.hpp"
-#include "mpds/codecs/av_codec.hpp"
-#include "mpds/codecs/webcodecs.hpp"
+#include "mpds/codecs/common.hpp"
+#include "mpds/codecs/av_webcodecs.hpp"
 #include "mpds/container/mp4.hpp"
 #include "mpds/dataset.hpp"
 #include "mpds/utils/io.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <emscripten.h>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -22,7 +21,7 @@
 
 namespace {
 std::shared_ptr<mpds::utils::MemoryFile> file;
-std::shared_ptr<mpds::av::MP4Container> writer;
+std::shared_ptr<mpds::container::MP4Container> writer;
 std::unique_ptr<mpds::Dataset> reader;
 std::unique_ptr<mpds::utils::Task<std::unique_ptr<mpds::Dataset>>> pending_open;
 std::unique_ptr<mpds::utils::Task<mpds::Row>> pending;
@@ -32,19 +31,6 @@ std::uint64_t result_checksum = 0;
 mpds::Bytes result_frame;
 std::unordered_map<int, mpds::Bytes> expected_frames;
 int requested_pts = -1;
-
-mpds::utils::Schedule browser_schedule() {
-    return [](std::function<void()> callback) {
-        auto* deferred = new std::function<void()>(std::move(callback));
-        emscripten_async_call(
-            [](void* ctx) {
-                std::unique_ptr<std::function<void()>> callback(
-                    static_cast<std::function<void()>*>(ctx));
-                (*callback)();
-            },
-            deferred, 0);
-    };
-}
 
 int failure(const char* action, const std::exception& error) {
     std::fprintf(stderr, "MPDS WASM Dataset %s failed: %s\n", action, error.what());
@@ -65,10 +51,10 @@ EMSCRIPTEN_KEEPALIVE int mpds_dataset_begin(const std::uint8_t* config, int conf
         expected_frames.clear();
         file = std::make_shared<mpds::utils::MemoryFile>();
         writer =
-            std::make_shared<mpds::av::MP4Container>(file, mpds::av::MP4Container::Mode::Write);
+            std::make_shared<mpds::container::MP4Container>(file, mpds::container::MP4Container::Mode::Write);
         if (!config || config_size < 7 || !codec || !*codec)
             throw std::invalid_argument("missing H.264 avcC");
-        const mpds::av::VideoConfig parameters{
+        const mpds::codecs::VideoConfig parameters{
             .codec_id = codec,
             .codec_privdata = {config, config + config_size},
             .width = static_cast<std::uint32_t>(width),
@@ -76,7 +62,7 @@ EMSCRIPTEN_KEEPALIVE int mpds_dataset_begin(const std::uint8_t* config, int conf
         };
         video_track = static_cast<std::uint32_t>(writer->add_track({
             .title = "video",
-            .kind = mpds::av::TrackKind::Video,
+            .kind = mpds::container::TrackKind::Video,
             .timescale = 1'000'000,
         }));
         writer->write(video_track, {.config = parameters, .packet = std::nullopt});
@@ -105,7 +91,7 @@ EMSCRIPTEN_KEEPALIVE int mpds_dataset_packet(const std::uint8_t* data, int size,
                     mpds::Packet{
                         .data = {data, data + size},
                         .timestamp = mpds::utils::Fraction(pts_us, 1'000'000),
-                        .type = keyframe ? mpds::av::PacketType::Key : mpds::av::PacketType::Delta,
+                        .type = keyframe ? mpds::PacketType::Key : mpds::PacketType::Delta,
                         .decode_timestamp = mpds::utils::Fraction(dts_us, 1'000'000),
                     },
             });
@@ -120,7 +106,7 @@ EMSCRIPTEN_KEEPALIVE int mpds_dataset_open() {
         writer->finalize();
         writer.reset();
         pending_open = std::make_unique<mpds::utils::Task<std::unique_ptr<mpds::Dataset>>>(
-            mpds::Dataset::open(file, {.executor = browser_schedule()}));
+            mpds::Dataset::open(file));
         pending_open->start();
         return 0;
     } catch (const std::exception& error) {
@@ -171,15 +157,17 @@ EMSCRIPTEN_KEEPALIVE int mpds_dataset_poll() {
         result_frame = mpds::test::image_bytes(row.at("video"));
         auto it = expected_frames.find(requested_pts);
         const std::size_t count = 64 * 64;
-        if (it == expected_frames.end() || it->second.size() != count * 3 / 2 ||
-            result_frame.size() != count * 3)
+        if (it == expected_frames.end() || result_frame.size() != count * 3)
+            throw std::runtime_error("Dataset frame reference missing or size mismatch");
+        const auto& [timestamp, expected_pixels] = *it;
+        if (expected_pixels.size() != count * 3 / 2)
             throw std::runtime_error("Dataset frame reference missing or size mismatch");
         std::uint64_t difference = 0;
         for (std::size_t i = 0; i < count; ++i) {
             const auto* rgb = result_frame.data() + 3 * i;
             const int full_luma = (54 * rgb[0] + 183 * rgb[1] + 19 * rgb[2] + 128) >> 8;
             const int limited_luma = 16 + (219 * full_luma + 127) / 255;
-            difference += std::abs(limited_luma - int(it->second[i]));
+            difference += std::abs(limited_luma - int(expected_pixels[i]));
         }
         if (difference > 20 * count)
             throw std::runtime_error("Dataset seek returned incorrect decoded pixels");
@@ -203,7 +191,9 @@ EMSCRIPTEN_KEEPALIVE int mpds_dataset_expect(const std::uint8_t* bytes, int size
     try {
         if (!bytes || size != 64 * 64 * 3 / 2)
             throw std::invalid_argument("invalid independent Dataset frame reference");
-        if (!expected_frames.emplace(pts_us, mpds::Bytes(bytes, bytes + size)).second)
+        const auto [frame, inserted] =
+            expected_frames.emplace(pts_us, mpds::Bytes(bytes, bytes + size));
+        if (!inserted)
             throw std::invalid_argument("duplicate Dataset reference timestamp");
         return 0;
     } catch (const std::exception& e) {

@@ -3,8 +3,8 @@
 // Fixture-only collection of the public typed codec outputs.
 #include "../../src/codecs/av_gstreamer/pipeline.hpp"
 #include "../../src/utils/async_event.hpp"
-#include "mpds/codecs/gstreamer.hpp"
-#include "mpds/codecs/webcodecs.hpp"
+#include "mpds/codecs/av_gstreamer.hpp"
+#include "mpds/codecs/av_webcodecs.hpp"
 #include "test_image.hpp"
 #include <deque>
 #include <map>
@@ -18,7 +18,7 @@
 
 namespace mpds::test {
 struct MediaBuffer {
-    av::Bytes data;
+    mpds::Bytes data;
     utils::Fraction pts;
     std::optional<utils::Fraction> dts;
     std::optional<utils::Fraction> duration;
@@ -26,9 +26,9 @@ struct MediaBuffer {
     std::shared_ptr<const Image> image;
 };
 
-using DecoderFactory = std::function<std::unique_ptr<av::VideoDecoder>(utils::Schedule)>;
+using DecoderFactory = std::function<std::unique_ptr<codecs::VideoDecoder>(utils::Schedule)>;
 using EncoderFactory =
-    std::function<std::unique_ptr<av::VideoEncoder>(av::VideoConfig, utils::Schedule)>;
+    std::function<std::unique_ptr<codecs::VideoEncoder>(codecs::VideoConfig, utils::Schedule)>;
 
 inline utils::Schedule codec_schedule() {
 #ifdef __EMSCRIPTEN__
@@ -47,18 +47,18 @@ inline utils::Schedule codec_schedule() {
 #endif
 }
 
-class Pipeline : public av::detail::GStreamerPipeline {
+class Pipeline : public codecs::detail::GStreamerPipeline {
   public:
     bool image_output = false;
     Pipeline() = default;
 
-    Pipeline(av::detail::GStreamerPipeline pipeline)
-        : av::detail::GStreamerPipeline(std::move(pipeline)) {}
+    Pipeline(codecs::detail::GStreamerPipeline pipeline)
+        : codecs::detail::GStreamerPipeline(std::move(pipeline)) {}
 
-    Pipeline(av::detail::GStreamerCaps input, std::vector<av::detail::GStreamerElement> elements,
-             std::optional<av::detail::GStreamerCaps> output = {},
-             std::shared_ptr<av::GStreamerCudaContext> cuda = {})
-        : av::detail::GStreamerPipeline{.input_caps = std::move(input),
+    Pipeline(codecs::detail::GStreamerCaps input, std::vector<codecs::detail::GStreamerElement> elements,
+             std::optional<codecs::detail::GStreamerCaps> output = {},
+             std::shared_ptr<codecs::GStreamerCudaContext> cuda = {})
+        : codecs::detail::GStreamerPipeline{.input_caps = std::move(input),
                                         .elements = std::move(elements),
                                         .output_caps = std::move(output),
                                         .cuda_context = std::move(cuda)} {}
@@ -68,7 +68,7 @@ class CodecCollector {
     struct State {
         std::mutex mutex;
         std::deque<MediaBuffer> outputs;
-        std::optional<av::VideoConfig> configuration;
+        std::optional<codecs::VideoConfig> configuration;
         std::size_t config_updates = 0;
         std::exception_ptr error;
         bool flushed = false;
@@ -83,7 +83,7 @@ class CodecCollector {
         initialize();
     }
 
-    CodecCollector(EncoderFactory factory, av::VideoConfig config,
+    CodecCollector(EncoderFactory factory, codecs::VideoConfig config,
                    PixelFormat input_pixel_format = PixelFormat::RGB)
         : encoder_factory_(std::move(factory)), config_(std::move(config)),
           input_pixel_format_(input_pixel_format) {
@@ -98,16 +98,16 @@ class CodecCollector {
     void submit(MediaBuffer input) {
         check();
         if (decoder_) {
-            av::VideoSample sample;
-            if (input_ && (pending_config_ || decoder_->state() == av::CodecState::Unconfigured)) {
+            codecs::VideoSample sample;
+            if (input_ && (pending_config_ || decoder_->state() == codecs::CodecState::Unconfigured)) {
                 sample.config = *input_;
                 pending_config_ = false;
             }
             sample.packet =
-                av::Packet{.data = std::move(input.data),
+                mpds::Packet{.data = std::move(input.data),
                            .timestamp = input.pts,
                            .duration = input.duration,
-                           .type = input.keyframe ? av::PacketType::Key : av::PacketType::Delta,
+                           .type = input.keyframe ? mpds::PacketType::Key : mpds::PacketType::Delta,
                            .decode_timestamp = input.dts};
             decoder_->decode(std::move(sample));
         } else {
@@ -123,12 +123,12 @@ class CodecCollector {
         }
     }
 
-    std::shared_ptr<const Image> image_from_bytes(av::Bytes pixels) const {
+    std::shared_ptr<const Image> image_from_bytes(mpds::Bytes pixels) const {
         const auto size = static_cast<std::size_t>(config_.width) * config_.height;
         if (pixels.size() < size)
             throw std::invalid_argument("invalid video fixture bytes");
         const auto rgb = input_pixel_format_ == PixelFormat::RGB;
-        av::Bytes expanded(size * (rgb ? 3u : 1u));
+        mpds::Bytes expanded(size * (rgb ? 3u : 1u));
         for (std::size_t i = 0; i < size; ++i) {
             if (rgb)
                 std::fill_n(expanded.data() + 3 * i, 3, pixels[i]);
@@ -184,14 +184,14 @@ class CodecCollector {
             decoder_->decode({.config = *input_, .packet = std::nullopt});
     }
 
-    void configure(av::VideoConfig config) {
+    void configure(codecs::VideoConfig config) {
         input_ = config;
         if (decoder_)
             decoder_->decode({.config = std::move(config), .packet = std::nullopt});
         pending_config_ = false;
     }
 
-    av::VideoConfig output_config() const {
+    codecs::VideoConfig output_config() const {
         check();
         std::lock_guard lock(state_->mutex);
         if (!state_->configuration)
@@ -199,7 +199,7 @@ class CodecCollector {
         return *state_->configuration;
     }
 
-    void reconfigure_encoder(av::VideoConfig config) {
+    void reconfigure_encoder(codecs::VideoConfig config) {
         if (!encoder_)
             ensure_encoder();
         encoder_->configure(config);
@@ -226,14 +226,14 @@ class CodecCollector {
             co_await state_->changed->wait(observed, executor);
     }
 
-    std::unique_ptr<av::VideoDecoder> decoder(utils::Schedule init) {
+    std::unique_ptr<codecs::VideoDecoder> decoder(utils::Schedule init) {
         if (!decoder_factory_)
             throw std::logic_error("fixture has no decoder factory");
         close();
         return decoder_factory_(std::move(init));
     }
 
-    std::unique_ptr<av::VideoEncoder> encoder(utils::Schedule init) {
+    std::unique_ptr<codecs::VideoEncoder> encoder(utils::Schedule init) {
         if (!encoder_factory_)
             throw std::logic_error("fixture has no encoder factory");
         close();
@@ -242,7 +242,7 @@ class CodecCollector {
         return codec;
     }
 
-    const av::VideoConfig& config() const {
+    const codecs::VideoConfig& config() const {
         return config_;
     }
 
@@ -293,7 +293,7 @@ class CodecCollector {
                         .pts = chunk.timestamp,
                         .dts = chunk.decode_timestamp,
                         .duration = chunk.duration,
-                        .keyframe = chunk.type == av::PacketType::Key,
+                        .keyframe = chunk.type == mpds::PacketType::Key,
                     });
                 }
             }
@@ -356,17 +356,17 @@ class CodecCollector {
 
     DecoderFactory decoder_factory_;
     EncoderFactory encoder_factory_;
-    av::VideoConfig config_;
+    codecs::VideoConfig config_;
     std::string dataset_selector_;
     std::map<std::string, std::string> dataset_properties_;
     PixelFormat input_pixel_format_ = PixelFormat::RGB;
     bool images_ = false;
     PixelFormat output_pixel_format_ = PixelFormat::RGB;
     std::shared_ptr<State> state_;
-    std::optional<av::VideoConfig> input_;
+    std::optional<codecs::VideoConfig> input_;
     bool pending_config_ = false;
-    std::unique_ptr<av::VideoDecoder> decoder_;
-    std::unique_ptr<av::VideoEncoder> encoder_;
+    std::unique_ptr<codecs::VideoDecoder> decoder_;
+    std::unique_ptr<codecs::VideoEncoder> encoder_;
     std::unique_ptr<utils::Task<void>> flush_;
 };
 
@@ -377,11 +377,12 @@ inline std::unique_ptr<CodecCollector> make_gstreamer_codec(Pipeline pipeline) {
         const bool gray = pipeline.output_caps &&
                           std::any_of(pipeline.output_caps->strings.begin(),
                                       pipeline.output_caps->strings.end(), [](const auto& entry) {
-                                          return entry.first == "format" && entry.second == "GRAY8";
+                                          const auto& [key, value] = entry;
+                                          return key == "format" && value == "GRAY8";
                                       });
         auto codec = std::make_unique<CodecCollector>(
             [pipeline](utils::Schedule init) {
-                return av::detail::make_gstreamer_decoder(pipeline, std::move(init));
+                return codecs::detail::make_gstreamer_decoder(pipeline, std::move(init));
             },
             images, gray ? PixelFormat::L : PixelFormat::RGB);
         for (const auto& element : pipeline.elements)
@@ -391,7 +392,7 @@ inline std::unique_ptr<CodecCollector> make_gstreamer_codec(Pipeline pipeline) {
             }
         return codec;
     }
-    av::VideoConfig config{.codec_id = ""};
+    codecs::VideoConfig config{.codec_id = ""};
     for (const auto& [key, value] : pipeline.input_caps.integers) {
         if (key == "width")
             config.width = value;
@@ -403,8 +404,8 @@ inline std::unique_ptr<CodecCollector> make_gstreamer_codec(Pipeline pipeline) {
         if (key == "format" && value == "GRAY8")
             input_pixel_format = PixelFormat::L;
     auto codec = std::make_unique<CodecCollector>(
-        [pipeline](av::VideoConfig, utils::Schedule init) {
-            return av::detail::make_gstreamer_encoder(pipeline, std::move(init));
+        [pipeline](codecs::VideoConfig, utils::Schedule init) {
+            return codecs::detail::make_gstreamer_encoder(pipeline, std::move(init));
         },
         config, input_pixel_format);
     for (const auto& element : pipeline.elements)
@@ -416,7 +417,7 @@ inline std::unique_ptr<CodecCollector> make_gstreamer_codec(Pipeline pipeline) {
 #else
 inline std::unique_ptr<CodecCollector> make_browser_webcodecs_decoder(bool images = false) {
     auto codec = std::make_unique<CodecCollector>(
-        [](utils::Schedule init) { return av::make_webcodecs_decoder({}, std::move(init)); },
+        [](utils::Schedule init) { return codecs::make_webcodecs_decoder({}, {}, std::move(init)); },
         images);
     return codec;
 }
@@ -428,15 +429,14 @@ struct BrowserH264EncoderConfig {
 inline std::unique_ptr<CodecCollector>
 make_browser_webcodecs_encoder(BrowserH264EncoderConfig config) {
     return std::make_unique<CodecCollector>(
-        [config](av::VideoConfig, utils::Schedule init) {
-            return av::make_webcodecs_encoder(
-                {}, std::move(init),
-                {{"key_frame_interval", std::to_string(config.keyframe_interval)}});
+        [config](codecs::VideoConfig, utils::Schedule init) {
+            return codecs::make_webcodecs_encoder(
+                {}, {{"key_frame_interval", std::to_string(config.keyframe_interval)}},
+                std::move(init));
         },
-        av::VideoConfig{.codec_id = "avc1.4d001f",
-                        .codec_privdata = {},
-                        .width = config.width,
-                        .height = config.height});
+        // Browsers negotiate the actual AVC profile/level; this fixture tests
+        // round-tripping the reported configuration, not an exact codec request.
+        codecs::VideoConfig{.width = config.width, .height = config.height});
 }
 #endif
 } // namespace mpds::test

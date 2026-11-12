@@ -1,5 +1,4 @@
 #include "mpds/container/mp4.hpp"
-#include "../codecs/video_codec_id.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -19,7 +18,7 @@
 #include <span>
 #include <stdexcept>
 
-namespace mpds::av::detail {
+namespace mpds::container::detail {
 class IOContext {
   public:
     std::shared_ptr<utils::FileIO> file;
@@ -162,28 +161,18 @@ class IOContext {
     }
 };
 
-} // namespace mpds::av::detail
+} // namespace mpds::container::detail
 
-namespace mpds::av::detail {
+namespace mpds::container::detail {
 
 std::uint32_t sample_entry_for_codec(std::string_view codec) {
-    const auto identifier = codecs::detail::parse_video_codec_identifier(codec);
-    if (!identifier)
-        throw std::invalid_argument("unsupported MP4 video codec: " + std::string(codec));
-    switch (identifier->sample_entry) {
-    case codecs::detail::VideoSampleEntry::Avc1:
-        return GF_4CC('a', 'v', 'c', '1');
-    case codecs::detail::VideoSampleEntry::Avc3:
-        return GF_4CC('a', 'v', 'c', '3');
-    case codecs::detail::VideoSampleEntry::Hvc1:
-        return GF_4CC('h', 'v', 'c', '1');
-    case codecs::detail::VideoSampleEntry::Hev1:
-        return GF_4CC('h', 'e', 'v', '1');
-    case codecs::detail::VideoSampleEntry::Av01:
-        return GF_4CC('a', 'v', '0', '1');
-    case codecs::detail::VideoSampleEntry::Mp4v:
-        return GF_ISOM_SUBTYPE_MPEG4;
-    }
+    const auto sample_entry = codec.substr(0, codec.find('.'));
+    if (sample_entry == "avc1") return GF_4CC('a', 'v', 'c', '1');
+    if (sample_entry == "avc3") return GF_4CC('a', 'v', 'c', '3');
+    if (sample_entry == "hvc1") return GF_4CC('h', 'v', 'c', '1');
+    if (sample_entry == "hev1") return GF_4CC('h', 'e', 'v', '1');
+    if (sample_entry == "av01") return GF_4CC('a', 'v', '0', '1');
+    if (codec == "mp4v.6C") return GF_ISOM_SUBTYPE_MPEG4;
     throw std::invalid_argument("unsupported MP4 video codec: " + std::string(codec));
 }
 
@@ -389,9 +378,9 @@ u32 create_mp4_sample_description(GF_ISOFile* file, u32 track, const codecs::Cod
     return index;
 }
 
-} // namespace mpds::av::detail
+} // namespace mpds::container::detail
 
-namespace mpds::av {
+namespace mpds::container {
 
 using detail::IOContext;
 
@@ -925,15 +914,17 @@ std::optional<std::size_t> MP4Container::find_sample_index(TrackIndex index, Tim
                                             std::pair<Timestamp, u32>{ts, UINT32_MAX});
         if (found == entries.begin())
             return std::nullopt;
-        return std::prev(found)->second - 1;
+        const auto& [timestamp, sample_index] = *std::prev(found);
+        return sample_index - 1;
     }
     const auto found =
         std::lower_bound(entries.begin(), entries.end(), std::pair<Timestamp, u32>{ts, 0});
     if (found == entries.end())
         return std::nullopt;
-    if (mode == SearchMode::Exact && found->first != ts)
+    const auto& [timestamp, sample_index] = *found;
+    if (mode == SearchMode::Exact && timestamp != ts)
         return std::nullopt;
-    return found->second - 1;
+    return sample_index - 1;
 }
 
 std::optional<std::size_t>
@@ -992,7 +983,8 @@ utils::Fraction MP4Container::presentation_time_at(TrackIndex track,
     const auto& entries = shared_index_ ? shared_index_->pts[track] : indices_[track];
     if (presentation_index >= entries.size())
         throw std::out_of_range("MP4 presentation-order index");
-    return utils::Fraction::from_ticks(entries[presentation_index].first, infos_[track].timescale);
+    const auto& [timestamp, sample_index] = entries[presentation_index];
+    return utils::Fraction::from_ticks(timestamp, infos_[track].timescale);
 }
 
 std::size_t MP4Container::lower_bound_presentation_index(TrackIndex track,
@@ -1003,7 +995,8 @@ std::size_t MP4Container::lower_bound_presentation_index(TrackIndex track,
     const auto scale = infos_[track].timescale;
     return std::lower_bound(entries.begin(), entries.end(), timestamp,
                             [scale](const auto& entry, utils::Fraction value) {
-                                return utils::Fraction::from_ticks(entry.first, scale) < value;
+                                const auto& [timestamp, sample_index] = entry;
+                                return utils::Fraction::from_ticks(timestamp, scale) < value;
                             }) -
            entries.begin();
 }
@@ -1163,8 +1156,10 @@ std::optional<std::string> MP4Container::metadata(std::string_view name) const {
     std::lock_guard lock(mutex_);
     if (shared_index_) {
         const auto it = shared_index_->metadata.find(std::string(name));
-        return it == shared_index_->metadata.end() ? std::nullopt
-                                                   : std::optional<std::string>(it->second);
+        if (it == shared_index_->metadata.end())
+            return std::nullopt;
+        const auto& [key, value] = *it;
+        return value;
     }
     for (u32 i = 0;; ++i) {
         GF_QT_UDTAKey key{};
@@ -1261,4 +1256,4 @@ void MP4Container::finalize() {
     backend_->io.file->flush();
     finalized_ = true;
 }
-} // namespace mpds::av
+} // namespace mpds::container

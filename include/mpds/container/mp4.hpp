@@ -1,5 +1,5 @@
 #pragma once
-#include "mpds/codecs/codec.hpp"
+#include "mpds/codecs/common.hpp"
 #include "mpds/utils/io.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -12,7 +12,7 @@
 #include <utility>
 #include <vector>
 
-namespace mpds::av {
+namespace mpds::container {
 using Timestamp = std::int64_t;
 
 using TrackIndex = std::size_t;
@@ -25,9 +25,9 @@ struct TrackInfo {
     std::uint32_t timescale = 1'000'000;
 };
 
-} // namespace mpds::av
+} // namespace mpds::container
 
-namespace mpds::av {
+namespace mpds::container {
 
 // libisomedia-backed container over a seekable FileIO (never a filesystem path).
 // Operations on a single instance are synchronized, including lazy read indexes
@@ -38,7 +38,7 @@ class MP4Container final {
     static constexpr std::uint32_t DefaultTimescale = 1'000'000;
     enum class Mode { Read, Write };
     enum class SearchMode { Before, After, Exact };
-    using TrackKind = av::TrackKind;
+    using TrackKind = container::TrackKind;
     explicit MP4Container(std::shared_ptr<utils::FileIO> file, Mode mode = Mode::Read);
 
     Mode mode() const noexcept {
@@ -110,7 +110,7 @@ class MP4Container final {
                  std::shared_ptr<const ReadIndex> shared_index);
     std::shared_ptr<const ReadIndex> shared_index_;
     mutable std::recursive_mutex mutex_; // One GPAC handle and its lazy caches.
-    struct Backend;
+    class Backend;
     std::unique_ptr<Backend> backend_;
     Mode mode_;
     bool finalized_ = false;
@@ -128,4 +128,4 @@ class MP4Container final {
     void ensure_pts_index(TrackIndex track_index);
     void ensure_sync_index(TrackIndex track_index);
 };
-} // namespace mpds::av
+} // namespace mpds::container

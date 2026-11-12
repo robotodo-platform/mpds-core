@@ -1,7 +1,6 @@
 #pragma once
 
-#include "mpds/codecs/av_codec.hpp"
-#include "mpds/codecs/data_codec.hpp"
+#include "mpds/codecs/common.hpp"
 #include "mpds/container/mp4.hpp"
 #include "mpds/utils/task.hpp"
 
@@ -16,7 +15,7 @@ namespace mpds::utils {
 class AsyncEvent;
 }
 
-namespace mpds::av {
+namespace mpds::container {
 
 // Container-bound decoder. The MP4 track kind selects and validates the codec
 // path. Video reads reuse independent decoder contexts; data reads reuse one
@@ -24,7 +23,7 @@ namespace mpds::av {
 class MP4TrackDecoder final {
   public:
     MP4TrackDecoder(MP4Container& container, TrackIndex track_index,
-                    std::function<codecs::Decoder()> make_decoder, utils::Schedule executor);
+                    std::function<codecs::Decoder()> make_decoder);
     ~MP4TrackDecoder();
 
     MP4TrackDecoder(const MP4TrackDecoder&) = delete;
@@ -56,7 +55,6 @@ class MP4TrackDecoder final {
     std::function<codecs::Decoder()> make_decoder_;
     const MP4Container::TrackKind kind_;
     std::unique_ptr<codecs::DataDecoder> data_decoder_;
-    utils::Schedule executor_;
 
     mutable std::mutex mutex_;
     std::mutex data_mutex_;
@@ -70,4 +68,4 @@ class MP4TrackDecoder final {
     std::shared_ptr<utils::AsyncEvent> reads_drained_;
 };
 
-} // namespace mpds::av
+} // namespace mpds::container

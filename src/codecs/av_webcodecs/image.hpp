@@ -4,7 +4,7 @@
 #include <memory>
 #include <span>
 
-namespace mpds::av::detail {
+namespace mpds::codecs::detail {
 
 // Browser frames retain the RGBA bytes supplied by the WebCodecs host.
 class WebCodecsImage final : public Image {
@@ -33,4 +33,4 @@ class WebCodecsImage final : public Image {
     PixelFormat format_;
 };
 
-} // namespace mpds::av::detail
+} // namespace mpds::codecs::detail

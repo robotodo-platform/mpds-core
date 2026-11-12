@@ -67,6 +67,10 @@ In particular:
   confirmation. If a lower-level API is insufficient, stop and review that
   API's contract instead of routing around it in Dataset or another layer.
 - Keep codec, container, datatype and Dataset responsibilities separate.
+- Install only supported contracts from `include/mpds/`. Keep implementation
+  headers next to their owners under `src/` (including backend-specific
+  directories); private `.hpp` files need no matching public header.
+  Expose `include/` as the search root so consumers include `<mpds/...>`.
 - Prefer adversarial correctness tests over a large count of shallow tests.
   Use real backends for integration validation; test doubles are not evidence
   of backend correctness.
@@ -125,9 +129,10 @@ ctest --test-dir build/tests -j4 --repeat until-fail:25 --output-on-failure
 ```
 
 The shared indexes are snapshots for **immutable** input files. Do not mutate
-one `FileIO` while another reader is using it. `fork_reader()` is intended to
-be used once per dataset worker; each Dataset retains its own codec session
-and serial executor.
+one `FileIO` while another reader is using it. `fork_reader()` creates an
+independent GPAC handle and codec session for parallel reads. Dataset owns no
+worker thread or scheduler; backend completions use GStreamer or WebCodecs
+execution facilities.
 
 ## Dataset benchmarks
 

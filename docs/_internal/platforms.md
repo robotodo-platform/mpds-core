@@ -22,7 +22,7 @@ Browser and NVIDIA hardware are **equal-priority** platforms.
 This milestone exercises **the C++ implementation only**: no JS/Python
 Dataset bindings are built or tested. `src/codecs/av_webcodecs/webcodecs.mjs` is minimal
 host transport for real browser codec APIs, not a public MPDS binding.
-Deferred binding drafts remain in `bindings/js/`.
+JavaScript/TypeScript Dataset bindings belong to the separate `mpds-js` project.
 
 ### Codec architecture
 

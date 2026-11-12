@@ -44,7 +44,7 @@ named modules. Remove `include/` once downstream consumers have migrated.
 Language bindings and their distributable packages are owned by their
 respective projects, not by `mpds-core`:
 
-- `mpds-python` owns the nanobind/Cython integration, Python API, stubs,
+- `mpds-python` owns the Cython integration, Python API, stubs,
   wheels, and Python runtime dependency packaging.
 - `mpds-js` owns the Emscripten build, WebCodecs integration, JavaScript API,
   generated `.mjs`/`.wasm` artifacts, browser tests, and npm package.

@@ -1,25 +1,40 @@
 #pragma once
 
-#include "mpds/codecs/codec.hpp"
+#include "mpds/container/common.hpp"
 #include "mpds/datatypes/image.hpp"
-#include "mpds/device.hpp"
-#include "mpds/utils/fraction.hpp"
+#include "mpds/datatypes/object.hpp"
 #include "mpds/utils/task.hpp"
 #include <cstddef>
 #include <cstdint>
-#include <exception>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
-#include <string_view>
-#include <utility>
-#include <vector>
+#include <variant>
 
-namespace mpds::av {
-using codecs::CodecState;
-using codecs::VideoConfig;
-using codecs::VideoSample;
+namespace mpds::codecs {
+
+// Shared codec configuration and frame/sample contracts.
+enum class CodecState { Unconfigured, Configured, Closed };
+
+struct VideoConfig {
+    std::string codec_id{};
+    Bytes codec_privdata{};
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    PixelFormat input_pixel_format = PixelFormat::RGB24;
+    bool operator==(const VideoConfig&) const = default;
+};
+
+struct DataConfig {
+    std::string codec_uri{};
+    Bytes codec_privdata{};
+    bool operator==(const DataConfig&) const = default;
+};
+
+using CodecConfig = std::variant<VideoConfig, DataConfig>;
+using EncodedSample = ::mpds::EncodedSample<CodecConfig>;
+using VideoSample = ::mpds::EncodedSample<VideoConfig>;
+using DataSample = ::mpds::EncodedSample<DataConfig>;
 
 struct VideoFrame {
     std::shared_ptr<const Image> image;
@@ -27,10 +42,25 @@ struct VideoFrame {
     std::optional<utils::Fraction> duration;
 };
 
+struct DataFrame {
+    DataValue value;
+    utils::Fraction timestamp;
+    std::optional<utils::Fraction> duration;
+};
+
+// Backend-independent encoder and decoder contracts.
+class VideoEncoder;
+class VideoDecoder;
+
+class DataEncoder;
+class DataDecoder;
+using Encoder = std::variant<std::unique_ptr<VideoEncoder>, std::unique_ptr<DataEncoder>>;
+using Decoder = std::variant<std::unique_ptr<VideoDecoder>, std::unique_ptr<DataDecoder>>;
+
 // An encoder may provide configuration before its first packet, or with the
 // first packet that needs a changed configuration. Apply config before packet.
 
-// The caller owns the serial dispatcher used by the backend factories.
+// Each backend owns its dispatch context; factories construct unconfigured codecs.
 // Output is retrieved asynchronously rather than delivered via callbacks.
 class VideoDecoder {
   public:
@@ -43,7 +73,8 @@ class VideoDecoder {
     // sample starts/reconfigures the decoder without submitting a packet.
     virtual void decode(VideoSample sample) = 0;
     virtual std::optional<VideoFrame> try_receive() = 0;
-    // Suspend until output, a flush transition, or an error; never busy-poll.
+    // Suspend until backend activity (queued input dispatch, output, flush or
+    // error); never busy-poll. A wakeup does not guarantee a complete frame.
     virtual utils::Task<void> wait_for_output() = 0;
     // Completes after preceding inputs and all their outputs are queued.
     virtual utils::Task<void> flush() = 0;
@@ -79,4 +110,32 @@ class VideoEncoder {
     virtual void close() noexcept = 0;
 };
 
-} // namespace mpds::av
+// Requested encoder identity; the encoder reports its actual decoder
+// configuration through DataSample, just like a video encoder.
+// Same submit/receive, configuration, and lifecycle roles as the video
+// interfaces. Synchronous codecs can produce output immediately; no pipeline,
+// worker, or queue implementation is required by this contract.
+class DataEncoder {
+  public:
+    virtual ~DataEncoder() = default;
+    virtual CodecState state() const noexcept = 0;
+    virtual void configure() = 0;
+    virtual void encode(DataFrame frame) = 0;
+    virtual std::optional<DataSample> try_receive() = 0;
+    virtual utils::Task<void> flush() = 0;
+    virtual void reset() = 0;
+    virtual void close() noexcept = 0;
+};
+
+class DataDecoder {
+  public:
+    virtual ~DataDecoder() = default;
+    virtual CodecState state() const noexcept = 0;
+    virtual void decode(DataSample sample) = 0;
+    virtual std::optional<DataFrame> try_receive() = 0;
+    virtual utils::Task<void> flush() = 0;
+    virtual void reset() = 0;
+    virtual void close() noexcept = 0;
+};
+
+} // namespace mpds::codecs

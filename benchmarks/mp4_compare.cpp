@@ -1,7 +1,7 @@
 #include "../tests/support/codec_collector.hpp"
 #include "../tests/support/test_image.hpp"
-#include "mpds/codecs/av_codec.hpp"
-#include "mpds/codecs/gstreamer.hpp"
+#include "mpds/codecs/common.hpp"
+#include "mpds/codecs/av_gstreamer.hpp"
 #include "mpds/container/mp4.hpp"
 #include "mpds/utils/io.hpp"
 
@@ -21,10 +21,10 @@
 namespace {
 
 using Clock = std::chrono::steady_clock;
-using mpds::av::MP4Container;
+using mpds::container::MP4Container;
 using mpds::utils::Fraction;
 
-std::uint32_t checksum(const mpds::av::Bytes& bytes) {
+std::uint32_t checksum(const mpds::Bytes& bytes) {
     return static_cast<std::uint32_t>(crc32(0, bytes.data(), static_cast<uInt>(bytes.size())));
 }
 
@@ -58,24 +58,24 @@ std::unique_ptr<mpds::test::CodecCollector> decoder(bool cuda) {
     // redundant parsing/color-conversion elements in the normal path.
     const bool extra_stages = std::getenv("MPDS_COMPARE_EXTRA_STAGES") != nullptr;
     mpds::test::Pipeline config{
-        mpds::av::detail::GStreamerCaps{
+        mpds::codecs::detail::GStreamerCaps{
             .media_type = "video/x-h264",
             .strings = {{"stream-format", "avc"}, {"alignment", "au"}},
         },
-        cuda ? std::vector<mpds::av::detail::GStreamerElement>{{.factory = "h264parse"},
+        cuda ? std::vector<mpds::codecs::detail::GStreamerElement>{{.factory = "h264parse"},
                                                                {.factory = "nvh264dec"},
                                                                {.factory = "cudadownload"},
                                                                {.factory = "videoconvert"}}
         : extra_stages
-            ? std::vector<mpds::av::detail::GStreamerElement>{{.factory = "h264parse"},
+            ? std::vector<mpds::codecs::detail::GStreamerElement>{{.factory = "h264parse"},
                                                               {.factory = "avdec_h264",
                                                                .properties = {{"max-threads", "1"},
                                                                               {"thread-type", "2"}}},
                                                               {.factory = "videoconvert"}}
-            : std::vector<mpds::av::detail::GStreamerElement>{{.factory = "avdec_h264",
+            : std::vector<mpds::codecs::detail::GStreamerElement>{{.factory = "avdec_h264",
                                                                .properties = {{"max-threads", "1"},
                                                                               {"thread-type", "2"}}}},
-        mpds::av::detail::GStreamerCaps{.media_type = "video/x-raw",
+        mpds::codecs::detail::GStreamerCaps{.media_type = "video/x-raw",
                                         .strings = {{"format", "I420"}}}};
     config.image_output = std::getenv("MPDS_COMPARE_NATIVE_IMAGE") != nullptr;
     return mpds::test::make_gstreamer_codec(std::move(config));
@@ -88,7 +88,7 @@ void send(MP4Container& container, mpds::test::CodecCollector& codec, std::size_
         .data = std::move(sample.data),
         .pts = sample.timestamp,
         .dts = sample.decode_timestamp.value_or(sample.timestamp),
-        .keyframe = sample.type == mpds::av::PacketType::Key,
+        .keyframe = sample.type == mpds::PacketType::Key,
     });
 }
 
@@ -200,7 +200,7 @@ int main(int argc, char** argv) {
             if (target >= count || static_cast<__int128>(target) * timescale % 25)
                 throw std::out_of_range("random target is out of range or off-grid");
             const auto wanted_ticks =
-                static_cast<mpds::av::Timestamp>(static_cast<__int128>(target) * timescale / 25);
+                static_cast<mpds::container::Timestamp>(static_cast<__int128>(target) * timescale / 25);
             const auto sample = container.find_sample_index(
                 0, Fraction::from_ticks(wanted_ticks, timescale), MP4Container::SearchMode::Exact);
             if (!sample)

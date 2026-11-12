@@ -1,8 +1,102 @@
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace mpds::codecs::detail {
+
+enum class VideoSampleEntry { Avc1, Avc3, Hvc1, Hev1, Av01, Mp4v };
+
+struct VideoCodecIdentifier {
+    VideoSampleEntry sample_entry;
+    std::string_view parameters;
+};
+
+inline std::optional<VideoCodecIdentifier>
+parse_video_codec_identifier(std::string_view value) noexcept {
+    const auto separator = value.find('.');
+    const auto sample_entry = value.substr(0, separator);
+    const auto parameters =
+        separator == std::string_view::npos ? std::string_view{} : value.substr(separator + 1);
+    if (separator != std::string_view::npos && parameters.empty())
+        return std::nullopt;
+
+    if (sample_entry == "avc1")
+        return VideoCodecIdentifier{
+            .sample_entry = VideoSampleEntry::Avc1,
+            .parameters = parameters,
+        };
+    if (sample_entry == "avc3")
+        return VideoCodecIdentifier{
+            .sample_entry = VideoSampleEntry::Avc3,
+            .parameters = parameters,
+        };
+    if (sample_entry == "hvc1")
+        return VideoCodecIdentifier{
+            .sample_entry = VideoSampleEntry::Hvc1,
+            .parameters = parameters,
+        };
+    if (sample_entry == "hev1")
+        return VideoCodecIdentifier{
+            .sample_entry = VideoSampleEntry::Hev1,
+            .parameters = parameters,
+        };
+    if (sample_entry == "av01")
+        return VideoCodecIdentifier{
+            .sample_entry = VideoSampleEntry::Av01,
+            .parameters = parameters,
+        };
+    if (sample_entry == "mp4v" && parameters == "6C")
+        return VideoCodecIdentifier{
+            .sample_entry = VideoSampleEntry::Mp4v,
+            .parameters = parameters,
+        };
+    return std::nullopt;
+}
+
+inline std::string format_video_codec_identifier(VideoSampleEntry sample_entry,
+                                                 std::string_view parameters) {
+    std::string result;
+    switch (sample_entry) {
+    case VideoSampleEntry::Avc1:
+        result = "avc1";
+        break;
+    case VideoSampleEntry::Avc3:
+        result = "avc3";
+        break;
+    case VideoSampleEntry::Hvc1:
+        result = "hvc1";
+        break;
+    case VideoSampleEntry::Hev1:
+        result = "hev1";
+        break;
+    case VideoSampleEntry::Av01:
+        result = "av01";
+        break;
+    case VideoSampleEntry::Mp4v:
+        result = "mp4v";
+        break;
+    }
+    if (!parameters.empty()) {
+        result.push_back('.');
+        result.append(parameters);
+    }
+    return result;
+}
+
+inline bool is_avc(VideoSampleEntry entry) noexcept {
+    return entry == VideoSampleEntry::Avc1 || entry == VideoSampleEntry::Avc3;
+}
+
+inline bool is_hevc(VideoSampleEntry entry) noexcept {
+    return entry == VideoSampleEntry::Hvc1 || entry == VideoSampleEntry::Hev1;
+}
+
+} // namespace mpds::codecs::detail
+
 #include "../../utils/async_event.hpp"
-#include "../video_codec_id.hpp"
+
 #include "image.hpp"
-#include "mpds/codecs/av_codec.hpp"
-#include "mpds/codecs/gstreamer.hpp"
+#include "mpds/codecs/av_gstreamer.hpp"
 #include "mpds/errors.hpp"
 #include "pipeline.hpp"
 #include <gst/app/gstappsink.h>
@@ -40,7 +134,7 @@
 #include <utility>
 #include <variant>
 
-namespace mpds::av::detail {
+namespace mpds::codecs::detail {
 Tensor GStreamerImage::tensor() const {
     auto* caps = gst_sample_get_caps(sample_.get());
     const auto* features = caps ? gst_caps_get_features(caps, 0) : nullptr;
@@ -140,9 +234,9 @@ Tensor GStreamerImage::tensor() const {
         return Tensor(std::move(buffer), {kDLUInt, 8, 1}, {height(), width(), 3}, {stride, 3, 1});
     return Tensor(std::move(buffer), {kDLUInt, 8, 1}, {height(), width()}, {stride, 1});
 }
-} // namespace mpds::av::detail
+} // namespace mpds::codecs::detail
 
-namespace mpds::av {
+namespace mpds::codecs {
 using detail::GStreamerCaps;
 using detail::GStreamerElement;
 using detail::GStreamerImage;
@@ -540,6 +634,48 @@ std::optional<VideoConfig> output_config_from_caps(const GstCaps* caps, std::str
 
 namespace gstreamer_detail {
 namespace {
+
+// The native backend uses GStreamer's own task pool for deferred completions.
+// No Dataset-owned worker or application GLib main loop is required.
+utils::Schedule backend_schedule() {
+    static auto pool = [] {
+        initialize();
+        auto owner = std::shared_ptr<GstTaskPool>(gst_task_pool_new(), [](GstTaskPool* p) {
+            gst_task_pool_cleanup(p);
+            gst_object_unref(p);
+        });
+        GError* error = nullptr;
+        gst_task_pool_prepare(owner.get(), &error);
+        if (error) {
+            std::string message = error->message;
+            g_error_free(error);
+            throw std::runtime_error("GStreamer task pool initialization failed: " + message);
+        }
+        return owner;
+    }();
+
+    return [owner = pool](std::function<void()> callback) {
+        auto* work = new std::function<void()>(std::move(callback));
+        GError* error = nullptr;
+        auto* handle = gst_task_pool_push(
+            owner.get(),
+            [](void* data) {
+                std::unique_ptr<std::function<void()>> callback(
+                    static_cast<std::function<void()>*>(data));
+                (*callback)();
+            },
+            work, &error);
+        if (error) {
+            delete work;
+            std::string message = error->message;
+            g_error_free(error);
+            throw std::runtime_error("GStreamer task dispatch failed: " + message);
+        }
+        // The default GstTaskPool returns no handle. Avoid the newer
+        // gst_task_pool_dispose_handle API to retain GStreamer 1.x compatibility.
+        (void)handle;
+    };
+}
 
 struct EncoderInput {
     VideoFrame frame;
@@ -975,9 +1111,10 @@ void submit(Input input) {
     const auto gst_duration = to_gst(duration);
     const auto [it, inserted] =
         timestamp_remap.try_emplace(pts, TimestampMapping{timestamp + shift, 0});
-    if (!inserted && it->second.exact != timestamp + shift)
+    auto& [transport_time, mapping] = *it;
+    if (!inserted && mapping.exact != timestamp + shift)
         throw std::invalid_argument("distinct presentation times collide on GstClockTime");
-    ++it->second.pending;
+    ++mapping.pending;
 #ifdef MPDS_HAS_GSTREAMER_CUDA
     if constexpr (Encoding) {
         if (auto* tensor = dynamic_cast<const TensorImage*>(image);
@@ -1110,14 +1247,20 @@ drain_filtered(std::optional<utils::Fraction> min_pts) {
                 auto nearest = next;
                 if (next != timestamp_remap.begin()) {
                     const auto previous = std::prev(next);
-                    if (next == timestamp_remap.end() ||
-                        transport_pts - previous->first <= next->first - transport_pts)
+                    const auto& [previous_pts, previous_mapping] = *previous;
+                    if (next == timestamp_remap.end()) {
                         nearest = previous;
+                    } else {
+                        const auto& [next_pts, next_mapping] = *next;
+                        if (transport_pts - previous_pts <= next_pts - transport_pts)
+                            nearest = previous;
+                    }
                 }
                 if (nearest != timestamp_remap.end()) {
-                    const auto distance = transport_pts > nearest->first
-                                              ? transport_pts - nearest->first
-                                              : nearest->first - transport_pts;
+                    const auto& [nearest_pts, nearest_mapping] = *nearest;
+                    const auto distance = transport_pts > nearest_pts
+                                              ? transport_pts - nearest_pts
+                                              : nearest_pts - transport_pts;
                     if (distance <= 2)
                         mapping = nearest;
                 }
@@ -1126,20 +1269,20 @@ drain_filtered(std::optional<utils::Fraction> min_pts) {
         if (dts)
             *dts = *dts - *output_shift;
         if (mapping != timestamp_remap.end()) {
-            const auto exact = mapping->second.exact -
-                               (Encoding ? input_shift : *output_shift);
+            auto& [mapped_pts, metadata] = *mapping;
+            const auto exact = metadata.exact - (Encoding ? input_shift : *output_shift);
             if constexpr (Encoding) {
                 if (dts && *dts + input_shift >= utils::Fraction{}) {
                     const auto transport_dts = to_gst(*dts + input_shift);
-                    const auto distance = transport_dts > mapping->first
-                                              ? transport_dts - mapping->first
-                                              : mapping->first - transport_dts;
+                    const auto distance = transport_dts > mapped_pts
+                                              ? transport_dts - mapped_pts
+                                              : mapped_pts - transport_dts;
                     if (distance <= 2)
                         *dts = exact;
                 }
             }
             *pts = exact;
-            if (--mapping->second.pending == 0)
+            if (--metadata.pending == 0)
                 timestamp_remap.erase(mapping);
         }
         // Discard preroll before materializing any pixel payload.
@@ -1331,9 +1474,8 @@ class Codec : public std::enable_shared_from_this<Codec<Input, Output>> {
 
     using Change = Reconfigure<Input, Output>;
 
-    explicit Codec(utils::Schedule schedule) : schedule_(std::move(schedule)) {
-        if (!schedule_)
-            throw std::invalid_argument("codec requires an async schedule");
+    explicit Codec(utils::Schedule schedule) : schedule_(schedule ? std::move(schedule)
+                                                                  : backend_schedule()) {
 
         const auto caller = std::this_thread::get_id();
         auto dispatching = std::make_shared<std::atomic<bool>>(true);
@@ -2224,7 +2366,8 @@ std::string default_decoder(std::string_view media, std::optional<Device> device
 }
 
 void append_property(std::map<std::string, std::string>& properties, std::string key, int value) {
-    if (!properties.emplace(key, std::to_string(value)).second)
+    const auto [position, inserted] = properties.emplace(key, std::to_string(value));
+    if (!inserted)
         throw std::invalid_argument("conflicting GStreamer property: " + key);
 }
 
@@ -2517,8 +2660,6 @@ GStreamerPipeline decoder_pipeline(const VideoConfig& config,
 std::unique_ptr<VideoEncoder> make_gstreamer_encoder(std::string_view plugin,
                                                      GStreamerEncoderOptions options,
                                                      utils::Schedule schedule) {
-    if (!schedule)
-        throw std::invalid_argument("GStreamer encoder requires a schedule");
     return gstreamer_detail::make_encoder(
         std::move(schedule),
         [options = std::move(options), plugin = std::string(plugin)](const VideoConfig& config) {
@@ -2534,8 +2675,6 @@ std::unique_ptr<VideoEncoder> make_gstreamer_encoder(std::string_view plugin,
 std::unique_ptr<VideoDecoder> make_gstreamer_decoder(std::string_view plugin,
                                                      GStreamerDecoderOptions options,
                                                      utils::Schedule schedule) {
-    if (!schedule)
-        throw std::invalid_argument("GStreamer decoder requires a schedule");
     return gstreamer_detail::make_decoder(
         std::move(schedule), [options = std::move(options), plugin = std::string(plugin)](
                                  const VideoConfig& config, PixelFormat mode) {
@@ -2556,4 +2695,4 @@ std::shared_ptr<GStreamerCudaContext> make_gstreamer_cuda_context(unsigned int d
 #endif
 }
 
-} // namespace mpds::av
+} // namespace mpds::codecs

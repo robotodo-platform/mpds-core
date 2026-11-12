@@ -2,8 +2,8 @@
 #include "../../support/dataset_fixture.hpp"
 #include "../../support/test_executor.hpp"
 #include "../../support/test_image.hpp"
-#include "mpds/codecs/av_codec.hpp"
-#include "mpds/codecs/gstreamer.hpp"
+#include "mpds/codecs/common.hpp"
+#include "mpds/codecs/av_gstreamer.hpp"
 #include "mpds/container/mp4.hpp"
 #include "mpds/dataset.hpp"
 
@@ -30,6 +30,14 @@
 #include <unistd.h>
 #endif
 
+using mpds::Bytes;
+using mpds::Packet;
+using mpds::PacketType;
+using mpds::container::MP4Container;
+using mpds::container::TrackIndex;
+using mpds::container::TrackInfo;
+using mpds::container::TrackKind;
+
 static mpds::utils::Fraction N(std::int64_t nanoseconds) {
     return mpds::utils::Fraction::nanoseconds(nanoseconds);
 }
@@ -40,12 +48,12 @@ bool is_avc_codec(std::string_view codec) {
            codec.starts_with("avc3.");
 }
 
-bool is_annex_b(const mpds::av::Bytes& packet) {
+bool is_annex_b(const mpds::Bytes& packet) {
     return packet.size() >= 3 && packet[0] == 0 && packet[1] == 0 &&
            (packet[2] == 1 || (packet.size() >= 4 && packet[2] == 0 && packet[3] == 1));
 }
 
-bool is_length_prefixed_nal(const mpds::av::Bytes& packet) {
+bool is_length_prefixed_nal(const mpds::Bytes& packet) {
     std::size_t offset = 0;
     bool found = false;
     while (offset + 4 <= packet.size()) {
@@ -64,41 +72,41 @@ bool is_length_prefixed_nal(const mpds::av::Bytes& packet) {
 
 namespace {
 
-mpds::av::detail::GStreamerCaps raw_caps() {
+mpds::codecs::detail::GStreamerCaps raw_caps() {
     return {.media_type = "video/x-raw",
             .strings = {{"format", "RGB"}},
             .integers = {{"width", 64}, {"height", 64}},
             .framerate = std::pair{25, 1}};
 }
 
-mpds::av::detail::GStreamerCaps encoded_caps(const char* codec = "video/x-h264",
+mpds::codecs::detail::GStreamerCaps encoded_caps(const char* codec = "video/x-h264",
                                              const char* format = "avc") {
     return {.media_type = codec, .strings = {{"stream-format", format}, {"alignment", "au"}}};
 }
 
 mpds::test::Pipeline encoder_pipeline(int bframes, int gop) {
     return {raw_caps(),
-            {mpds::av::detail::GStreamerElement{.factory = "videoconvert",
+            {mpds::codecs::detail::GStreamerElement{.factory = "videoconvert",
                                                 .output_caps =
-                                                    mpds::av::detail::GStreamerCaps{
+                                                    mpds::codecs::detail::GStreamerCaps{
                                                         .media_type = "video/x-raw",
                                                         .strings = {{"format", "I420"}},
                                                     }},
-             mpds::av::detail::GStreamerElement{
+             mpds::codecs::detail::GStreamerElement{
                  .factory = "x264enc",
                  .properties = {{"bframes", std::to_string(bframes)},
                                 {"key-int-max", std::to_string(gop)},
                                 {"speed-preset", "1"}}},
-             mpds::av::detail::GStreamerElement{.factory = "h264parse"}},
+             mpds::codecs::detail::GStreamerElement{.factory = "h264parse"}},
             encoded_caps()};
 }
 
 mpds::test::Pipeline decoder_pipeline(bool h265 = false) {
     return {encoded_caps(h265 ? "video/x-h265" : "video/x-h264", h265 ? "hvc1" : "avc"),
-            {mpds::av::detail::GStreamerElement{.factory = h265 ? "h265parse" : "h264parse"},
-             mpds::av::detail::GStreamerElement{.factory = h265 ? "avdec_h265" : "avdec_h264"},
-             mpds::av::detail::GStreamerElement{.factory = "videoconvert"}},
-            mpds::av::detail::GStreamerCaps{.media_type = "video/x-raw",
+            {mpds::codecs::detail::GStreamerElement{.factory = h265 ? "h265parse" : "h264parse"},
+             mpds::codecs::detail::GStreamerElement{.factory = h265 ? "avdec_h265" : "avdec_h264"},
+             mpds::codecs::detail::GStreamerElement{.factory = "videoconvert"}},
+            mpds::codecs::detail::GStreamerCaps{.media_type = "video/x-raw",
                                             .strings = {{"format", "I420"}}}};
 }
 
@@ -107,8 +115,8 @@ mpds::test::Pipeline decoder_pipeline(bool h265 = false) {
 // above remains available for formats requiring parsing or conversion.
 mpds::test::Pipeline avc_decoder_pipeline(int workers = 0) {
     mpds::test::Pipeline config{encoded_caps(),
-                                {mpds::av::detail::GStreamerElement{.factory = "avdec_h264"}},
-                                mpds::av::detail::GStreamerCaps{.media_type = "video/x-raw",
+                                {mpds::codecs::detail::GStreamerElement{.factory = "avdec_h264"}},
+                                mpds::codecs::detail::GStreamerCaps{.media_type = "video/x-raw",
                                                                 .strings = {{"format", "I420"}}}};
     if (workers > 0)
         config.elements[0].properties.emplace("max-threads", std::to_string(workers));
@@ -137,19 +145,19 @@ template <class Codec> std::vector<mpds::test::MediaBuffer> collect(Codec& sessi
 
 // Check that a native streaming-thread error reaches the async-pull API.
 void test_async_backend_error() {
-    auto codec = mpds::av::detail::make_gstreamer_decoder(
+    auto codec = mpds::codecs::detail::make_gstreamer_decoder(
         {
             .input_caps = encoded_caps("video/x-h264", "byte-stream"),
             .elements =
                 {
-                    mpds::av::detail::GStreamerElement{
+                    mpds::codecs::detail::GStreamerElement{
                         .factory = "identity",
                         .properties = {{"error-after", "1"}},
                     },
-                    mpds::av::detail::GStreamerElement{.factory = "avdec_h264"},
+                    mpds::codecs::detail::GStreamerElement{.factory = "avdec_h264"},
                 },
             .output_caps =
-                mpds::av::detail::GStreamerCaps{
+                mpds::codecs::detail::GStreamerCaps{
                     .media_type = "video/x-raw",
                     .strings = {{"format", "I420"}},
                 },
@@ -158,9 +166,9 @@ void test_async_backend_error() {
     bool failed = false;
     try {
         codec->decode({
-            .config = mpds::av::VideoConfig{.codec_id = "avc1.4d001f"},
+            .config = mpds::codecs::VideoConfig{.codec_id = "avc1.4d001f"},
             .packet =
-                mpds::av::Packet{
+                mpds::Packet{
                     .data = {0, 0, 1, 9, 16},
                     .timestamp = N(0),
                 },
@@ -173,7 +181,7 @@ void test_async_backend_error() {
     }
     if (!failed)
         throw std::runtime_error("GStreamer asynchronous error was not propagated");
-    assert(codec->state() == mpds::av::CodecState::Closed);
+    assert(codec->state() == mpds::codecs::CodecState::Closed);
     bool rejected = false;
     try {
         codec->reset();
@@ -232,7 +240,7 @@ void test_native_lifecycle() {
 // dispatcher deliberately blocked. A reset must complete pending flush tasks
 // as canceled, without submitting work after the old pipeline is destroyed.
 void test_typed_pending_flush_cancellation() {
-    using namespace mpds::av;
+    using namespace mpds::codecs;
     TestExecutor executor;
     auto encoder = make_gstreamer_encoder({}, {}, executor.schedule());
     encoder->configure({.codec_id = "", .width = 64, .height = 64});
@@ -277,7 +285,7 @@ void test_typed_pending_flush_cancellation() {
 
 // Decoder input must not depend on the MPDS executor making progress.
 void test_direct_decoder_submission_without_dispatch() {
-    using namespace mpds::av;
+    using namespace mpds::codecs;
     auto encoder = mpds::test::make_gstreamer_codec(encoder_pipeline(2, 12));
     for (int i = 0; i < 8; ++i)
         encoder->submit({
@@ -344,7 +352,7 @@ void test_direct_decoder_submission_without_dispatch() {
 // Reusable flush and per-frame key requests must work on the real pipeline,
 // including segment boundaries with delayed encoder output.
 void test_typed_native_flush() {
-    using namespace mpds::av;
+    using namespace mpds::codecs;
     std::vector<Packet> chunks;
     std::optional<VideoConfig> config;
     auto encoder = detail::make_gstreamer_encoder(encoder_pipeline(0, 30), test_schedule());
@@ -395,7 +403,7 @@ void test_typed_native_flush() {
 // Reconfigure while delayed B-frames are still pending. All old packets must
 // be emitted before new packets, even if the caller drains only at the end.
 void test_parallel_direct_encoders() {
-    using namespace mpds::av;
+    using namespace mpds::codecs;
     TestExecutor first_executor, second_executor;
     auto make = [](TestExecutor& executor) {
         auto pipeline = encoder_pipeline(2, 12);
@@ -452,7 +460,7 @@ void test_parallel_direct_encoders() {
 }
 
 void test_typed_ordered_reconfigure() {
-    using namespace mpds::av;
+    using namespace mpds::codecs;
     auto encoder =
         make_gstreamer_encoder("x264enc", {.properties = {{"bframes", "2"}}}, test_schedule());
     encoder->configure({.codec_id = "", .width = 64, .height = 64});
@@ -514,7 +522,7 @@ void test_typed_ordered_reconfigure() {
 // Decoder state must survive repeated seeks and EOS,
 // without losing frames or invalidating caller-owned output.
 void test_typed_decoder_reuse() {
-    using namespace mpds::av;
+    using namespace mpds::codecs;
     std::ifstream file(std::string(MPDS_FIXTURE_DIR) + "/multi_codec.mp4", std::ios::binary);
     auto io = std::make_shared<mpds::utils::MemoryFile>();
     const Bytes bytes(std::istreambuf_iterator<char>{file}, {});
@@ -577,14 +585,16 @@ void test_typed_decoder_reuse() {
         });
         decoder->flush().get();
         auto frame = decoder->try_receive();
-        if (!frame || frame->timestamp != reference.front().first ||
-            mpds::test::image_bytes(frame->image) != reference.front().second)
+        const auto& [expected_timestamp, expected_pixels] = reference.front();
+        if (!frame || frame->timestamp != expected_timestamp ||
+            mpds::test::image_bytes(frame->image) != expected_pixels)
             throw std::runtime_error("typed direct decoder reset lost first frame");
         if (cycle == 0)
             retained = frame->image;
     }
     decoder->close();
-    if (!retained || mpds::test::image_bytes(*retained) != reference.front().second)
+    const auto& [expected_timestamp, expected_pixels] = reference.front();
+    if (!retained || mpds::test::image_bytes(*retained) != expected_pixels)
         throw std::runtime_error("native frame owner did not survive decoder destruction");
 }
 
@@ -595,17 +605,17 @@ void test_reset_changes_decoder_codec() {
     if (!factory)
         return;
     gst_object_unref(factory);
-    auto decoder = mpds::av::make_gstreamer_decoder({}, {}, test_schedule());
+    auto decoder = mpds::codecs::make_gstreamer_decoder({}, {}, test_schedule());
     decoder->decode({
-        .config = mpds::av::VideoConfig{.codec_id = "avc1.4d001f"},
+        .config = mpds::codecs::VideoConfig{.codec_id = "avc1.4d001f"},
         .packet = std::nullopt,
     });
     decoder->reset();
     decoder->decode({
-        .config = mpds::av::VideoConfig{.codec_id = "hvc1.1.6.L93.B0"},
+        .config = mpds::codecs::VideoConfig{.codec_id = "hvc1.1.6.L93.B0"},
         .packet = std::nullopt,
     });
-    if (decoder->state() != mpds::av::CodecState::Configured)
+    if (decoder->state() != mpds::codecs::CodecState::Configured)
         throw std::runtime_error("reset did not configure the new decoder codec");
     decoder->close();
 }
@@ -626,7 +636,7 @@ void test_jpeg_rfc6381_codec() {
 
     auto make_image = [] { return mpds::test::image_from_luma(64, 64, mpds::Bytes(64 * 64, 96)); };
 
-    auto encoder = mpds::av::make_gstreamer_encoder({}, {}, test_schedule());
+    auto encoder = mpds::codecs::make_gstreamer_encoder({}, {}, test_schedule());
     encoder->configure({.codec_id = "mp4v.6C", .width = 64, .height = 64});
     encoder->encode({
         .image = make_image(),
@@ -637,7 +647,7 @@ void test_jpeg_rfc6381_codec() {
     if (!encoded || !encoded->config || !encoded->packet || encoded->config->codec_id != "mp4v.6C")
         throw std::runtime_error("GStreamer JPEG encoder did not preserve mp4v.6C");
 
-    auto decoder = mpds::av::make_gstreamer_decoder({}, {}, test_schedule());
+    auto decoder = mpds::codecs::make_gstreamer_decoder({}, {}, test_schedule());
     decoder->decode({.config = encoded->config, .packet = encoded->packet});
     decoder->flush().get();
     auto decoded = decoder->try_receive();
@@ -674,10 +684,10 @@ void test_avc3_sample_entry_from_caps() {
 
 void test_native_image_output() {
     std::ifstream file(std::string(MPDS_FIXTURE_DIR) + "/multi_codec.mp4", std::ios::binary);
-    const mpds::av::Bytes bytes(std::istreambuf_iterator<char>{file}, {});
+    const mpds::Bytes bytes(std::istreambuf_iterator<char>{file}, {});
     auto io = std::make_shared<mpds::utils::MemoryFile>();
     io->write_at(0, bytes);
-    mpds::av::MP4Container container(io);
+    mpds::container::MP4Container container(io);
     const auto source = std::get<mpds::codecs::VideoConfig>(*container.read(1, 0).config);
     const auto timescale = container.tracks().at(1).timescale;
 
@@ -694,7 +704,7 @@ void test_native_image_output() {
                 .data = sample.data,
                 .pts = sample.timestamp,
                 .dts = sample.decode_timestamp.value_or(sample.timestamp),
-                .keyframe = sample.type == mpds::av::PacketType::Key,
+                .keyframe = sample.type == mpds::PacketType::Key,
             });
         }
 
@@ -811,7 +821,7 @@ void test_native_padded_image_input() {
 
 // Advanced encoder-side raw format is independent of the Image pixel format.
 void test_native_nv12_input() {
-    using namespace mpds::av;
+    using namespace mpds::codecs;
     for (const auto* raw : {"I420", "NV12"}) {
         auto encoder = make_gstreamer_encoder(
             "x264enc", {.properties = {{"bframes", "0"}}, .pixel_format = raw}, test_schedule());
@@ -843,7 +853,7 @@ void test_native_nv12_input() {
 }
 
 void test_native_planar_images() {
-    using namespace mpds::av;
+    using namespace mpds::codecs;
     // Non-4-byte-aligned chroma strides exercise native GstVideoMeta layouts.
     constexpr std::uint32_t width = 66, height = 34;
     for (const auto format : {mpds::PixelFormat::YUV420P, mpds::PixelFormat::NV12}) {
@@ -931,10 +941,10 @@ void test_mp4_decoder_bridge(bool minimal = false, int workers = 0) {
     std::ifstream file(std::string(MPDS_FIXTURE_DIR) + "/multi_codec.mp4", std::ios::binary);
     if (!file)
         throw std::runtime_error("MP4 codec fixture missing");
-    const mpds::av::Bytes bytes(std::istreambuf_iterator<char>{file}, {});
+    const mpds::Bytes bytes(std::istreambuf_iterator<char>{file}, {});
     auto io = std::make_shared<mpds::utils::MemoryFile>();
     io->write_at(0, bytes);
-    mpds::av::MP4Container container(io);
+    mpds::container::MP4Container container(io);
     const auto track = container.tracks().at(1);
     const auto stored = std::get<mpds::codecs::VideoConfig>(*container.read(1, 0).config);
     {
@@ -962,7 +972,7 @@ void test_mp4_decoder_bridge(bool minimal = false, int workers = 0) {
             .data = std::move(payload),
             .pts = pts,
             .dts = dts,
-            .keyframe = sample.type == mpds::av::PacketType::Key,
+            .keyframe = sample.type == mpds::PacketType::Key,
         });
     }
     decoder->finish();
@@ -976,13 +986,13 @@ void test_mp4_decoder_bridge(bool minimal = false, int workers = 0) {
 
 void test_dataset_codec_read(std::size_t track_index, mpds::test::Pipeline pipeline) {
     std::ifstream file(std::string(MPDS_FIXTURE_DIR) + "/multi_codec.mp4", std::ios::binary);
-    const mpds::av::Bytes bytes(std::istreambuf_iterator<char>{file}, {});
+    const mpds::Bytes bytes(std::istreambuf_iterator<char>{file}, {});
     auto io = std::make_shared<mpds::utils::MemoryFile>();
     io->write_at(0, bytes);
-    auto container = std::make_shared<mpds::av::MP4Container>(io);
+    auto container = std::make_shared<mpds::container::MP4Container>(io);
     const auto timescale = container->tracks().at(track_index).timescale;
     const auto times = container->presentation_times(track_index);
-    mpds::test::DatasetFixture dataset(container, test_schedule());
+    mpds::test::DatasetFixture dataset(container);
     dataset
         .attach_codec("video", track_index,
                       std::shared_ptr<mpds::test::CodecCollector>(
@@ -1023,7 +1033,7 @@ void test_direct_ffmpeg_reference(const std::string& filename = std::string(MPDS
     auto io = std::make_shared<mpds::utils::MemoryFile>();
     const mpds::Bytes mp4(std::istreambuf_iterator<char>{file}, {});
     io->write_at(0, mp4);
-    auto storage = std::make_shared<mpds::av::MP4Container>(io);
+    auto storage = std::make_shared<mpds::container::MP4Container>(io);
     const auto ticks = storage->presentation_times(track_index);
     const auto format = std::get<mpds::codecs::VideoConfig>(*storage->read(track_index, 0).config);
     const std::size_t frame_size = format.width * format.height * 3;
@@ -1033,8 +1043,8 @@ void test_direct_ffmpeg_reference(const std::string& filename = std::string(MPDS
     {
         // Use independent container readers for independent codec sessions;
         // this also tests reopen behavior without sharing a GPAC cursor.
-        auto session_storage = std::make_shared<mpds::av::MP4Container>(io);
-        mpds::test::DatasetFixture dataset(session_storage, test_schedule());
+        auto session_storage = std::make_shared<mpds::container::MP4Container>(io);
+        mpds::test::DatasetFixture dataset(session_storage);
         auto pipeline = avc_decoder_pipeline(4);
         dataset
             .attach_codec("video", track_index,
@@ -1153,9 +1163,8 @@ void test_dataset_h264_write(int bframes, int first_frame = 0, bool minimal = fa
     auto file = std::make_shared<mpds::utils::MemoryFile>();
     constexpr int frames = 12;
     {
-        mpds::test::DatasetFixture dataset(file, mpds::av::MP4Container::Mode::Write,
-                                           test_schedule());
-        mpds::av::TrackInfo track;
+        mpds::test::DatasetFixture dataset(file, mpds::container::MP4Container::Mode::Write);
+        mpds::container::TrackInfo track;
         track.timescale = 30000;
         // Dimensions arrive with the negotiated encoder parameters.
         dataset
@@ -1173,7 +1182,7 @@ void test_dataset_h264_write(int bframes, int first_frame = 0, bool minimal = fa
                 .get();
         dataset.close().get();
     }
-    mpds::av::MP4Container check(file);
+    mpds::container::MP4Container check(file);
     const auto video = std::get<mpds::codecs::VideoConfig>(*check.read(0, 0).config);
     if (check.count_samples(0) != frames || !is_avc_codec(video.codec_id) || video.width != 64 ||
         video.height != 64)
@@ -1200,7 +1209,7 @@ void test_dataset_h264_write(int bframes, int first_frame = 0, bool minimal = fa
             .data = sample.data,
             .pts = sample.timestamp,
             .dts = sample.decode_timestamp.value_or(sample.timestamp),
-            .keyframe = sample.type == mpds::av::PacketType::Key,
+            .keyframe = sample.type == mpds::PacketType::Key,
         });
     }
     if (bframes > 0 && !reordered)
@@ -1208,8 +1217,8 @@ void test_dataset_h264_write(int bframes, int first_frame = 0, bool minimal = fa
     decoder->finish();
     if (collect(*decoder).size() != frames)
         throw std::runtime_error("MP4 encoder output could not be decoded");
-    auto reopened = std::make_shared<mpds::av::MP4Container>(file);
-    mpds::test::DatasetFixture reader(reopened, test_schedule());
+    auto reopened = std::make_shared<mpds::container::MP4Container>(file);
+    mpds::test::DatasetFixture reader(reopened);
     reader
         .attach_codec("camera", 0,
                       std::shared_ptr<mpds::test::CodecCollector>(mpds::test::make_gstreamer_codec(
@@ -1234,7 +1243,7 @@ void test_dataset_h264_write(int bframes, int first_frame = 0, bool minimal = fa
 void test_typed_image_encoder() {
     auto encoder = mpds::test::make_gstreamer_codec(encoder_pipeline(2, 12));
     for (int i = 0; i < 12; ++i) {
-        mpds::av::Bytes pixels(64 * 64 * 3 / 2, 128);
+        mpds::Bytes pixels(64 * 64 * 3 / 2, 128);
         std::fill(pixels.begin(), pixels.begin() + 64 * 64, static_cast<std::uint8_t>(i * 12));
         mpds::test::MediaBuffer input;
         input.image = mpds::test::image_from_luma(64, 64, std::move(pixels));
@@ -1270,9 +1279,8 @@ void test_direct_codec_reconfigure() {
     constexpr int frames = 12;
     auto make_file = [](int bframes) {
         auto file = std::make_shared<mpds::utils::MemoryFile>();
-        mpds::test::DatasetFixture dataset(file, mpds::av::MP4Container::Mode::Write,
-                                           test_schedule());
-        mpds::av::TrackInfo track;
+        mpds::test::DatasetFixture dataset(file, mpds::container::MP4Container::Mode::Write);
+        mpds::container::TrackInfo track;
         track.timescale = 30000;
         dataset
             .add_track("camera", track,
@@ -1290,7 +1298,7 @@ void test_direct_codec_reconfigure() {
         dataset.close().get();
         return file;
     };
-    mpds::av::MP4Container a(make_file(0)), b(make_file(2));
+    mpds::container::MP4Container a(make_file(0)), b(make_file(2));
     const auto a_codec = std::get<mpds::codecs::VideoConfig>(*a.read(0, 0).config);
     const auto b_codec = std::get<mpds::codecs::VideoConfig>(*b.read(0, 0).config);
     if (a_codec.codec_privdata.empty() || b_codec.codec_privdata.empty() ||
@@ -1308,7 +1316,7 @@ void test_direct_codec_reconfigure() {
                 .data = sample.data,
                 .pts = sample.timestamp,
                 .dts = sample.decode_timestamp.value_or(sample.timestamp),
-                .keyframe = sample.type == mpds::av::PacketType::Key,
+                .keyframe = sample.type == mpds::PacketType::Key,
             });
         }
         codec->finish();
@@ -1347,7 +1355,7 @@ void test_direct_codec_reconfigure() {
             .data = sample.data,
             .pts = sample.timestamp,
             .dts = sample.decode_timestamp.value_or(sample.timestamp),
-            .keyframe = sample.type == mpds::av::PacketType::Key,
+            .keyframe = sample.type == mpds::PacketType::Key,
         });
         while (auto frame = codec->drain_at_or_after(mpds::utils::Fraction(first, 25)))
             accept_filtered(*frame);
@@ -1366,7 +1374,7 @@ void test_direct_codec_reconfigure() {
 
     // A public VideoDecoder must also renegotiate a changed AVC description
     // on a retained pipeline; the private transport test above is insufficient.
-    auto typed = mpds::av::detail::make_gstreamer_decoder(avc_decoder_pipeline(4), test_schedule());
+    auto typed = mpds::codecs::detail::make_gstreamer_decoder(avc_decoder_pipeline(4), test_schedule());
     for (auto* source : {&a, &b, &a, &b}) {
         const auto parameters = std::get<mpds::codecs::VideoConfig>(*source->read(0, 0).config);
         typed->decode({.config = parameters, .packet = std::nullopt});
@@ -1374,7 +1382,7 @@ void test_direct_codec_reconfigure() {
             const auto sample = *source->read(0, i).packet;
             typed->decode({
                 .packet =
-                    mpds::av::Packet{
+                    mpds::Packet{
                         .data = sample.data,
                         .timestamp = sample.timestamp,
                         .type = sample.type,
@@ -1403,7 +1411,7 @@ void test_dataset_two_h264_tracks(bool minimal = false, int workers = 0) {
     auto file = std::make_shared<mpds::utils::MemoryFile>();
     {
         mpds::test::DatasetFixture writer(
-            file, mpds::av::MP4Container::Mode::Write, test_schedule(), [](std::string_view name) {
+            file, mpds::container::MP4Container::Mode::Write, [](std::string_view name) {
                 const auto front = name == "front";
                 return std::shared_ptr<mpds::test::CodecCollector>(mpds::test::make_gstreamer_codec(
                     encoder_pipeline(front ? 0 : 2, front ? 5 : 7)));
@@ -1418,7 +1426,7 @@ void test_dataset_two_h264_tracks(bool minimal = false, int workers = 0) {
                                  mpds::ImageSpec{.shape = std::vector<std::size_t>{64, 64, 3},
                                                  .pixel_format = mpds::PixelFormat::RGB}}}},
                 mpds::CreateOptions{
-                    .columns = {{"front", {.timescale = 30000}}, {"rear", {.timescale = 30000}}}})
+                    .column_options = {{"front", {.timescale = 30000}}, {"rear", {.timescale = 30000}}}})
             .get();
         for (int i = 0; i < frames; ++i) {
             mpds::Row row{
@@ -1434,7 +1442,7 @@ void test_dataset_two_h264_tracks(bool minimal = false, int workers = 0) {
         }
         writer.close().get();
     }
-    auto storage = std::make_shared<mpds::av::MP4Container>(file);
+    auto storage = std::make_shared<mpds::container::MP4Container>(file);
     if (storage->count_samples(0) != frames || storage->count_samples(1) != frames - rear_origin)
         throw std::runtime_error("two-track H264 sample counts differ from submitted rows");
     bool different_sync_boundaries = false;
@@ -1445,7 +1453,7 @@ void test_dataset_two_h264_tracks(bool minimal = false, int workers = 0) {
         throw std::runtime_error("two-track H264 test lacks mismatched GOP boundaries");
 
     mpds::test::DatasetFixture reader(
-        storage, test_schedule(), [minimal, workers](std::string_view) {
+        storage, [minimal, workers](std::string_view) {
             return std::shared_ptr<mpds::test::CodecCollector>(mpds::test::make_gstreamer_codec(
                 minimal ? avc_decoder_pipeline(workers) : decoder_pipeline()));
         });
@@ -1485,7 +1493,7 @@ void test_decoder_caps_change() {
     // Distinct H.264 encoder configurations must actually renegotiate caps,
     // even though seeks within the same stream retain FFmpeg's worker pool.
     struct EncodedStream {
-        mpds::av::VideoConfig parameters;
+        mpds::codecs::VideoConfig parameters;
         std::vector<mpds::test::MediaBuffer> packets;
     };
 
@@ -1495,7 +1503,7 @@ void test_decoder_caps_change() {
         for (int i = 0; i < 18; ++i) {
             const auto marker = static_cast<std::uint8_t>(i * 8 + bframes);
             encoder->submit({
-                .data = mpds::av::Bytes(64 * 64 * 3 / 2, marker),
+                .data = mpds::Bytes(64 * 64 * 3 / 2, marker),
                 .pts = mpds::utils::Fraction(i, 25),
                 .duration = N(40'000'000),
             });
@@ -1558,7 +1566,7 @@ void test_bframes() {
     auto encoder = mpds::test::make_gstreamer_codec(std::move(encoder_config));
 
     for (int i = 0; i < frames; ++i) {
-        mpds::av::Bytes pixels(width * height * 3 / 2, static_cast<std::uint8_t>(i * 17));
+        mpds::Bytes pixels(width * height * 3 / 2, static_cast<std::uint8_t>(i * 17));
         encoder->submit(
             {std::move(pixels), mpds::utils::Fraction(i, 25), std::nullopt, period, true});
     }
@@ -1599,7 +1607,7 @@ void test_bframes() {
 // Opt-in on real NVIDIA hardware. Exercise the production encoder factory,
 // not a privately injected pipeline.
 void test_nvenc_rgb_gray_inputs(bool v4l2 = false) {
-    using namespace mpds::av;
+    using namespace mpds::codecs;
     constexpr std::uint32_t width = 320, height = 180;
     constexpr std::array<int, 3> rgb_color{40, 110, 190};
     for (const auto format : {mpds::PixelFormat::RGB24, mpds::PixelFormat::GRAY8}) {
@@ -1661,7 +1669,7 @@ void test_nvenc_rgb_gray_inputs(bool v4l2 = false) {
 // Exercise the backend-native CUDA memory path without manufacturing device
 // pointers or mapping GPU memory through the CPU tensor API.
 void test_nvenc_native_cuda_handoff() {
-    using namespace mpds::av;
+    using namespace mpds::codecs;
     constexpr std::uint32_t width = 320, height = 180;
     constexpr int frames = 12;
     gst_init(nullptr, nullptr);
@@ -1775,7 +1783,7 @@ void test_nvenc_native_cuda_handoff() {
 }
 
 void test_nvidia_dataset_roundtrip(
-    int bframes, const std::shared_ptr<mpds::av::GStreamerCudaContext>& shared_context = {},
+    int bframes, const std::shared_ptr<mpds::codecs::GStreamerCudaContext>& shared_context = {},
     bool v4l2 = false) {
     constexpr int width = 320, height = 180, frames = 18, origin = 11;
     constexpr auto frame_size = width * height * 3 / 2;
@@ -1792,7 +1800,7 @@ void test_nvidia_dataset_roundtrip(
         gst_object_unref(element);
     }
 
-    const mpds::av::detail::GStreamerCaps raw{
+    const mpds::codecs::detail::GStreamerCaps raw{
         .media_type = "video/x-raw",
         .strings = {{"format", "NV12"}},
         .integers = {{"width", width}, {"height", height}},
@@ -1800,17 +1808,17 @@ void test_nvidia_dataset_roundtrip(
     };
     mpds::test::Pipeline encoder{
         raw,
-        {mpds::av::detail::GStreamerElement{.factory = "nvh264enc",
+        {mpds::codecs::detail::GStreamerElement{.factory = "nvh264enc",
                                             .properties = {{"bframes", std::to_string(bframes)},
                                                            {"gop-size", "8"}}},
-         mpds::av::detail::GStreamerElement{.factory = "h264parse"}},
+         mpds::codecs::detail::GStreamerElement{.factory = "h264parse"}},
         encoded_caps()};
     mpds::test::Pipeline decoder{encoded_caps(),
-                                 {mpds::av::detail::GStreamerElement{.factory = "h264parse"},
-                                  mpds::av::detail::GStreamerElement{.factory = "nvh264dec"},
-                                  mpds::av::detail::GStreamerElement{.factory = "cudadownload"},
-                                  mpds::av::detail::GStreamerElement{.factory = "videoconvert"}},
-                                 mpds::av::detail::GStreamerCaps{.media_type = "video/x-raw",
+                                 {mpds::codecs::detail::GStreamerElement{.factory = "h264parse"},
+                                  mpds::codecs::detail::GStreamerElement{.factory = "nvh264dec"},
+                                  mpds::codecs::detail::GStreamerElement{.factory = "cudadownload"},
+                                  mpds::codecs::detail::GStreamerElement{.factory = "videoconvert"}},
+                                 mpds::codecs::detail::GStreamerCaps{.media_type = "video/x-raw",
                                                                  .strings = {{"format", "I420"}}}};
     if (v4l2) {
         // H.264 Baseline (V4L2 default profile=0) forbids B-frames.
@@ -1823,28 +1831,28 @@ void test_nvidia_dataset_roundtrip(
                     : std::map<std::string, std::string>{
                           {"iframeinterval", "8"}, {"idrinterval", "8"}, {"num-B-Frames", "0"}};
         encoder.elements = {
-            mpds::av::detail::GStreamerElement{
+            mpds::codecs::detail::GStreamerElement{
                 .factory = "nvvidconv",
                 .output_caps =
-                    mpds::av::detail::GStreamerCaps{
+                    mpds::codecs::detail::GStreamerCaps{
                         .media_type = "video/x-raw",
                         .strings = {{"format", "NV12"}},
                         .memory_feature = "memory:NVMM",
                     },
             },
-            mpds::av::detail::GStreamerElement{
+            mpds::codecs::detail::GStreamerElement{
                 .factory = "nvv4l2h264enc",
                 .properties = h264_properties,
             },
-            mpds::av::detail::GStreamerElement{.factory = "h264parse"},
+            mpds::codecs::detail::GStreamerElement{.factory = "h264parse"},
         };
         decoder.elements = {
-            mpds::av::detail::GStreamerElement{.factory = "h264parse"},
-            mpds::av::detail::GStreamerElement{.factory = "nvv4l2decoder"},
-            mpds::av::detail::GStreamerElement{
+            mpds::codecs::detail::GStreamerElement{.factory = "h264parse"},
+            mpds::codecs::detail::GStreamerElement{.factory = "nvv4l2decoder"},
+            mpds::codecs::detail::GStreamerElement{
                 .factory = "nvvidconv",
                 .output_caps =
-                    mpds::av::detail::GStreamerCaps{
+                    mpds::codecs::detail::GStreamerCaps{
                         .media_type = "video/x-raw",
                         .strings = {{"format", "I420"}},
                     },
@@ -1857,9 +1865,8 @@ void test_nvidia_dataset_roundtrip(
 
     auto file = std::make_shared<mpds::utils::MemoryFile>();
     {
-        mpds::test::DatasetFixture writer(file, mpds::av::MP4Container::Mode::Write,
-                                          test_schedule());
-        mpds::av::TrackInfo track;
+        mpds::test::DatasetFixture writer(file, mpds::container::MP4Container::Mode::Write);
+        mpds::container::TrackInfo track;
         track.timescale = 25000;
         writer
             .add_track("camera", track,
@@ -1877,7 +1884,7 @@ void test_nvidia_dataset_roundtrip(
         writer.close().get();
     }
 
-    auto container = std::make_shared<mpds::av::MP4Container>(file);
+    auto container = std::make_shared<mpds::container::MP4Container>(file);
     if (container->count_samples(0) != frames ||
         std::get<mpds::codecs::VideoConfig>(*container->read(0, 0).config).codec_privdata.empty())
         throw std::runtime_error("NVENC did not produce an MP4 AVC stream");
@@ -1898,14 +1905,13 @@ void test_nvidia_dataset_roundtrip(
     // frame-by-frame, not only to a tolerant top-left pixel marker.
     std::vector<mpds::Bytes> reference;
     {
-        mpds::test::DatasetFixture software(std::make_shared<mpds::av::MP4Container>(file),
-                                            test_schedule());
+        mpds::test::DatasetFixture software(std::make_shared<mpds::container::MP4Container>(file));
         mpds::test::Pipeline sw_decoder{
             encoded_caps(),
-            {mpds::av::detail::GStreamerElement{.factory = "h264parse"},
-             mpds::av::detail::GStreamerElement{.factory = "avdec_h264"},
-             mpds::av::detail::GStreamerElement{.factory = "videoconvert"}},
-            mpds::av::detail::GStreamerCaps{.media_type = "video/x-raw",
+            {mpds::codecs::detail::GStreamerElement{.factory = "h264parse"},
+             mpds::codecs::detail::GStreamerElement{.factory = "avdec_h264"},
+             mpds::codecs::detail::GStreamerElement{.factory = "videoconvert"}},
+            mpds::codecs::detail::GStreamerCaps{.media_type = "video/x-raw",
                                             .strings = {{"format", "I420"}}}};
         software
             .attach_codec("camera", 0,
@@ -1918,7 +1924,7 @@ void test_nvidia_dataset_roundtrip(
         }
         software.close().get();
     }
-    mpds::test::DatasetFixture reader(container, test_schedule());
+    mpds::test::DatasetFixture reader(container);
     reader
         .attach_codec(
             "camera", 0,
@@ -1931,11 +1937,12 @@ void test_nvidia_dataset_roundtrip(
             throw std::runtime_error("NVDEC RGB24 frame size mismatch at " + std::to_string(i) +
                                      ": hardware=" + std::to_string(pixels.size()) +
                                      ", software=" + std::to_string(reference[i].size()));
-        const auto mismatch = std::mismatch(pixels.begin(), pixels.end(), reference[i].begin());
-        if (mismatch.first != pixels.end())
+        const auto [actual, expected] =
+            std::mismatch(pixels.begin(), pixels.end(), reference[i].begin());
+        if (actual != pixels.end())
             throw std::runtime_error("NVDEC differs from independent software H264 frame " +
                                      std::to_string(i) + " at byte " +
-                                     std::to_string(mismatch.first - pixels.begin()));
+                                     std::to_string(actual - pixels.begin()));
     };
     for (int i = 0; i < frames; ++i)
         check(i);
@@ -1947,7 +1954,7 @@ void test_nvidia_dataset_roundtrip(
 } // namespace
 
 void test_gstreamer_codec_backend() {
-    using namespace mpds::av;
+    using namespace mpds::codecs;
     const auto schedule = test_schedule();
 
     // The backend accepts textual plugin properties without configuring
@@ -1993,7 +2000,7 @@ void test_gstreamer_codec_backend() {
         MP4Container writer(file, MP4Container::Mode::Write);
         const auto track = writer.add_track({
             .title = "camera",
-            .kind = mpds::av::TrackKind::Video,
+            .kind = mpds::container::TrackKind::Video,
             .timescale = 25,
         });
         auto initial = description;
@@ -2126,8 +2133,8 @@ void test_main(int argc, char** argv) {
         if (arg == "--jetson-v4l2" || arg == "--nvidia" || arg == "--nvidia-shared") {
             const auto v4l2 = arg.find("v4l2") != std::string_view::npos;
             const auto context = arg.find("shared") != std::string_view::npos
-                                     ? mpds::av::make_gstreamer_cuda_context()
-                                     : std::shared_ptr<mpds::av::GStreamerCudaContext>{};
+                                     ? mpds::codecs::make_gstreamer_cuda_context()
+                                     : std::shared_ptr<mpds::codecs::GStreamerCudaContext>{};
             if (!b2_only)
                 test_nvidia_dataset_roundtrip(0, context, v4l2);
             if (!b0_only)
@@ -2140,29 +2147,29 @@ void test_main(int argc, char** argv) {
     std::size_t invalid_pipeline_case = 0;
     for (auto config : {
              mpds::test::Pipeline{
-                 mpds::av::detail::GStreamerCaps{.media_type = "video/x-h264"},
-                 {mpds::av::detail::GStreamerElement{.factory = "nonexistent-codec-factory"}}},
-             mpds::test::Pipeline{mpds::av::detail::GStreamerCaps{.media_type = "video/x-h264"},
-                                  {mpds::av::detail::GStreamerElement{
+                 mpds::codecs::detail::GStreamerCaps{.media_type = "video/x-h264"},
+                 {mpds::codecs::detail::GStreamerElement{.factory = "nonexistent-codec-factory"}}},
+             mpds::test::Pipeline{mpds::codecs::detail::GStreamerCaps{.media_type = "video/x-h264"},
+                                  {mpds::codecs::detail::GStreamerElement{
                                       .factory = "identity",
                                       .properties = {{"nonexistent-property", "1"}},
                                   }}},
-             mpds::test::Pipeline{mpds::av::detail::GStreamerCaps{.media_type = "video/x-h264"},
-                                  {mpds::av::detail::GStreamerElement{
+             mpds::test::Pipeline{mpds::codecs::detail::GStreamerCaps{.media_type = "video/x-h264"},
+                                  {mpds::codecs::detail::GStreamerElement{
                                       .factory = "identity",
                                       .properties = {{"error-after", "-2"}},
                                   }}},
-             mpds::test::Pipeline{mpds::av::detail::GStreamerCaps{
+             mpds::test::Pipeline{mpds::codecs::detail::GStreamerCaps{
                                       .media_type = "video/x-raw",
                                       .framerate = std::pair{25, 0},
                                   },
-                                  {mpds::av::detail::GStreamerElement{.factory = "identity"}}},
+                                  {mpds::codecs::detail::GStreamerElement{.factory = "identity"}}},
          }) {
         bool rejected_config = false;
         try {
             if (config.input_caps.media_type == "video/x-raw") {
                 auto codec =
-                    mpds::av::detail::make_gstreamer_encoder(std::move(config), test_schedule());
+                    mpds::codecs::detail::make_gstreamer_encoder(std::move(config), test_schedule());
                 codec->configure({.codec_id = "avc1.4d001f", .width = 64, .height = 64});
                 codec->encode({
                     .image = mpds::test::image_from_luma(64, 64, mpds::Bytes(64 * 64 * 3 / 2, 128)),
@@ -2171,9 +2178,9 @@ void test_main(int argc, char** argv) {
                 codec->flush().get();
             } else {
                 auto codec =
-                    mpds::av::detail::make_gstreamer_decoder(std::move(config), test_schedule());
+                    mpds::codecs::detail::make_gstreamer_decoder(std::move(config), test_schedule());
                 codec->decode({
-                    .config = mpds::av::VideoConfig{.codec_id = "avc1.4d001f"},
+                    .config = mpds::codecs::VideoConfig{.codec_id = "avc1.4d001f"},
                     .packet = std::nullopt,
                 });
             }
@@ -2238,7 +2245,7 @@ void test_main(int argc, char** argv) {
         auto avc_encoder = mpds::test::make_gstreamer_codec(encoder_pipeline(0, 12));
         for (int i = 0; i < 8; ++i)
             avc_encoder->submit(
-                {mpds::av::Bytes(64 * 64 * 3 / 2, static_cast<std::uint8_t>(i * 13)),
+                {mpds::Bytes(64 * 64 * 3 / 2, static_cast<std::uint8_t>(i * 13)),
                  mpds::utils::Fraction(i, 25), std::nullopt, N(40'000'000), true});
         avc_encoder->finish();
         const auto packets = collect(*avc_encoder);

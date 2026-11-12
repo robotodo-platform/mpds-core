@@ -1,6 +1,6 @@
 #pragma once
 
-#include "mpds/codecs/av_codec.hpp"
+#include "mpds/codecs/common.hpp"
 #include "mpds/device.hpp"
 #include <map>
 #include <memory>
@@ -8,7 +8,7 @@
 #include <string>
 #include <string_view>
 
-namespace mpds::av {
+namespace mpds::codecs {
 
 // Opaque, explicitly shared CUDA device context. Independent codec sessions
 // may refer to one owner without imposing GPU lifetime policy on Dataset.
@@ -36,11 +36,12 @@ struct GStreamerDecoderOptions {
 
 // Empty plugin selects the backend default based on the stream configuration.
 // Factories construct unconfigured codecs. GStreamer owns plugin validation.
+// Without an explicit schedule, the backend supplies deferred dispatch.
 std::unique_ptr<VideoDecoder> make_gstreamer_decoder(std::string_view plugin,
-                                                     GStreamerDecoderOptions options,
-                                                     utils::Schedule schedule);
+                                                     GStreamerDecoderOptions options = {},
+                                                     utils::Schedule schedule = {});
 std::unique_ptr<VideoEncoder> make_gstreamer_encoder(std::string_view plugin,
-                                                     GStreamerEncoderOptions options,
-                                                     utils::Schedule schedule);
+                                                     GStreamerEncoderOptions options = {},
+                                                     utils::Schedule schedule = {});
 
-} // namespace mpds::av
+} // namespace mpds::codecs

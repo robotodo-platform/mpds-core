@@ -1,5 +1,5 @@
 #include "../tests/support/test_executor.hpp"
-#include "mpds/codecs/gstreamer.hpp"
+#include "mpds/codecs/av_gstreamer.hpp"
 #include "mpds/dataset.hpp"
 
 #include <algorithm>
@@ -68,13 +68,12 @@ void check(const Row& row, int index, bool gpu) {
     (void)index;
 }
 
-OpenOptions open_options(utils::Schedule executor, bool gpu) {
+OpenOptions open_options(bool gpu) {
     OpenOptions options;
-    options.executor = executor;
     std::map<std::string, std::string> backend_options;
     if (!gpu)
         backend_options.emplace("max-threads", "1");
-    options.columns.emplace(
+    options.column_options.emplace(
         "video", ColumnOpenOptions{.decoder = gpu ? "gstreamer:nvh264dec" : "gstreamer:avdec_h264",
                                    .decoder_options = std::move(backend_options),
                                    .device = gpu ? Device{.type = DeviceType::CUDA, .index = 0}
@@ -82,16 +81,14 @@ OpenOptions open_options(utils::Schedule executor, bool gpu) {
     return options;
 }
 
-utils::Task<void> generate(const std::filesystem::path& file, int bframes,
-                           utils::Schedule schedule) {
+utils::Task<void> generate(const std::filesystem::path& file, int bframes) {
     CreateOptions options;
-    options.executor = schedule;
-    options.spec.columns.emplace_back("video",
+    options.spec.columns.emplace("video",
                                       ImageSpec{.shape = std::vector<std::size_t>{height, width, 3},
                                                 .pixel_format = PixelFormat::RGB24});
     std::map<std::string, std::string> encoder_options{
         {"bframes", std::to_string(bframes)}, {"gop-size", "16"}};
-    options.columns.emplace(
+    options.column_options.emplace(
         "video", ColumnCreateOptions{.encoder = "gstreamer:nvh264enc",
                                      .encoder_options = std::move(encoder_options),
                                      .device = Device{.type = DeviceType::CUDA, .index = 0}});
@@ -108,10 +105,10 @@ utils::Task<void> generate(const std::filesystem::path& file, int bframes,
     co_await writer->close();
 }
 
-utils::Task<void> measure(const std::filesystem::path& file, bool gpu, utils::Schedule schedule) {
+utils::Task<void> measure(const std::filesystem::path& file, bool gpu) {
     // Open and decode one frame outside sequential/random timings.
     {
-        auto ds = co_await Dataset::open(file, open_options(schedule, gpu));
+        auto ds = co_await Dataset::open(file, open_options(gpu));
         check(co_await ds->read(Timestamp(0, fps)), 0, gpu);
         auto start = Clock::now();
         for (int i = 1; i < frames; ++i)
@@ -122,7 +119,7 @@ utils::Task<void> measure(const std::filesystem::path& file, bool gpu, utils::Sc
     }
     const auto indices = requests();
     {
-        auto ds = co_await Dataset::open(file, open_options(schedule, gpu));
+        auto ds = co_await Dataset::open(file, open_options(gpu));
         check(co_await ds->read(Timestamp(0, fps)), 0, gpu);
         auto start = Clock::now();
         for (int index : indices)
@@ -134,7 +131,7 @@ utils::Task<void> measure(const std::filesystem::path& file, bool gpu, utils::Sc
     for (int i = 0; i < reopen_count + 1; ++i) {
         const int index = indices[i % indices.size()];
         auto start = Clock::now();
-        auto ds = co_await Dataset::open(file, open_options(schedule, gpu));
+        auto ds = co_await Dataset::open(file, open_options(gpu));
         const auto opened = Clock::now();
         check(co_await ds->read(Timestamp(index, fps)), index, gpu);
         const auto read = Clock::now();
@@ -163,9 +160,9 @@ utils::Task<void> runner(std::filesystem::path file, bool make, bool gpu, int bf
     try {
         co_await utils::schedule_on(schedule);
         if (make)
-            co_await generate(file, bframes, schedule);
+            co_await generate(file, bframes);
         else
-            co_await measure(file, gpu, schedule);
+            co_await measure(file, gpu);
     } catch (...) {
         error = std::current_exception();
     }

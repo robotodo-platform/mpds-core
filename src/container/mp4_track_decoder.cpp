@@ -8,7 +8,13 @@
 #include <stdexcept>
 #include <utility>
 
-namespace mpds::av {
+namespace mpds::container {
+
+using codecs::CodecState;
+using codecs::VideoConfig;
+using codecs::VideoDecoder;
+using codecs::VideoFrame;
+using codecs::VideoSample;
 
 struct MP4TrackDecoder::Context {
     std::unique_ptr<VideoDecoder> decoder;
@@ -59,14 +65,11 @@ class MP4TrackDecoder::ContextLease {
 };
 
 MP4TrackDecoder::MP4TrackDecoder(MP4Container& container, TrackIndex track_index,
-                                 std::function<codecs::Decoder()> make_decoder,
-                                 utils::Schedule executor)
+                                 std::function<codecs::Decoder()> make_decoder)
     : container_(container), track_index_(track_index), make_decoder_(std::move(make_decoder)),
       kind_(container.track_kind(track_index)),
-      executor_(std::move(executor)), context_available_(std::make_shared<utils::AsyncEvent>()),
+      context_available_(std::make_shared<utils::AsyncEvent>()),
       reads_drained_(std::make_shared<utils::AsyncEvent>()) {
-    if (!this->executor_)
-        throw std::invalid_argument("track decoder requires an executor");
     if (!this->make_decoder_)
         throw std::invalid_argument("track decoder requires a decoder factory");
     switch (this->kind_) {
@@ -168,7 +171,7 @@ utils::Task<MP4TrackDecoder::ContextLease> MP4TrackDecoder::acquire_context() {
             co_return ContextLease{*this, *result};
         }
 
-        co_await this->context_available_->wait(observed, this->executor_);
+        co_await this->context_available_->wait(observed);
     }
 }
 
@@ -281,7 +284,8 @@ utils::Task<std::shared_ptr<const Image>> MP4TrackDecoder::read_context(Context&
         };
         if (!context.last || context.last->timestamp != target_pts) {
             if (auto cached = context.future.find(target_pts); cached != context.future.end()) {
-                accept(target_pts, std::move(cached->second));
+                auto& [timestamp, image] = *cached;
+                accept(target_pts, std::move(image));
             } else {
                 while (!context.last || context.last->timestamp != target_pts) {
                     while (auto value = decoder.try_receive()) {
@@ -316,8 +320,11 @@ utils::Task<std::shared_ptr<const Image>> MP4TrackDecoder::read_context(Context&
                         sample.packet = std::move(stored.packet);
                         decoder.decode(std::move(sample));
                         ++*context.next;
+                        // A queued backend can signal input dispatch before a
+                        // reordered frame becomes available; do not await one
+                        // output per compressed packet.
                         if (decoder.decode_queue_size() != 0)
-                            co_await utils::schedule_on(this->executor_);
+                            co_await decoder.wait_for_output();
                     } else if (!context.flush) {
                         context.flush = std::make_unique<utils::Task<void>>(decoder.flush());
                         context.flush->start();
@@ -359,7 +366,7 @@ utils::Task<void> MP4TrackDecoder::close() {
                 break;
             }
         }
-        co_await this->reads_drained_->wait(observed, this->executor_);
+        co_await this->reads_drained_->wait(observed);
     }
 
     for (auto& context : contexts)
@@ -369,4 +376,4 @@ utils::Task<void> MP4TrackDecoder::close() {
         data_decoder->close();
 }
 
-} // namespace mpds::av
+} // namespace mpds::container

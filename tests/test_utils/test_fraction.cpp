@@ -16,7 +16,7 @@ static_assert(!std::is_convertible_v<std::int64_t, Fraction>);
 static_assert(!std::is_convertible_v<double, Fraction>);
 static_assert(!std::is_convertible_v<std::chrono::system_clock::time_point, Fraction>);
 static_assert(std::is_same_v<mpds::Timestamp, Fraction>);
-static_assert(std::is_same_v<decltype(mpds::av::Packet::timestamp), Fraction>);
+static_assert(std::is_same_v<decltype(mpds::Packet::timestamp), Fraction>);
 
 namespace {
 template <class F> void rejects(F&& fn) {
@@ -87,7 +87,7 @@ void test_main(int, char**) {
     auto file = std::make_shared<mpds::utils::MemoryFile>();
     {
         auto options = video_create_options();
-        options.columns["frames"].timescale = 30000;
+        options.column_options["frames"].timescale = 30000;
         options.spec = video_schema({"frames"});
         auto writer = create_dataset(file, std::move(options));
         rejects([&] {
@@ -120,10 +120,10 @@ void test_main(int, char**) {
     // are nanosecond-based, so this precision is verified at the container layer.
     file = std::make_shared<mpds::utils::MemoryFile>();
     {
-        mpds::av::MP4Container writer(file, mpds::av::MP4Container::Mode::Write);
+        mpds::container::MP4Container writer(file, mpds::container::MP4Container::Mode::Write);
         const auto track = writer.add_track({
             .title = "fraction",
-            .kind = mpds::av::TrackKind::Data,
+            .kind = mpds::container::TrackKind::Data,
             .timescale = 2'000'000'000,
         });
         writer.write(track, {
@@ -147,7 +147,7 @@ void test_main(int, char**) {
         writer.finalize();
     }
     {
-        mpds::av::MP4Container reader(file);
+        mpds::container::MP4Container reader(file);
         assert(reader.presentation_times(0) ==
                (std::vector<Fraction>{Fraction(1, 2'000'000'000), Fraction(1, 1'000'000'000)}));
         assert(reader.presentation_time_at(0, 0) == Fraction(1, 2'000'000'000));
@@ -158,8 +158,8 @@ void test_main(int, char**) {
     file = std::make_shared<mpds::utils::MemoryFile>();
     {
         auto options = video_create_options();
-        options.columns["a"].timescale = 1000;
-        options.columns["b"].timescale = 30000;
+        options.column_options["a"].timescale = 1000;
+        options.column_options["b"].timescale = 30000;
         options.spec = video_schema({"a", "b"});
         auto writer = create_dataset(file, std::move(options));
         writer->write(Fraction(1, 25), {{"a", video_frame(32)}}).get();
@@ -168,7 +168,7 @@ void test_main(int, char**) {
         writer->close().get();
     }
     {
-        auto storage = std::make_shared<mpds::av::MP4Container>(file);
+        auto storage = std::make_shared<mpds::container::MP4Container>(file);
         auto reader = open_dataset(file);
         assert(storage->presentation_times(0) ==
                (std::vector<Fraction>{Fraction(1, 25), Fraction(2, 25)}));

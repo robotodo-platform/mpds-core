@@ -1,13 +1,40 @@
 #pragma once
 
 #include "mpds/datatypes/buffer.hpp"
-#include <dlpack/dlpack.h>
 #include <cstddef>
 #include <cstdint>
+#include <dlpack/dlpack.h>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace mpds {
+
+// Logical types used by tensor element and Dataset column descriptions.
+enum class DataType {
+    Bool,
+    Int8,
+    Int16,
+    Int32,
+    Int64,
+    UInt8,
+    UInt16,
+    UInt32,
+    UInt64,
+    Float32,
+    Float64,
+    Fraction,
+    String,
+    Bytes,
+    Object,
+};
+
+struct TensorSpec {
+    std::vector<std::size_t> shape;
+    DataType dtype;
+
+    bool operator==(const TensorSpec&) const = default;
+};
 
 // Shallow, ownership-preserving DLPack view; no tensor execution machinery.
 // DLPack strides are in elements (unlike NumPy byte strides).

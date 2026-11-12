@@ -30,8 +30,8 @@ void test_main(int, char**) {
     auto file = std::make_shared<utils::MemoryFile>();
     const auto spec = video_schema({"a", "b"});
     auto options = video_create_options();
-    options.columns["a"].timescale = 25;
-    options.columns["b"].timescale = 25;
+    options.column_options["a"].timescale = 25;
+    options.column_options["b"].timescale = 25;
     options.spec = spec;
     auto writer = create_dataset(file, std::move(options));
 

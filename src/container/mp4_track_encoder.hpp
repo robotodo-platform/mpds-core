@@ -1,9 +1,8 @@
 #pragma once
 
-#include "mpds/codecs/av_codec.hpp"
-#include "mpds/codecs/data_codec.hpp"
+#include "mpds/codecs/common.hpp"
 #include "mpds/container/mp4.hpp"
-#include "mpds/datatypes/value.hpp"
+#include "mpds/datatypes/object.hpp"
 #include "mpds/utils/task.hpp"
 
 #include <cstddef>
@@ -16,15 +15,13 @@ namespace mpds::utils {
 class AsyncEvent;
 }
 
-namespace mpds::av {
+namespace mpds::container {
 
 // One stateful encoder and ordered sample-output path for a container track.
-// Calls are thread-safe; concurrent submissions are serialized on the
-// caller-owned schedule and timestamp-checked in dispatch order.
+// Calls are thread-safe; Dataset orders submissions and each track checks timestamps.
 class MP4TrackEncoder final {
   public:
-    MP4TrackEncoder(MP4Container& container, TrackIndex track_index, codecs::Encoder encoder,
-                    utils::Schedule executor);
+    MP4TrackEncoder(MP4Container& container, TrackIndex track_index, codecs::Encoder encoder);
     ~MP4TrackEncoder();
 
     MP4TrackEncoder(const MP4TrackEncoder&) = delete;
@@ -53,7 +50,6 @@ class MP4TrackEncoder final {
     MP4Container& container_;
     TrackIndex track_index_;
     codecs::Encoder encoder_;
-    utils::Schedule executor_;
 
     mutable std::mutex mutex_;
     std::optional<utils::Fraction> last_written_;
@@ -65,4 +61,4 @@ class MP4TrackEncoder final {
     std::shared_ptr<utils::AsyncEvent> state_changed_;
 };
 
-} // namespace mpds::av
+} // namespace mpds::container

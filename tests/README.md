@@ -2,8 +2,8 @@
 
 `tests/` mirrors `src/` using `test_<component>/` directories and
 `test_<name>.cpp` files (including nested `test_<backend>/` directories).
-Only C++ test sources follow this discovery convention. Binding tests remain
-under their respective `bindings/` directories.
+Only C++ test sources follow this discovery convention. Language-binding tests
+belong to their independent `mpds-python` and `mpds-js` repositories.
 
 CMake discovers all `test_*/test_*.cpp` files recursively using
 `GLOB_RECURSE CONFIGURE_DEPENDS`. Adding/removing a standalone test file

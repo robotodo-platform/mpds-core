@@ -75,7 +75,7 @@ inline std::shared_ptr<const Image> native_planar_image(std::uint32_t width, std
     auto* sample = gst_sample_new(buffer.get(), caps.get(), nullptr, nullptr);
     if (!sample)
         throw std::bad_alloc();
-    return std::make_shared<av::detail::GStreamerImage>(
+    return std::make_shared<codecs::detail::GStreamerImage>(
         std::shared_ptr<GstSample>(sample, gst_sample_unref), info, format);
 }
 #endif
@@ -102,7 +102,7 @@ inline Bytes image_bytes(const Image& image) {
         return result;
     }
 #if defined(MPDS_TEST_GSTREAMER_IMAGE) && !defined(__EMSCRIPTEN__)
-    if (auto* native = av::detail::native_image_sample(image)) {
+    if (auto* native = codecs::detail::native_image_sample(image)) {
         auto* buffer = gst_sample_get_buffer(native);
         GstVideoInfo info{};
         const auto gst_format =

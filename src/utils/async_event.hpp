@@ -42,8 +42,6 @@ class AsyncEvent : public std::enable_shared_from_this<AsyncEvent> {
         }
 
         template <class P> bool await_suspend(std::coroutine_handle<P> h) {
-            if (!schedule)
-                throw std::invalid_argument("codec notification requires a serial executor");
             auto state = std::make_shared<detail::Continuation>(detail::Continuation{
                 .gate = h.promise().execution_gate(),
                 .coroutine = h,
@@ -62,29 +60,36 @@ class AsyncEvent : public std::enable_shared_from_this<AsyncEvent> {
         void await_resume() const noexcept {}
     };
 
-    Waiter wait(std::uint64_t observed, Schedule schedule) {
+    Waiter wait(std::uint64_t observed, Schedule schedule = {}) {
         return Waiter{shared_from_this(), observed, std::move(schedule)};
     }
 
     void signal() {
+        // Inline resumption may release the last external owner of this event.
+        auto keep_alive = shared_from_this();
         std::vector<WaiterRegistration> waiters;
         {
             std::lock_guard lock(mutex_);
             ++version_;
             waiters = std::exchange(waiters_, {});
         }
-        for (auto& waiter : waiters)
-            waiter.schedule([continuation = std::move(waiter.continuation)] {
-                continuation->run();
-            });
+        for (auto& waiter : waiters) {
+            if (waiter.schedule)
+                waiter.schedule(
+                    [continuation = std::move(waiter.continuation)] { continuation->run(); });
+            else
+                waiter.continuation->run();
+        }
     }
 
   private:
     friend class Waiter;
+
     struct WaiterRegistration {
         std::shared_ptr<detail::Continuation> continuation;
         Schedule schedule;
     };
+
     mutable std::mutex mutex_;
     std::uint64_t version_ = 0;
     std::vector<WaiterRegistration> waiters_;

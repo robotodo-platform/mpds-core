@@ -112,9 +112,10 @@ replace the latest audit snapshot rather than accumulating a diary.
   demo-only helpers, mocks and indirection.
 - **I/O ownership:** Dataset accepts `std::filesystem::path` for normal
   disk I/O or `std::shared_ptr<utils::FileIO>` for user-defined
-  offset-addressed storage. It owns its MP4 container, with a default
-  native serial executor; browser callers provide an event-loop
-  `Schedule`. Never require user code to construct GPAC/MP4 objects.
+  offset-addressed storage. It owns its MP4 container but no scheduler or
+  worker thread. GStreamer owns its deferred completion dispatch; WebCodecs
+  uses the browser event loop. GPAC/FileIO calls remain synchronous until
+  the separate async I/O enhancement. Never require user code to construct GPAC/MP4 objects.
   No public container constructor, track hooks or test friendship belongs in Dataset.
 - **Source readability:** Apply `.clang-format`, but also use deliberate
   blank lines to separate variable setup, fallible operations, error
@@ -145,15 +146,24 @@ replace the latest audit snapshot rather than accumulating a diary.
   dispatcher or serializer abstraction layers. Design custom
   codec registration/precedence and typed ownership together with
   Dataset reader/writer runtime options before changing semantics.
-  The remaining `mpds::av` namespace is not the final registry design.
+  Public codec interfaces and backend factories use `mpds::codecs`;
+  MP4 container/track contracts use `mpds::container`.
+  Do not recreate an `mpds::av` namespace or compatibility aliases.
   The container treats JSON and future ArrayCodec sample payloads as opaque
   `Bytes`; codec implementations own serialization and codec URI selection.
-- **Public codec headers:** Keep backend configuration/factories in separate
-  GStreamer/WebCodecs headers. The common AV header contains frame/chunk configuration and
-  typed decoder/encoder contracts only. Raw frames hold
-  `std::shared_ptr<const BaseImage>`; do not add a duplicate raw-input
-  descriptor or capability getter. Backend-only
-  helpers stay under `src/`.
+- **Public codec headers:** `include/mpds/codecs/` contains only
+  `common.hpp`, `av_gstreamer.hpp`, `av_webcodecs.hpp` and `data_json.hpp`.
+  `common.hpp` contains generic video/data encoder and decoder contracts,
+  frames, codec configurations and shared sample/state types. Backend-specific
+  factories, GStreamer device/context options, and concrete JSON declarations
+  stay in their named public headers. The implementations and pipeline helpers
+  remain private under `src/codecs/`. No public forwarding headers or
+  compatibility API. Raw frames hold
+  `std::shared_ptr<const Image>`; do not add a duplicate raw-input descriptor
+  or capability getter.
+- **Pair access:** Prefer structured bindings over `.first` / `.second`
+  when accessing pair elements, especially in loops and iterators. Preserve
+  unrelated named methods (such as `std::span::first()`).
 - **One logical codec configuration:** Use `VideoConfig` at both video encoder
   configuration and decoder initialization boundaries, and `DataConfig` for
   data codecs. Negotiated codec identity and initialization bytes are emitted

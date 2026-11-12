@@ -5,7 +5,7 @@
 #include <optional>
 #include <stdexcept>
 
-namespace mpds::av::detail {
+namespace mpds::codecs::detail {
 
 // Infer a decoding timeline for a frame-based encoder that exposes output
 // presentation timestamps but no DTS. Input is in presentation order,
@@ -50,4 +50,4 @@ class DecodeOrderTimestampAssigner {
     std::optional<utils::Fraction> last_input_;
 };
 
-} // namespace mpds::av::detail
+} // namespace mpds::codecs::detail

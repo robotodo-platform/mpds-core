@@ -1,12 +1,12 @@
 #pragma once
 
-#include "mpds/codecs/gstreamer.hpp"
+#include "mpds/codecs/av_gstreamer.hpp"
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
-namespace mpds::av::detail {
+namespace mpds::codecs::detail {
 
 // GStreamer graph construction is private to this backend.
 struct GStreamerCaps {
@@ -36,4 +36,4 @@ std::unique_ptr<VideoDecoder> make_gstreamer_decoder(GStreamerPipeline pipeline,
 std::unique_ptr<VideoEncoder> make_gstreamer_encoder(GStreamerPipeline pipeline,
                                                      utils::Schedule init);
 
-} // namespace mpds::av::detail
+} // namespace mpds::codecs::detail

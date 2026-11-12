@@ -130,6 +130,17 @@ remaining performance parity/tuning (M2) and non-blocking enhancements.
 - [x] Preserve backend-native GstSamples. Derive negotiated GStreamer
   codec identity through pbutils rather than manual RFC 6381 formatting;
   preserve sample-entry distinctions and avoid synthetic codec defaults.
+- [x] **11 November 2026: remove Dataset-owned SerialExecutor.** Dataset and
+  track adapters no longer require a schedule; native GStreamer owns its
+  deferred task dispatch and browser WebCodecs uses its event loop. Synchronous
+  GPAC/FileIO operations remain synchronous. Native CTest 19/19 and 25 repeated
+  concurrency/event-cancellation tests passed; Release CPU Dataset reads are
+  modestly faster in the small tested workload. The fresh Python binding passes
+  video/JSON round-trips and concurrent readers; real Chromium and Firefox each
+  pass 20 browser cases with HEVC skipped. Targeted ASan/UBSan pass, and targeted
+  TSan passes with explicit upstream dependency suppressions. CUDA/Jetson and
+  the full mpds-python facade remain unverified. See
+  [validation report](reports/dataset-executor-removal-2026-11-11.md).
 - [x] Isolate the GCC 12 coroutine invalid-free outside MPDS: a temporary
   aggregate containing `std::unordered_map` passed to an awaited operation
   causes a bad free even with an ordinary standard coroutine; a named local
@@ -235,6 +246,10 @@ acceptance tests: [P0 interop review](reports/image-tensor-interop.md).
 
 ### Non-blocking Dataset enhancements (not P0)
 
+- [ ] Async MP4 sample payload I/O, separating GPAC sample metadata from
+  storage reads; native and browser providers may complete without threads.
+  See [proposal](todos/async-mp4-io.md).
+
 - [ ] Ordinary MP4 schema inference and optional complete schema override in
   `OpenOptions`. See [proposal](todos/dataset-schema-inference-override.md).
 - [ ] Failure-safe file creation/atomic commit policy; current path-based
@@ -242,6 +257,16 @@ acceptance tests: [P0 interop review](reports/image-tensor-interop.md).
   desired persistence contract before implementation.
 - [ ] Empty-track and zero-sample Dataset persistence, plus incomplete-writer
   lifecycle semantics. See [proposal](todos/empty-video-track-persistence.md).
+
+### P1 API and maintainability proposals (not P0)
+
+- [ ] Public header cleanup: independent include compilation, dependency
+  reduction, ownership boundaries and a reviewed `Fraction` header relocation.
+  See [proposal](todos/public-header-cleanup.md).
+- [ ] Explicit `fraction`, `datetime` and `timedelta` Dataset indexes, with
+  one exact rational internal timestamp representation and native Python types.
+  Schema and public API changes require a separate design gate. See
+  [proposal](todos/timestamp-index-types.md).
 
 ### M2 — Performance and independent comparison
 
@@ -499,8 +524,10 @@ acceptance tests: [P0 interop review](reports/image-tensor-interop.md).
   than duplicating native sources or introducing a second engine.
 - [x] Bind path-based `Dataset::create/open`, `write`, `read` and `close`.
   Keep the public binding synchronous:
-  call `.get()` only at the Python boundary, releasing the GIL while awaiting
-  work on Dataset's own serial executor. No Python asyncio or codec objects.
+  call `.get()` only at the Python boundary, releasing the GIL while the
+  coroutine completes. Dataset no longer owns a serial executor; synchronous
+  GPAC/FileIO and direct GStreamer work execute on the initiating thread.
+  No Python asyncio or codec objects.
 - [x] Prioritize `Image` and JSON `Object`: create Images from and convert them
   to packed Python `bytes`, and map JSON objects directly. Expose only the
   minimal V2 schema, `PixelFormat` and `Fraction` needed by Dataset.

@@ -7,20 +7,22 @@
 #include <stdexcept>
 #include <utility>
 
-namespace mpds::av {
+namespace mpds::container {
+
+using codecs::CodecState;
+using codecs::VideoConfig;
+using codecs::VideoEncoder;
 
 MP4TrackEncoder::MP4TrackEncoder(MP4Container& container, TrackIndex track_index,
-                                 codecs::Encoder encoder, utils::Schedule executor)
+                                 codecs::Encoder encoder)
     : container_(container), track_index_(track_index), encoder_(std::move(encoder)),
-      executor_(std::move(executor)), state_changed_(std::make_shared<utils::AsyncEvent>()) {
+      state_changed_(std::make_shared<utils::AsyncEvent>()) {
     std::visit(
         [](const auto& encoder) {
             if (!encoder)
                 throw std::invalid_argument("track encoder requires an encoder");
         },
         this->encoder_);
-    if (!this->executor_)
-        throw std::invalid_argument("track encoder requires an executor");
 }
 
 MP4TrackEncoder::~MP4TrackEncoder() {
@@ -127,7 +129,6 @@ void MP4TrackEncoder::write_outputs_locked() {
 utils::Task<void> MP4TrackEncoder::write(utils::Fraction timestamp, DatasetValue value) {
     this->begin_operation();
     utils::ScopeExit operation([this] { this->finish_operation(); });
-    co_await utils::schedule_on(this->executor_);
     std::lock_guard lock(this->mutex_);
     this->validate_timestamp_value_locked(timestamp);
     try {
@@ -156,6 +157,7 @@ utils::Task<void> MP4TrackEncoder::write(utils::Fraction timestamp, DatasetValue
         this->failed_ = true;
         throw;
     }
+    co_return;
 }
 
 void MP4TrackEncoder::finish_flush(bool failed) {
@@ -187,7 +189,7 @@ utils::Task<void> MP4TrackEncoder::flush() {
             if (this->active_operations_ == 0)
                 break;
         }
-        co_await this->state_changed_->wait(observed, this->executor_);
+        co_await this->state_changed_->wait(observed);
     }
 
     co_await std::visit([](auto& encoder) { return encoder->flush(); }, this->encoder_);
@@ -224,7 +226,7 @@ utils::Task<void> MP4TrackEncoder::close() {
                 break;
             }
         }
-        co_await this->state_changed_->wait(observed, this->executor_);
+        co_await this->state_changed_->wait(observed);
     }
     std::visit(
         [](auto& encoder) {
@@ -234,4 +236,4 @@ utils::Task<void> MP4TrackEncoder::close() {
         this->encoder_);
 }
 
-} // namespace mpds::av
+} // namespace mpds::container

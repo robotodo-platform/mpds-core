@@ -42,12 +42,12 @@ void test_main(int, char**) {
     writer->write(Timestamp(2, 25), {{"rear", video_frame(128)}}).get();
     writer->close().get();
 
-    av::MP4Container stored(file);
+    container::MP4Container stored(file);
     const auto video_track = *stored.find_track_by_title("video");
     const auto rear_track = *stored.find_track_by_title("rear");
     assert(video_track != rear_track);
-    assert(stored.track_kind(video_track) == av::MP4Container::TrackKind::Video);
-    assert(stored.track_kind(rear_track) == av::MP4Container::TrackKind::Video);
+    assert(stored.track_kind(video_track) == container::MP4Container::TrackKind::Video);
+    assert(stored.track_kind(rear_track) == container::MP4Container::TrackKind::Video);
     assert(stored.count_samples(video_track) == 1 && stored.count_samples(rear_track) == 2);
 
     auto reader = open_dataset(file);
@@ -58,7 +58,7 @@ void test_main(int, char**) {
     // Codec construction is owned by the codec layer; with first-frame
     // configuration, invalid encoder selections fail on the first write.
     auto invalid_codec = video_create_options();
-    invalid_codec.columns["video"].encoder = "gstreamer:mpds-no-such-encoder";
+    invalid_codec.column_options["video"].encoder = "gstreamer:mpds-no-such-encoder";
     invalid_codec.spec = video_schema({"video"});
     auto invalid_writer =
         create_dataset(std::make_shared<utils::MemoryFile>(), std::move(invalid_codec));
@@ -67,10 +67,10 @@ void test_main(int, char**) {
     // A schema image column cannot silently bind to an MP4 metadata/data track.
     {
         auto data_track_file = std::make_shared<utils::MemoryFile>();
-        av::MP4Container container(data_track_file, av::MP4Container::Mode::Write);
+        container::MP4Container container(data_track_file, container::MP4Container::Mode::Write);
         const auto track = container.add_track({
             .title = "video",
-            .kind = av::TrackKind::Data,
+            .kind = container::TrackKind::Data,
             .timescale = 1000,
         });
         container.write(track, {

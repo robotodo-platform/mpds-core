@@ -38,7 +38,7 @@ inline ImageSpec video_image_spec() {
 inline DatasetSpec video_schema(std::initializer_list<std::string> columns) {
     DatasetSpec spec;
     for (const auto& name : columns)
-        spec.columns.emplace_back(name, video_image_spec());
+        spec.columns.emplace(name, video_image_spec());
     return spec;
 }
 
@@ -48,15 +48,11 @@ inline CreateOptions video_create_options() {
 
 inline std::unique_ptr<Dataset> create_dataset(std::shared_ptr<utils::FileIO> file,
                                                CreateOptions options) {
-    if (!options.executor)
-        options.executor = test_schedule();
     return Dataset::create(std::move(file), std::move(options)).get();
 }
 
 inline std::unique_ptr<Dataset> open_dataset(std::shared_ptr<utils::FileIO> file,
                                              OpenOptions options = {}) {
-    if (!options.executor)
-        options.executor = test_schedule();
     return Dataset::open(std::move(file), std::move(options)).get();
 }
 

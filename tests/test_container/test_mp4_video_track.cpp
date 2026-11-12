@@ -1,8 +1,8 @@
 #include "../../src/container/mp4_track_decoder.hpp"
 #include "../../src/container/mp4_track_encoder.hpp"
 #include "../support/dataset_test_support.hpp"
-#include "mpds/codecs/data_codec.hpp"
-#include "mpds/codecs/gstreamer.hpp"
+#include "mpds/codecs/data_json.hpp"
+#include "mpds/codecs/av_gstreamer.hpp"
 
 #include <array>
 #include <atomic>
@@ -15,7 +15,8 @@
 #include <vector>
 
 using namespace mpds;
-using namespace mpds::av;
+using namespace mpds::container;
+using namespace mpds::codecs;
 
 namespace {
 
@@ -52,8 +53,7 @@ void verify_data_track_decoder(const utils::Schedule& schedule) {
             [&factory_calls] {
                 ++factory_calls;
                 return codecs::Decoder{std::make_unique<codecs::JsonDecoder>()};
-            },
-            schedule);
+            });
         // The one decoder created during construction is retained and reused.
         assert(factory_calls == 1);
         auto first_read = reader.read(utils::Fraction(0, 25), MP4Container::SearchMode::Exact);
@@ -87,8 +87,7 @@ void verify_data_track_decoder(const utils::Schedule& schedule) {
                 storage, *track,
                 [schedule] {
                     return codecs::Decoder{make_gstreamer_decoder({}, {}, schedule)};
-                },
-                schedule);
+                });
         } catch (const std::invalid_argument&) {
             rejected = true;
         }
@@ -112,7 +111,7 @@ void test_main(int, char**) {
             .timescale = 25,
         });
         MP4TrackEncoder writer(storage, track,
-                               codecs::Encoder{make_gstreamer_encoder({}, {}, schedule)}, schedule);
+                               codecs::Encoder{make_gstreamer_encoder({}, {}, schedule)});
 
         // Simultaneous same-timestamp submissions must be linearized: exactly
         // one is accepted and the rest observe the committed timestamp.
@@ -172,8 +171,7 @@ void test_main(int, char**) {
         try {
             MP4TrackDecoder mismatch(
                 storage, *track,
-                [] { return codecs::Decoder{std::make_unique<codecs::JsonDecoder>()}; },
-                schedule);
+                [] { return codecs::Decoder{std::make_unique<codecs::JsonDecoder>()}; });
         } catch (const std::invalid_argument&) {
             rejected = true;
         }
@@ -185,8 +183,7 @@ void test_main(int, char**) {
                 auto decoder = make_gstreamer_decoder({}, {}, schedule);
                 decoder->set_output_pixel_format(PixelFormat::L);
                 return codecs::Decoder{std::move(decoder)};
-            },
-            schedule);
+            });
 
         // Cancel a read at whichever async boundary the backend reaches. The
         // context must be reusable (or safely discarded) by subsequent reads.

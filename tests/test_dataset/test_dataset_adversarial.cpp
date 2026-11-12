@@ -1,5 +1,5 @@
 #include "../support/dataset_test_support.hpp"
-#include "mpds/codecs/gstreamer.hpp"
+#include "mpds/codecs/av_gstreamer.hpp"
 #include "mpds/container/mp4.hpp"
 
 #include <algorithm>
@@ -73,7 +73,8 @@ void check_row(const Row& row, Fraction timestamp, ReadMode mode, const Expected
                 "Dataset returned a missing or spurious column");
         if (found != frames.end()) {
             ++expected_columns;
-            check_frame(row.at(name), found->second);
+            const auto& [timestamp, expected_frame] = *found;
+            check_frame(row.at(name), expected_frame);
         }
     };
     check("a", a);
@@ -81,7 +82,7 @@ void check_row(const Row& row, Fraction timestamp, ReadMode mode, const Expected
     require(row.size() == expected_columns, "Dataset returned unexpected columns");
 }
 
-void check_encoded_track(av::MP4Container& mp4, av::TrackIndex track,
+void check_encoded_track(container::MP4Container& mp4, container::TrackIndex track,
                          const ExpectedFrames& expected, bool expect_reordering,
                          std::set<Fraction>& independent_sync_points) {
     require(mp4.count_samples(track) == expected.size(), "MP4 sample count changed");
@@ -126,7 +127,7 @@ void check_encoded_track(av::MP4Container& mp4, av::TrackIndex track,
     // though the samples themselves are stored in decode order.
     for (const auto& timestamp : timestamps) {
         const auto index =
-            mp4.find_sample_index(track, timestamp, av::MP4Container::SearchMode::Exact);
+            mp4.find_sample_index(track, timestamp, container::MP4Container::SearchMode::Exact);
         require(index.has_value(), "MP4 exact timestamp lookup failed");
         require(mp4.find_decode_start_index(track, *index).has_value(),
                 "No safe decode start for an existing frame");
@@ -143,15 +144,15 @@ void test_main(int, char**) {
     {
         auto options = video_create_options();
         options.spec = video_schema({"a", "b"});
-        options.columns["a"].encoder = "gstreamer:x264enc";
-        options.columns["a"].encoder_options = {
+        options.column_options["a"].encoder = "gstreamer:x264enc";
+        options.column_options["a"].encoder_options = {
             {"bframes", "0"}, {"key-int-max", "5"}, {"pixel_format", "I420"}};
-        options.columns["a"].timescale = 25'000;
+        options.column_options["a"].timescale = 25'000;
 
-        options.columns["b"].encoder = "gstreamer:x264enc";
-        options.columns["b"].encoder_options = {
+        options.column_options["b"].encoder = "gstreamer:x264enc";
+        options.column_options["b"].encoder_options = {
             {"bframes", "2"}, {"key-int-max", "9"}, {"option-string", "open-gop=1:scenecut=0"}};
-        options.columns["b"].timescale = 30'000;
+        options.column_options["b"].timescale = 30'000;
 
         auto writer = create_dataset(file, std::move(options));
         for (int i = 0; i < frame_count; ++i) {
@@ -169,7 +170,7 @@ void test_main(int, char**) {
     // exercises its intended B-frames, independent GOPs and exact timebases.
     // Decoded-frame correctness is checked against the original submitted data.
     {
-        av::MP4Container mp4(file);
+        container::MP4Container mp4(file);
         const auto track_a = mp4.find_track_by_title("a");
         const auto track_b = mp4.find_track_by_title("b");
         require(track_a && track_b && *track_a != *track_b,
@@ -194,8 +195,10 @@ void test_main(int, char**) {
         queries.push_back(timestamp);
     queries.push_back(Fraction(1, 100));                     // Before track A starts.
     queries.push_back(Fraction(1, 1000));                    // Between track B frames.
-    queries.push_back(a.rbegin()->first + Fraction(1, 100)); // Missing exact sample.
-    queries.push_back(b.rbegin()->first + Fraction(1, 25));  // Beyond both tracks.
+    const auto& [last_a, last_a_value] = *a.rbegin();
+    const auto& [last_b, last_b_value] = *b.rbegin();
+    queries.push_back(last_a + Fraction(1, 100)); // Missing exact sample.
+    queries.push_back(last_b + Fraction(1, 25));  // Beyond both tracks.
     for (int i = 0; i < frame_count; ++i)
         queries.push_back(b_time(i) + Fraction(1, 100)); // Interior gaps.
     std::sort(queries.begin(), queries.end());

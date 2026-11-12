@@ -26,7 +26,7 @@ void check_pixel(const mpds::DatasetValue& image, std::uint8_t expected) {
 } // namespace
 
 void test_main(int, char**) {
-    // Declaration order is deliberately different from first-use track order.
+    // Track identity comes from column names, not physical track positions.
     auto spec = video_schema({"second", "first"});
     spec.index = DataType::Fraction;
     auto file = std::make_shared<utils::MemoryFile>();
@@ -45,12 +45,12 @@ void test_main(int, char**) {
         writer->close().get();
     }
     {
-        av::MP4Container container(file);
+        container::MP4Container container(file);
         assert(container.tracks().size() == 2);
-        assert(container.find_track_by_title("first") == 1);
-        assert(container.find_track_by_title("second") == 0);
-        assert(container.tracks()[0].timescale == av::MP4Container::DefaultTimescale);
-        assert(container.tracks()[1].timescale == av::MP4Container::DefaultTimescale);
+        assert(container.find_track_by_title("first").has_value());
+        assert(container.find_track_by_title("second").has_value());
+        assert(container.tracks()[0].timescale == container::MP4Container::DefaultTimescale);
+        assert(container.tracks()[1].timescale == container::MP4Container::DefaultTimescale);
         assert(container.metadata("mpds_metadata") == spec.serialize());
     }
     {
@@ -70,8 +70,8 @@ void test_main(int, char**) {
         rejects([&] { writer->write(Timestamp(1, 24), {{"only", video_frame(8)}}).get(); });
         writer->write(Timestamp(0, 25), {{"only", video_frame(64)}}).get();
         writer->close().get();
-        av::MP4Container container(one);
-        assert(container.tracks()[0].timescale == av::MP4Container::DefaultTimescale);
+        container::MP4Container container(one);
+        assert(container.tracks()[0].timescale == container::MP4Container::DefaultTimescale);
         auto reader = open_dataset(one);
         check_pixel(reader->read(Timestamp(0, 25)).get().at("only"), 64);
         reader->close().get();
@@ -114,7 +114,7 @@ void test_main(int, char**) {
             writer->write(Timestamp(1, 25), {{"camera", make_image(80)}}).get();
             writer->close().get();
         }
-        av::MP4Container container(storage);
+        container::MP4Container container(storage);
         assert(container.metadata("mpds_metadata") == schema.serialize());
         auto reader = open_dataset(storage);
         assert(reader->spec().columns == schema.columns);
@@ -162,12 +162,12 @@ void test_main(int, char**) {
     {
         auto file = std::make_shared<utils::MemoryFile>();
         auto options = video_create_options();
-        options.columns["a"].timescale = 30000;
+        options.column_options["a"].timescale = 30000;
         options.spec = video_schema({"a"});
         auto writer = create_dataset(file, std::move(options));
         writer->write(Timestamp(1, 25), {{"a", video_frame(96)}}).get();
         writer->close().get();
-        av::MP4Container container(file);
+        container::MP4Container container(file);
         assert(container.tracks()[0].timescale == 30000);
     }
 
@@ -180,7 +180,7 @@ void test_main(int, char**) {
     rejects([&] {
         Dataset::create(
             std::make_shared<utils::MemoryFile>(),
-            {.spec = DatasetSpec{.columns = {{"array", ArraySpec{.shape = {3},
+            {.spec = DatasetSpec{.columns = {{"array", TensorSpec{.shape = {3},
                                                                  .dtype = DataType::Float32}}}}})
             .get();
     });
@@ -191,7 +191,7 @@ void test_main(int, char**) {
     });
     rejects([&] {
         auto invalid = video_create_options();
-        invalid.columns["missing"].timescale = 1000;
+        invalid.column_options["missing"].timescale = 1000;
         invalid.spec = video_schema({"a"});
         Dataset::create(std::make_shared<utils::MemoryFile>(), std::move(invalid)).get();
     });
@@ -199,10 +199,10 @@ void test_main(int, char**) {
     {
         auto legacy = std::make_shared<utils::MemoryFile>();
         {
-            av::MP4Container writer(legacy, av::MP4Container::Mode::Write);
+            container::MP4Container writer(legacy, container::MP4Container::Mode::Write);
             const auto track = writer.add_track({
                 .title = "legacy",
-                .kind = av::TrackKind::Data,
+                .kind = container::TrackKind::Data,
                 .timescale = 1000,
             });
             writer.write(track, {

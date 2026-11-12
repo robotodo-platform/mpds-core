@@ -34,6 +34,46 @@ Task<void> scheduled_start(Schedule executor, std::atomic<int>& entered) {
 void test_main(int, char**) {
     auto executor = test_schedule();
     {
+        // Dataset coordination has no dispatcher: signalling resumes waiters
+        // after releasing the event mutex, on the signalling thread.
+        auto event = std::make_shared<AsyncEvent>();
+        std::atomic<int> completed{0};
+        std::thread::id resumed;
+        auto first = observe_event(event, {}, completed, &resumed);
+        auto second = observe_event(event, {}, completed);
+        first.start();
+        second.start();
+        event->signal();
+        first.get();
+        second.get();
+        assert(completed == 2);
+        assert(resumed == std::this_thread::get_id());
+    }
+    {
+        // Destroying an inline waiter must unregister it before signalling.
+        auto event = std::make_shared<AsyncEvent>();
+        std::atomic<int> completed{0};
+        auto cancelled = std::make_unique<Task<void>>(observe_event(event, {}, completed));
+        cancelled->start();
+        cancelled.reset();
+        event->signal();
+        assert(completed == 0);
+    }
+    {
+        // Inline notification may race cancellation from a different thread.
+        // The coroutine gate must prevent a resume-after-destruction.
+        std::atomic<int> completed{0};
+        for (int i = 0; i < 200; ++i) {
+            auto event = std::make_shared<AsyncEvent>();
+            auto task = std::make_unique<Task<void>>(observe_event(event, {}, completed));
+            task->start();
+            std::thread signaler([&] { event->signal(); });
+            task.reset();
+            signaler.join();
+        }
+        assert(completed >= 0 && completed <= 200);
+    }
+    {
         auto event = std::make_shared<AsyncEvent>();
         std::atomic<int> completed{0};
         std::thread::id resumed;

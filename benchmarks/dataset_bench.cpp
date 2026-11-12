@@ -2,7 +2,7 @@
 #include "../tests/support/dataset_fixture.hpp"
 #include "../tests/support/test_executor.hpp"
 #include "../tests/support/test_image.hpp"
-#include "mpds/codecs/gstreamer.hpp"
+#include "mpds/codecs/av_gstreamer.hpp"
 #include "mpds/dataset.hpp"
 
 #include <algorithm>
@@ -61,19 +61,19 @@ mpds::Bytes frame(std::size_t n) {
 
 std::shared_ptr<mpds::test::CodecCollector> encoder(int bframes) {
     mpds::test::Pipeline config{
-        mpds::av::detail::GStreamerCaps{
+        mpds::codecs::detail::GStreamerCaps{
             .media_type = "video/x-raw",
             .strings = {{"format", "RGB"}},
             .integers = {{"width", 64}, {"height", 64}},
             .framerate = std::pair{25, 1},
         },
-        {mpds::av::detail::GStreamerElement{
+        {mpds::codecs::detail::GStreamerElement{
              .factory = "x264enc",
              .properties = {{"bframes", std::to_string(bframes)},
                             {"key-int-max", "12"},
                             {"speed-preset", "1"}}},
-         mpds::av::detail::GStreamerElement{.factory = "h264parse"}},
-        mpds::av::detail::GStreamerCaps{
+         mpds::codecs::detail::GStreamerElement{.factory = "h264parse"}},
+        mpds::codecs::detail::GStreamerCaps{
             .media_type = "video/x-h264",
             .strings = {{"stream-format", "avc"}, {"alignment", "au"}}}};
     return std::shared_ptr<mpds::test::CodecCollector>(
@@ -83,12 +83,12 @@ std::shared_ptr<mpds::test::CodecCollector> encoder(int bframes) {
 std::shared_ptr<mpds::test::CodecCollector> decoder() {
     // Profiled MP4 AVC access units are already decoder-ready, and avdec_h264
     // emits I420 for this fixture. Enforce output caps without conversion.
-    mpds::test::Pipeline config{mpds::av::detail::GStreamerCaps{
+    mpds::test::Pipeline config{mpds::codecs::detail::GStreamerCaps{
                                     .media_type = "video/x-h264",
                                     .strings = {{"stream-format", "avc"}, {"alignment", "au"}},
                                 },
-                                {mpds::av::detail::GStreamerElement{.factory = "avdec_h264"}},
-                                mpds::av::detail::GStreamerCaps{.media_type = "video/x-raw",
+                                {mpds::codecs::detail::GStreamerElement{.factory = "avdec_h264"}},
+                                mpds::codecs::detail::GStreamerCaps{.media_type = "video/x-raw",
                                                                 .strings = {{"format", "I420"}}}};
     // Default to one worker for thread-matched cross-library comparisons.
     // Zero requests FFmpeg's automatic count; override for a separate
@@ -128,8 +128,7 @@ void measure_video(std::vector<Measurement>& metrics, bool smoke) {
     const std::size_t frames = smoke ? 16 : 96;
     for (int bframes : {0, 2}) {
         auto file = std::make_shared<mpds::utils::MemoryFile>();
-        mpds::test::DatasetFixture writer(file, mpds::av::MP4Container::Mode::Write,
-                                          test_schedule(),
+        mpds::test::DatasetFixture writer(file, mpds::container::MP4Container::Mode::Write,
                                           [bframes](std::string_view) { return encoder(bframes); });
         writer
             .set_spec(
@@ -138,7 +137,7 @@ void measure_video(std::vector<Measurement>& metrics, bool smoke) {
                                  mpds::ImageSpec{.shape =
                                                      std::vector<std::size_t>{height, width, 3},
                                                  .pixel_format = mpds::PixelFormat::RGB}}}},
-                mpds::CreateOptions{.columns = {{"video", {.timescale = 30000}}}})
+                mpds::CreateOptions{.column_options = {{"video", {.timescale = 30000}}}})
             .get();
         const auto elapsed = elapsed_ns_per_frame(frames, [&] {
             for (std::size_t i = 0; i < frames; ++i)
@@ -148,7 +147,7 @@ void measure_video(std::vector<Measurement>& metrics, bool smoke) {
                     .get();
             writer.close().get();
         });
-        auto reopened = std::make_shared<mpds::av::MP4Container>(file);
+        auto reopened = std::make_shared<mpds::container::MP4Container>(file);
         if (reopened->count_samples(0) != frames)
             throw std::runtime_error("video encoding lost MP4 samples");
         const auto* export_dir = std::getenv("MPDS_BENCH_EXPORT_DIR");
@@ -171,7 +170,7 @@ void measure_video(std::vector<Measurement>& metrics, bool smoke) {
         // submitted presentation clock must fail this workload, even if all
         // samples exist in the container.
         {
-            mpds::test::DatasetFixture reader(reopened, test_schedule());
+            mpds::test::DatasetFixture reader(reopened);
             reader.attach_codec("video", 0, decoder()).get();
             reader.prepare().get();
             // Codec construction is excluded, but GStreamer initializes
@@ -204,8 +203,8 @@ void measure_video(std::vector<Measurement>& metrics, bool smoke) {
             reader.close().get();
         }
         {
-            auto independent = std::make_shared<mpds::av::MP4Container>(file);
-            mpds::test::DatasetFixture reader(independent, test_schedule());
+            auto independent = std::make_shared<mpds::container::MP4Container>(file);
+            mpds::test::DatasetFixture reader(independent);
             reader.attach_codec("video", 0, decoder()).get();
             reader.prepare().get();
             std::mt19937 rng(0x53454544);
@@ -262,8 +261,8 @@ void measure_video(std::vector<Measurement>& metrics, bool smoke) {
             reader.close().get();
             // The Dataset batch API sorts timestamps, reuses decoder state,
             // and restores the caller's order. Keep the same random indices.
-            auto batched = std::make_shared<mpds::av::MP4Container>(file);
-            mpds::test::DatasetFixture batch_reader(batched, test_schedule());
+            auto batched = std::make_shared<mpds::container::MP4Container>(file);
+            mpds::test::DatasetFixture batch_reader(batched);
             batch_reader.attach_codec("video", 0, decoder()).get();
             batch_reader.prepare().get();
             std::vector<Timestamp> requested;
@@ -294,13 +293,13 @@ void measure_video(std::vector<Measurement>& metrics, bool smoke) {
     const mpds::Bytes contents(std::istreambuf_iterator<char>{input}, {});
     auto source = std::make_shared<mpds::utils::MemoryFile>();
     source->write_at(0, contents);
-    auto storage = std::make_shared<mpds::av::MP4Container>(source);
+    auto storage = std::make_shared<mpds::container::MP4Container>(source);
     const auto timestamps = storage->presentation_times(1);
     const auto video_format = std::get<mpds::codecs::VideoConfig>(*storage->read(1, 0).config);
     if (timestamps.empty())
         throw std::runtime_error("H264 fixture has no samples");
     {
-        mpds::test::DatasetFixture reader(storage, test_schedule());
+        mpds::test::DatasetFixture reader(storage);
         reader.attach_codec("video", 1, decoder()).get();
         reader.prepare().get();
         const auto elapsed = elapsed_ns_per_frame(timestamps.size(), [&] {
@@ -317,8 +316,8 @@ void measure_video(std::vector<Measurement>& metrics, bool smoke) {
         reader.close().get();
     }
     {
-        auto independent = std::make_shared<mpds::av::MP4Container>(source);
-        mpds::test::DatasetFixture reader(independent, test_schedule());
+        auto independent = std::make_shared<mpds::container::MP4Container>(source);
+        mpds::test::DatasetFixture reader(independent);
         reader.attach_codec("video", 1, decoder()).get();
         reader.prepare().get();
         std::mt19937 rng(0x53454544);
