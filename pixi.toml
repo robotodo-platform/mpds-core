@@ -58,5 +58,4 @@ configure = { cmd = "PKG_CONFIG_LIBDIR=$CONDA_PREFIX/lib/pkgconfig:$CONDA_PREFIX
 build = { cmd = "cmake --build build -j && cmake --install build", depends-on = ["configure"] }
 test = { cmd = "PKG_CONFIG_LIBDIR=$CONDA_PREFIX/lib/pkgconfig:$CONDA_PREFIX/share/pkgconfig cmake -S tests -B build/tests -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_PREFIX_PATH=$CONDA_PREFIX && cmake --build build/tests -j && ctest --test-dir build/tests --output-on-failure", depends-on = ["submodules"] }
 
-benchmark = "cmake -S benchmarks -B build/benchmarks -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=$CONDA_PREFIX 1>&2 && cmake --build build/benchmarks --target mpds_dataset_bench -j 1>&2 && ./build/benchmarks/mpds_dataset_bench"
-benchmark-smoke = "cmake -S benchmarks -B build/benchmarks -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=$CONDA_PREFIX && cmake --build build/benchmarks --target mpds_dataset_bench && ctest --test-dir build/benchmarks -R mpds_dataset_benchmark_smoke --output-on-failure"
+benchmark = "cmake -S benchmarks -B build/benchmarks -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=$CONDA_PREFIX && cmake --build build/benchmarks --target mpds_dataset_multitrack_bench && ./build/benchmarks/mpds_dataset_multitrack_bench"

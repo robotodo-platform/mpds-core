@@ -50,11 +50,11 @@ microsecond precision are rejected.
 
 ### Tested functionality
 
-The Node runner launches actual Chromium and Firefox, generates
-FFmpeg/FFprobe reference media, transfers inputs to C++ WASM test
-fixtures and reports their assertions. Tests do not use mock codecs,
-JS Dataset semantics, Python bindings, pthreads or
-`SharedArrayBuffer`.
+The following historical results came from the former Node browser harness,
+which has been removed to keep the core test setup minimal. The C++ WASM
+fixtures remain buildable, but are no longer executed by CTest in browsers.
+Those previous tests did not use mock codecs, JS Dataset semantics, Python
+bindings, pthreads or `SharedArrayBuffer`.
 
 | Feature | Verified scope |
 | --- | --- |
@@ -81,27 +81,19 @@ on a capable browser; Safari/mobile; advanced MP4 roll/preroll
 metadata. Backpressure/memory bounding is **optimization work**, not
 a codec-format blocker. Details and priorities: [R3 active work](dev-plan-r3.md).
 
-### Build and test
+### Build
 
-Configure **C++ test fixtures**, using a working Emscripten SDK:
+Configure **C++ WASM fixtures**, using a working Emscripten SDK and the
+standalone `tests/` CMake project:
 
 ```sh
 source /path/to/emsdk/emsdk_env.sh
-emcmake cmake -S . -B build/web/mpds -DBUILD_TESTING=OFF \
-  -DMPDS_BUILD_WEB_TEST_FIXTURES=ON
+emcmake cmake -S tests -B build/web/mpds
 cmake --build build/web/mpds \
   --target mpds_web_codec_fixture mpds_web_dataset_fixture
-export MPDS_WASM_BROWSER_MODULE="$PWD/build/web/mpds/web/codec-wasm.mjs"
-export MPDS_DATASET_WASM_MODULE="$PWD/build/web/mpds/web/dataset-wasm.mjs"
-node --test scripts/webcodecs_harness.mjs
 ```
 
-FFmpeg/FFprobe and a **real browser** are required. Chromium uses
-`MPDS_PLAYWRIGHT_MODULE` and optionally
-`MPDS_CHROMIUM_EXECUTABLE`; Firefox uses
-`MPDS_WEB_BROWSER=firefox`, `MPDS_SELENIUM_MODULE` and
-`MPDS_GECKODRIVER`. Set browser paths before running CTest to
-register each browser independently. C++ WASM must use
+This verifies compilation/linkage, not browser execution. C++ WASM uses
 `-fexceptions` for error propagation.
 
 ## NVIDIA / Jetson

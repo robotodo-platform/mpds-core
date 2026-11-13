@@ -152,22 +152,3 @@ endforeach()
         ENVIRONMENT "G_DEBUG=fatal-criticals")
     endif()
   endforeach()
-
-# Browser harness is only a transport for the C++ Emscripten tests.
-find_program(MPDS_TEST_NODE node)
-if(MPDS_TEST_NODE AND MPDS_TEST_FFMPEG AND MPDS_TEST_FFPROBE)
-  if(DEFINED ENV{MPDS_PLAYWRIGHT_MODULE})
-    add_test(NAME mpds_webcodecs_chromium_tests COMMAND "${MPDS_TEST_NODE}" --test
-      "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/webcodecs_harness.mjs")
-    set_tests_properties(mpds_webcodecs_chromium_tests PROPERTIES
-      ENVIRONMENT "MPDS_WEB_BROWSER=chromium;MPDS_PLAYWRIGHT_MODULE=$ENV{MPDS_PLAYWRIGHT_MODULE};MPDS_CHROMIUM_EXECUTABLE=$ENV{MPDS_CHROMIUM_EXECUTABLE};MPDS_WASM_BROWSER_MODULE=$ENV{MPDS_WASM_BROWSER_MODULE};MPDS_DATASET_WASM_MODULE=$ENV{MPDS_DATASET_WASM_MODULE}"
-      LABELS browser TIMEOUT 120)
-  endif()
-  if(DEFINED ENV{MPDS_SELENIUM_MODULE} AND DEFINED ENV{MPDS_GECKODRIVER})
-    add_test(NAME mpds_webcodecs_firefox_tests COMMAND "${MPDS_TEST_NODE}" --test
-      "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/webcodecs_harness.mjs")
-    set_tests_properties(mpds_webcodecs_firefox_tests PROPERTIES
-      ENVIRONMENT "MPDS_WEB_BROWSER=firefox;MPDS_SELENIUM_MODULE=$ENV{MPDS_SELENIUM_MODULE};MPDS_GECKODRIVER=$ENV{MPDS_GECKODRIVER};MPDS_WASM_BROWSER_MODULE=$ENV{MPDS_WASM_BROWSER_MODULE};MPDS_DATASET_WASM_MODULE=$ENV{MPDS_DATASET_WASM_MODULE}"
-      LABELS browser TIMEOUT 120)
-  endif()
-endif()

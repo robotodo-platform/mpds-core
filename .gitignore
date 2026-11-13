@@ -1,10 +1,18 @@
-build/
-build-sanitize/
-cmake-build-*/
-/workspaces/
-.pixi/
-/hello_world.mp4
-__pycache__/
-*.py[cod]
-pixi.lock
-.vscode/
+# Only explicitly permitted project files are eligible for tracking.
+/*
+
+# Root configuration
+!/.gitignore
+!/.gitmodules
+!/.clang-format
+!/CMakeLists.txt
+!/pixi.toml
+!/pixi.lock
+!/README.md
+
+# Source and documentation directories (each has its own allowlist)
+!/benchmarks/
+!/docs/
+!/include/
+!/src/
+!/tests/

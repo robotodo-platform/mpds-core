@@ -138,27 +138,16 @@ execution facilities.
 
 `pixi run test` builds and runs the standalone C++ test project.
 `pixi run benchmark` builds the independent `benchmarks/` project.
-For performance, measure the actual **Dataset API** in a separate
-optimized build: video encoding/decoding (B=0/B=2), sequential and
-random seeks, sparse JSON/Tensor columns and mixed tracks. Compare
-matched streams, decoded formats, startup costs, worker counts and
-transfer boundaries.
+The benchmark measures **public Dataset API** multitrack writes for one, two
+and four image columns with B=0/B=2. Correctness belongs to the C++ tests;
+benchmarks contain no readback assertions or codec/container inspection.
 
 ```sh
-pixi run benchmark > build/dataset-benchmark-baseline.json
-# After a performance change:
-pixi run benchmark > build/dataset-benchmark-candidate.json
-python benchmarks/compare.py build/dataset-benchmark-baseline.json \
-  build/dataset-benchmark-candidate.json --threshold 0.20
+pixi run benchmark
 ```
 
-For CPU decoder comparisons, the optional
-`benchmarks/torchcodec_compare.py` uses matched MP4 requests and a
-separate TorchCodec environment; note the RGB vs I420 output difference.
-Set `MPDS_BENCH_DECODER_THREADS` or
-`MPDS_BENCH_DECODER_FEED=direct|queued` when studying worker/feed
-behavior. Native correctness also compares full-resolution video
-against independent FFmpeg decodes (`MPDS_TEST_4K=1` for optional 4K).
+PyAV/TorchCodec comparisons must be rewritten in `mpds-python`. Core benchmarks
+must only exercise public Dataset operations, not codec/container internals.
 See [random-seek profiling](_internal/reports/video-random-seek-profile.md) and
 [NVIDIA Dataset benchmarks](_internal/reports/nvidia-hardware-benchmarks.md) for
 measurements, methods and platform limitations.
@@ -166,7 +155,7 @@ measurements, methods and platform limitations.
 ## Dataset schema
 
 `DatasetSpec` is the sole Dataset schema model and the only persisted MPDS
-schema format. It serializes the ordered V2 `2.0.0` column declaration.
+schema format. It serializes the V2 `2.0.0` column declaration.
 `Dataset::create` and `Dataset::open` use this model directly; opening a V1
 file is rejected. There is no V1 parser, compatibility dispatch, implicit
 migration or parallel Dataset API.

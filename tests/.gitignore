@@ -1,0 +1,10 @@
+*
+!*/
+!.gitignore
+!CMakeLists.txt
+!*.cpp
+!*.hpp
+!*.md
+!/fixtures/*.sh
+!/fixtures/*.mp4
+!/fixtures/*.msgpack

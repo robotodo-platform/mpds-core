@@ -319,14 +319,11 @@ the data-path transformations. Reassess it during graph/lifecycle cleanup.
    `ImageSpec` is not assured to decode in a browser. No real browser
    verification was run in this audit.
 
-6. **P1 performance evidence — Benchmark setup is not a clean default-path
-   parity comparison.** `benchmarks/dataset_bench.cpp` and
-   `benchmarks/nvidia_dataset_bench.cpp` call the real Dataset through
-   `tests/support/dataset_fixture.hpp`, but use test-specific `CodecCollector`
-   and private GStreamer pipelines. Do not treat their output as proof
-   of normal `Dataset::create/open` performance against PyAV/TorchCodec.
-   Consolidate benchmark setup onto the normal API before the M2 gate;
-   preserve historical direct/queued comparison findings as dated evidence.
+6. **P1 performance evidence — Public Dataset API only.** The former
+   `dataset_bench.cpp` and `nvidia_dataset_bench.cpp` used private codec graphs
+   through test fixtures and have been removed. Keep core benchmarks limited
+   to public `Dataset::create/open/read/write` behavior; historical low-level
+   performance comparisons remain dated evidence, not active benchmarks.
 
 7. **P2 cleanup — Some reports describe retired interfaces.**
    `docs/_internal/reports/public-header-audit.md` still lists deleted

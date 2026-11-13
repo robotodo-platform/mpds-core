@@ -369,6 +369,7 @@ retained.
   random-seek implementation, which failed the tested workload.
 - TorchCodec 0.17 (latest stable as of this report) should be run
   separately; these initial baselines use 0.10/0.9.
-- Reproduction: `benchmarks/torchcodec_parity.cpp` and
-  `benchmarks/torchcodec_parity.py`. Raw observation JSON:
+- Historical reproduction: `benchmarks/torchcodec_parity.cpp` and
+  `benchmarks/torchcodec_parity.py` (removed; comparisons require rewriting
+  against the new `mpds-python` API). Raw observation JSON:
   `/tmp/mpds-cuda-sdk/torchcodec-bench/gpu_cpu_comparison.json`.

@@ -15,10 +15,8 @@ CTest enumerates the executables automatically, not individual assertions.
 
 - `support/`: reusable C++ test-only helpers; not standalone tests.
 - `fixtures/`: reusable data for tests, such as MP4 and MessagePack files.
-- `scripts/` (project root): FFprobe and browser transport helpers, not
-  independently discovered C++ tests.
-- `test_codecs/test_av_webcodecs/`: C++ fixtures built by the standalone
-  Emscripten test project.
+- `test_codecs/test_av_webcodecs/`: C++ WASM fixtures compiled by the standalone
+  Emscripten test project; browser runtime tests are not registered here.
 - `test_codecs/test_av_gstreamer/`: GStreamer-specific C++ tests; hardware
   modes are gated by backend capabilities and opt-in hardware options.
 

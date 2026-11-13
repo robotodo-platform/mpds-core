@@ -1,16 +1,11 @@
-#include "mpds/codecs/av_gstreamer.hpp"
-#include "mpds/container/mp4.hpp"
 #include "mpds/dataset.hpp"
 
 #include <algorithm>
-#include <array>
 #include <chrono>
-#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <map>
 #include <memory>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -76,46 +71,6 @@ double run_once(std::size_t tracks, int bframes) {
     dataset->close().get();
     const auto elapsed = std::chrono::duration<double>(Clock::now() - begin).count();
 
-    // Verify per-track sample counts, presentation clocks and payload identity
-    // after the complete multi-track MP4 has been finalized.
-    {
-        mpds::container::MP4Container storage(file);
-        for (std::size_t track = 0; track < tracks; ++track) {
-            const auto name = "camera" + std::to_string(track);
-            const auto index = storage.find_track_by_title(name);
-            if (!index || storage.count_samples(*index) != frame_count)
-                throw std::runtime_error("multi-track encoder lost MP4 samples: " + name);
-            for (std::size_t frame = 0; frame < frame_count; ++frame)
-                if (storage.presentation_time_at(*index, frame) !=
-                    mpds::Timestamp(static_cast<std::int64_t>(frame), fps))
-                    throw std::runtime_error("multi-track encoder changed PTS: " + name);
-        }
-    }
-    auto reader = mpds::Dataset::open(file).get();
-    for (std::size_t track = 0; track < tracks; ++track) {
-        const auto name = "camera" + std::to_string(track);
-        const std::array<std::string, 1> selected{name};
-        for (const auto frame : {std::size_t{0}, frame_count / 2, frame_count - 1}) {
-            const auto row = reader
-                                 ->read(mpds::Timestamp(static_cast<std::int64_t>(frame), fps),
-                                        std::span<const std::string>(selected))
-                                 .get();
-            const auto tensor =
-                std::get<std::shared_ptr<const mpds::Image>>(row.at(name))->tensor();
-            const auto& view = tensor.view();
-            const auto source_frame = frame % warm_frames;
-            const auto expected = static_cast<int>(20 + (source_frame * 7 + track * 31) % 205);
-            if (view.device.device_type != kDLCPU || !view.data || view.ndim != 3 ||
-                view.dtype.code != kDLUInt || view.dtype.bits != 8 ||
-                view.shape[0] != static_cast<std::int64_t>(height) ||
-                view.shape[1] != static_cast<std::int64_t>(width) || view.shape[2] != 3 ||
-                std::abs(static_cast<int>(
-                             *(static_cast<const std::uint8_t*>(view.data) + view.byte_offset)) -
-                         expected) > 35)
-                throw std::runtime_error("multi-track decoded payload mismatch: " + name);
-        }
-    }
-    reader->close().get();
     return elapsed;
 }
 

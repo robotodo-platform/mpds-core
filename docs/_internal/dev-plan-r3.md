@@ -49,7 +49,7 @@ for compatible layouts. See [interop evidence](reports/image-tensor-interop.md).
 | Video/Image + JSON Object read/write | Native and Python PoC round-trips | Python API equivalence and hardware validation |
 | Tensor/NumPy and ArrayCodec data tracks | DLPack interop exists; Dataset data codecs absent | Implement standards-aligned nonvideo Dataset storage/round-trips |
 | Schema/metadata and per-column configuration | V2 `DatasetSpec`, runtime backend options | Expose consistent Python schema and device/codec choices |
-| `append` (including implicit time), intervals | Explicit timestamp `write` only | Restore Python append semantics and define clock/duration mapping |
+| Explicit timestamps and optional implicit `append` time | Explicit timestamp `write` only | Keep exact timestamp writes; decide implicit per-column timestamp progression separately. Deprecated interval-based `append` is not supported |
 | `get`, selection, views, sparse column access | Native `read` exact/previous; thin Python PoC | Complete Python facade and matching missing-value errors |
 | `traverse`, iteration, count, timeline, time bases | Native batch/range primitives; Python PoC lacks facade | Expose count/coordinate queries and Python iteration/views |
 | Interpolation, NumPy/pandas conversions, display | Python-side functionality in existing implementation | Reuse/adapt Python-level conveniences; no C++ equivalents |
@@ -263,9 +263,13 @@ acceptance tests: [P0 interop review](reports/image-tensor-interop.md).
 - [ ] Public header cleanup: independent include compilation, dependency
   reduction, ownership boundaries and a reviewed `Fraction` header relocation.
   See [proposal](todos/public-header-cleanup.md).
-- [ ] Explicit `fraction`, `datetime` and `timedelta` Dataset indexes, with
-  one exact rational internal timestamp representation and native Python types.
-  Schema and public API changes require a separate design gate. See
+- [ ] **Enhancement (later, not P0):** four logical index types: `fraction`,
+  `datetime`, `timedelta`, `int`. Datetime/timedelta declare `precision`
+  (`s`/`ms`/`us`/`ns`), determining the default per-track timescale. Preserve
+  absolute Unix-epoch datetime ticks; `int` uses the same whole-seconds clock
+  as `fraction` (`Fraction(value, 1)`). Keep one rational codec/container path. Record
+  the future schema contract now, but leave the public Dataset API and parser
+  fraction-only until implementation and breaking-change review. See
   [proposal](todos/timestamp-index-types.md).
 
 ### M2 — Performance and independent comparison
@@ -550,14 +554,18 @@ Detailed PoC boundary and sequence: [Python binding evaluation](reports/python-d
 - [ ] Use `packages/mpds/dataset/stdv1.py` and its public tests as the
   functional baseline, not a blueprint for internal architecture. Map and
   port equivalent tests for creation/opening, metadata, selection, count,
-  timeline, read/get, sparse access, traversal, append and resource lifetime.
+  timeline, read/get, sparse access, traversal, explicit timestamp writes,
+  supported append behavior and resource lifetime. Do not port deprecated
+  interval-based append semantics.
 - [ ] Expose the existing native range/batch/previous-sample primitives and
   any narrowly needed per-column timestamp/count queries. Implement Python
   views, interpolation, conversion to NumPy/pandas, display, and ergonomic
   indexing in Python; do not duplicate them in C++.
-- [ ] Recover implicit per-column timestamps and intervals from the existing
-  Python contract. Specify how exact Fraction clocks, MP4 timescales and
-  sample duration interact before implementing a default; no silent rounding.
+- [ ] Decide whether to retain implicit per-column timestamp progression for
+  `append(data)`; if retained, specify its cadence independently of MP4
+  timescale resolution, with exact Fraction clocks and no silent rounding.
+  **Do not support deprecated `append(time=Interval(...))`**, and do not add
+  per-sample duration to the C++ Dataset contract solely for Python parity.
 - [ ] Support Python Image/NumPy/tensor input/output, JSON objects and the
   missing data formats tracked under M5. Preserve missing-coordinate and
   unsupported-type errors; never silently substitute values or copy GPU

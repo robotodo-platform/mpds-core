@@ -8,7 +8,8 @@ close the reader in the timed cell, so destruction timing may also be affected
 by Python lifetime/GC behavior.
 
 Measured on the local x86 host against `build/pixi/mpds_core` with 35 trials,
-using `benchmarks/python_dataset_latency.py` and the same `cameras.mp4` fixture:
+using the former `benchmarks/python_dataset_latency.py` (removed with the in-tree
+nanobind bindings) and the same `cameras.mp4` fixture:
 
 | Operation | Median |
 | --- | ---: |
