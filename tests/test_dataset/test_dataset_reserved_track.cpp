@@ -17,7 +17,7 @@ template <class F> void rejects(F fn) {
     assert(rejected);
 }
 
-void check_pixel(const mpds::DatasetValue& image, std::uint8_t expected) {
+void check_pixel(const mpds::Value& image, std::uint8_t expected) {
     assert(std::abs(int(pixel(image)) - int(expected)) <= 4);
 }
 

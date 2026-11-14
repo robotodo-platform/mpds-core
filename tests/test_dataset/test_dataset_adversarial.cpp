@@ -47,7 +47,7 @@ void require(bool condition, std::string_view message) {
         throw std::runtime_error(std::string(message));
 }
 
-void check_frame(const DatasetValue& value, std::uint8_t expected) {
+void check_frame(const Value& value, std::uint8_t expected) {
     const auto image = std::get<std::shared_ptr<const Image>>(value);
     const auto bytes = image_bytes(image);
     require(!bytes.empty(), "Dataset returned an empty image");
@@ -223,7 +223,12 @@ void test_main(int, char**) {
         require(batch.size() == batch_times.size(), "Dataset read_batch size changed");
         for (std::size_t i = 0; i < batch.size(); ++i)
             check_row(batch[i], batch_times[i], mode, a, b);
-        require(batch[2] == batch[4], "Repeated batch timestamp returned different frames");
+        require(batch[2].size() == batch[4].size(),
+                "Repeated batch timestamp returned different columns");
+        for (const auto& [name, value] : batch[2])
+            require(std::get<std::shared_ptr<const Image>>(value) ==
+                        std::get<std::shared_ptr<const Image>>(batch[4].at(name)),
+                    "Repeated batch timestamp returned different frames");
     }
 
     struct ExpectedSample {

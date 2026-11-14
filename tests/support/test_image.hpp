@@ -140,7 +140,7 @@ inline Bytes image_bytes(const std::shared_ptr<const Image>& image) {
     return image_bytes(*image);
 }
 
-inline Bytes image_bytes(const DatasetValue& value) {
+inline Bytes image_bytes(const Value& value) {
     return image_bytes(std::get<std::shared_ptr<const Image>>(value));
 }
 

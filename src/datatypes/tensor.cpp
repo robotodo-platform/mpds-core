@@ -1,4 +1,7 @@
 #include "mpds/datatypes/tensor.hpp"
+#ifdef MPDS_HAS_GSTREAMER_CUDA
+#include "../utils/cuda_sync.hpp"
+#endif
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
@@ -142,11 +145,71 @@ DLManagedTensorVersioned* Tensor::to_dlpack() const {
         out->strides.assign(src.strides, src.strides + src.ndim);
     out->handle = *managed_;
     out->handle.manager_ctx = out.get();
-    out->handle.deleter = [](DLManagedTensorVersioned* p) { delete static_cast<Export*>(p->manager_ctx); };
+    out->handle.deleter = [](DLManagedTensorVersioned* p) {
+        delete static_cast<Export*>(p->manager_ctx);
+    };
     out->handle.dl_tensor.shape = src.ndim ? out->shape.data() : nullptr;
     out->handle.dl_tensor.strides = src.strides && src.ndim ? out->strides.data() : nullptr;
     out->handle.flags |= DLPACK_FLAG_BITMASK_READ_ONLY;
     return &out.release()->handle;
+}
+
+Tensor Tensor::to_cpu() const {
+    const auto& src = view();
+    if (src.device.device_type == kDLCPU)
+        return *this;
+    if (src.device.device_type != kDLCUDA)
+        throw std::invalid_argument("unsupported tensor device");
+
+#ifndef MPDS_HAS_GSTREAMER_CUDA
+    throw std::runtime_error("CUDA tensor transfer requires CUDA support in mpds-core");
+#else
+    const auto item = bytes_per_item(src.dtype);
+    const auto count = total_bytes(src);
+    __int128 extent = count ? item : 0;
+    __int128 contiguous_stride = 1;
+    for (int i = src.ndim; count && i-- > 0;) {
+        const auto step = src.strides ? static_cast<__int128>(src.strides[i]) : contiguous_stride;
+        extent += static_cast<__int128>(src.shape[i] - 1) * step * item;
+        contiguous_stride *= src.shape[i];
+    }
+    if (extent > SIZE_MAX)
+        throw std::overflow_error("tensor host-copy extent overflow");
+
+    Bytes bytes(static_cast<std::size_t>(extent));
+    if (!bytes.empty()) {
+        utils::check_cuda(cuInit(0));
+        auto address = reinterpret_cast<CUdeviceptr>(src.data) + src.byte_offset;
+        CUcontext context = stream_ ? reinterpret_cast<CUcontext>(stream_->context) : nullptr;
+        if (!context)
+            utils::check_cuda(
+                cuPointerGetAttribute(&context, CU_POINTER_ATTRIBUTE_CONTEXT, address));
+        if (!context)
+            throw std::runtime_error("CUDA tensor allocation has no context");
+
+        CUcontext previous = nullptr;
+        utils::check_cuda(cuCtxGetCurrent(&previous));
+        utils::check_cuda(cuCtxSetCurrent(context));
+        try {
+            if (stream_)
+                utils::check_cuda(cuStreamSynchronize(reinterpret_cast<CUstream>(stream_->handle)));
+            utils::check_cuda(cuMemcpyDtoH(bytes.data(), address, bytes.size()));
+        } catch (...) {
+            cuCtxSetCurrent(previous);
+            throw;
+        }
+        utils::check_cuda(cuCtxSetCurrent(previous));
+    }
+
+    std::vector<std::int64_t> shape;
+    if (src.ndim)
+        shape.assign(src.shape, src.shape + src.ndim);
+    std::vector<std::int64_t> strides;
+    if (src.strides)
+        strides.assign(src.strides, src.strides + src.ndim);
+    return Tensor(Buffer::from_vector(std::move(bytes)), src.dtype, std::move(shape),
+                  std::move(strides));
+#endif
 }
 
 } // namespace mpds

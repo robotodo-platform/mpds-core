@@ -2,7 +2,7 @@
 
 #include "mpds/container/common.hpp"
 #include "mpds/datatypes/image.hpp"
-#include "mpds/datatypes/object.hpp"
+#include "mpds/datatypes/value.hpp"
 #include "mpds/utils/task.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -43,7 +43,7 @@ struct VideoFrame {
 };
 
 struct DataFrame {
-    DataValue value;
+    Value value;
     utils::Fraction timestamp;
     std::optional<utils::Fraction> duration;
 };

@@ -21,7 +21,7 @@ template <class F> void rejects(F fn) {
     assert(failed);
 }
 
-void check_pixel(const DatasetValue& image, std::uint8_t expected) {
+void check_pixel(const Value& image, std::uint8_t expected) {
     assert(std::abs(int(pixel(image)) - int(expected)) <= 3);
 }
 } // namespace
@@ -69,7 +69,10 @@ void test_main(int, char**) {
     const std::array<Timestamp, 4> times{Timestamp(3, 25), Timestamp(1, 25), Timestamp(3, 25),
                                          Timestamp(0, 25)};
     auto batch = reader->read_batch(times).get();
-    assert(batch[0] == batch[2] && batch[3].size() == 1);
+    assert(batch[0].size() == batch[2].size() && batch[3].size() == 1);
+    for (const auto& [name, value] : batch[0])
+        assert(std::get<std::shared_ptr<const Image>>(value) ==
+               std::get<std::shared_ptr<const Image>>(batch[2].at(name)));
     auto selected_batch = reader->read_batch(times, std::span<const std::string>(only_a)).get();
     assert(selected_batch[0].size() == 1 && selected_batch[0].contains("a"));
 

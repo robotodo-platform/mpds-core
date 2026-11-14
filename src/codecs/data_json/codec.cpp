@@ -82,7 +82,7 @@ void JsonDecoder::decode(DataSample sample) {
     try {
         const auto text = std::string(packet.data.begin(), packet.data.end());
         this->output_.push_back({
-            .value = DataValue{Object::parse(text)},
+            .value = Value{Object::parse(text)},
             .timestamp = packet.timestamp,
             .duration = packet.duration,
         });

@@ -18,6 +18,7 @@ using codecs::VideoSample;
 
 struct MP4TrackDecoder::Context {
     std::unique_ptr<VideoDecoder> decoder;
+    std::string codec_id;
     std::optional<std::size_t> next;
     std::optional<VideoFrame> last;
     std::map<utils::Fraction, std::shared_ptr<const Image>> future;
@@ -65,7 +66,7 @@ class MP4TrackDecoder::ContextLease {
 };
 
 MP4TrackDecoder::MP4TrackDecoder(MP4Container& container, TrackIndex track_index,
-                                 std::function<codecs::Decoder()> make_decoder)
+                                 std::function<codecs::Decoder(const codecs::CodecConfig&)> make_decoder)
     : container_(container), track_index_(track_index), make_decoder_(std::move(make_decoder)),
       kind_(container.track_kind(track_index)),
       context_available_(std::make_shared<utils::AsyncEvent>()),
@@ -80,16 +81,6 @@ MP4TrackDecoder::MP4TrackDecoder(MP4Container& container, TrackIndex track_index
         break;
     }
     case MP4Container::TrackKind::Data: {
-        auto decoder = this->make_decoder_();
-        auto* data = std::get_if<std::unique_ptr<codecs::DataDecoder>>(&decoder);
-        if (!data) {
-            if (auto* video = std::get_if<std::unique_ptr<VideoDecoder>>(&decoder); video && *video)
-                (*video)->close();
-            throw std::invalid_argument("MP4 data track requires a data decoder");
-        }
-        if (!*data || (*data)->state() == CodecState::Closed)
-            throw std::invalid_argument("data decoder factory returned an invalid decoder");
-        this->data_decoder_ = std::move(*data);
         break;
     }
     case MP4Container::TrackKind::Other:
@@ -117,20 +108,7 @@ MP4TrackDecoder::~MP4TrackDecoder() {
 }
 
 std::unique_ptr<MP4TrackDecoder::Context> MP4TrackDecoder::make_context() {
-    auto context = std::make_unique<Context>();
-    auto decoder = this->make_decoder_();
-    auto* video = std::get_if<std::unique_ptr<VideoDecoder>>(&decoder);
-    if (!video) {
-        if (auto* data = std::get_if<std::unique_ptr<codecs::DataDecoder>>(&decoder); data && *data)
-            (*data)->close();
-        throw std::invalid_argument("video track requires a video decoder");
-    }
-    context->decoder = std::move(*video);
-    if (!context->decoder)
-        throw std::runtime_error("video decoder factory returned null");
-    if (context->decoder->state() == CodecState::Closed)
-        throw std::invalid_argument("video decoder is closed");
-    return context;
+    return std::make_unique<Context>();
 }
 
 utils::Task<MP4TrackDecoder::ContextLease> MP4TrackDecoder::acquire_context() {
@@ -203,7 +181,7 @@ void MP4TrackDecoder::clear_progress(Context& context) {
     context.interrupted = false;
 }
 
-utils::Task<std::optional<DatasetValue>> MP4TrackDecoder::read(utils::Fraction timestamp,
+utils::Task<std::optional<Value>> MP4TrackDecoder::read(utils::Fraction timestamp,
                                                                MP4Container::SearchMode mode) {
     {
         std::lock_guard lock(this->mutex_);
@@ -221,7 +199,7 @@ utils::Task<std::optional<DatasetValue>> MP4TrackDecoder::read(utils::Fraction t
         auto image = co_await this->read_context(context.get(), *target);
         if (!image)
             throw std::runtime_error("video decoder returned a null image");
-        co_return DatasetValue{std::move(image)};
+        co_return Value{std::move(image)};
     }
     case MP4Container::TrackKind::Data: {
         auto stored = this->container_.read(this->track_index_, *target, true);
@@ -229,6 +207,16 @@ utils::Task<std::optional<DatasetValue>> MP4TrackDecoder::read(utils::Fraction t
             throw std::runtime_error("MP4 data sample is missing its decoder configuration");
         auto config = std::get<codecs::DataConfig>(std::move(*stored.config));
         std::lock_guard lock(this->data_mutex_);
+        if (!this->data_decoder_ || this->data_codec_id_ != config.codec_uri) {
+            auto selected = this->make_decoder_(codecs::CodecConfig{config});
+            auto* data = std::get_if<std::unique_ptr<codecs::DataDecoder>>(&selected);
+            if (!data || !*data || (*data)->state() == CodecState::Closed)
+                throw std::invalid_argument("data decoder factory returned an invalid data decoder");
+            if (this->data_decoder_)
+                this->data_decoder_->close();
+            this->data_decoder_ = std::move(*data);
+            this->data_codec_id_ = config.codec_uri;
+        }
         auto& decoder = *this->data_decoder_;
         // A read is an independent decode operation. Reset before applying the
         // sample's complete configuration so concurrent reads cannot share
@@ -241,10 +229,7 @@ utils::Task<std::optional<DatasetValue>> MP4TrackDecoder::read(utils::Fraction t
         auto decoded = decoder.try_receive();
         if (!decoded)
             throw std::runtime_error("data decoder returned no value");
-        auto* object = std::get_if<Object>(&decoded->value);
-        if (!object || !object->is_object())
-            throw std::invalid_argument("Dataset JSON column requires an object");
-        co_return DatasetValue{std::move(*object)};
+        co_return std::move(decoded->value);
     }
     default:
         throw std::invalid_argument("unsupported MP4 track kind");
@@ -253,12 +238,10 @@ utils::Task<std::optional<DatasetValue>> MP4TrackDecoder::read(utils::Fraction t
 
 utils::Task<std::shared_ptr<const Image>> MP4TrackDecoder::read_context(Context& context,
                                                                         std::size_t target) {
-    auto& decoder = *context.decoder;
     const bool interrupted = context.interrupted;
     if (interrupted)
         this->clear_progress(context);
-
-    if (decoder.state() == CodecState::Closed)
+    if (context.decoder && context.decoder->state() == CodecState::Closed)
         throw std::logic_error("video decoder is closed");
 
     const auto target_pts = this->container_.presentation_time(this->track_index_, target);
@@ -269,14 +252,29 @@ utils::Task<std::shared_ptr<const Image>> MP4TrackDecoder::read_context(Context&
     const bool jump = context.next && *sync > *context.next && !context.future.contains(target_pts);
     if (interrupted || !context.next || backwards || jump) {
         this->clear_progress(context);
-        decoder.reset();
+        if (context.decoder)
+            context.decoder->reset();
         context.next = *sync;
     }
 
     utils::ScopeExit interrupted_read([&context] { context.interrupted = true; });
 
     try {
-        decoder.set_output_timestamp_threshold(target_pts);
+        std::optional<codecs::EncodedSample> first_sample;
+        if (!context.decoder) {
+            first_sample = this->container_.read(this->track_index_, *context.next, true);
+            if (!first_sample->config ||
+                !std::holds_alternative<codecs::VideoConfig>(*first_sample->config))
+                throw std::runtime_error("video sample has no decoder configuration");
+            auto selected = this->make_decoder_(*first_sample->config);
+            auto* video = std::get_if<std::unique_ptr<VideoDecoder>>(&selected);
+            if (!video || !*video || (*video)->state() == CodecState::Closed)
+                throw std::invalid_argument("video decoder factory returned an invalid video decoder");
+            context.codec_id = std::get<codecs::VideoConfig>(*first_sample->config).codec_id;
+            context.decoder = std::move(*video);
+        }
+        auto* decoder = context.decoder.get();
+        decoder->set_output_timestamp_threshold(target_pts);
         auto accept = [&](utils::Fraction pts, std::shared_ptr<const Image> image) {
             context.last = VideoFrame{.image = std::move(image), .timestamp = pts, .duration = {}};
             context.future.erase(context.future.begin(), context.future.lower_bound(pts));
@@ -288,7 +286,7 @@ utils::Task<std::shared_ptr<const Image>> MP4TrackDecoder::read_context(Context&
                 accept(target_pts, std::move(image));
             } else {
                 while (!context.last || context.last->timestamp != target_pts) {
-                    while (auto value = decoder.try_receive()) {
+                    while (auto value = decoder->try_receive()) {
                         const auto pts = value->timestamp;
                         auto image = std::move(value->image);
                         if (pts == target_pts) {
@@ -306,30 +304,45 @@ utils::Task<std::shared_ptr<const Image>> MP4TrackDecoder::read_context(Context&
                         throw std::runtime_error("decoder did not produce requested MPDS sample");
                     }
                     if (*context.next < this->container_.count_samples(this->track_index_)) {
-                        auto stored =
-                            this->container_.read(this->track_index_, *context.next,
-                                                  decoder.state() == CodecState::Unconfigured);
+                        auto stored = first_sample
+                                          ? std::move(*first_sample)
+                                          : this->container_.read(this->track_index_, *context.next,
+                                                                  decoder->state() == CodecState::Unconfigured);
+                        first_sample.reset();
                         VideoSample sample;
                         if (stored.config) {
                             if (!std::holds_alternative<codecs::VideoConfig>(*stored.config))
                                 throw std::runtime_error(
                                     "MP4 video sample has a data configuration");
-                            sample.config =
-                                std::get<codecs::VideoConfig>(std::move(*stored.config));
+                            auto config = std::get<codecs::VideoConfig>(std::move(*stored.config));
+                            if (context.codec_id != config.codec_id) {
+                                auto selected = this->make_decoder_(codecs::CodecConfig{config});
+                                auto* video = std::get_if<std::unique_ptr<VideoDecoder>>(&selected);
+                                if (!video || !*video || (*video)->state() == CodecState::Closed)
+                                    throw std::invalid_argument(
+                                        "video decoder factory returned an invalid video decoder");
+                                decoder->close();
+                                context.decoder = std::move(*video);
+                                decoder = context.decoder.get();
+                                decoder->set_output_timestamp_threshold(target_pts);
+                                context.codec_id = config.codec_id;
+                                context.future.clear();
+                            }
+                            sample.config = std::move(config);
                         }
                         sample.packet = std::move(stored.packet);
-                        decoder.decode(std::move(sample));
+                        decoder->decode(std::move(sample));
                         ++*context.next;
                         // A queued backend can signal input dispatch before a
                         // reordered frame becomes available; do not await one
                         // output per compressed packet.
-                        if (decoder.decode_queue_size() != 0)
-                            co_await decoder.wait_for_output();
+                        if (decoder->decode_queue_size() != 0)
+                            co_await decoder->wait_for_output();
                     } else if (!context.flush) {
-                        context.flush = std::make_unique<utils::Task<void>>(decoder.flush());
+                        context.flush = std::make_unique<utils::Task<void>>(decoder->flush());
                         context.flush->start();
                     } else {
-                        co_await decoder.wait_for_output();
+                        co_await decoder->wait_for_output();
                     }
                 }
             }

@@ -1,4 +1,4 @@
-#include "mpds/dataset.hpp"
+#include "mpds/dataset/spec.hpp"
 #include <cassert>
 #include <stdexcept>
 #include <string>
@@ -44,7 +44,7 @@ void test_main(int, char**) {
     assert(json.find("\"pixel_format\":\"nv12\"") != std::string::npos);
     assert(json.find("\"index\":{\"type\":\"fraction\"}") != std::string::npos);
     assert(json.find("\"temperature\":{\"type\":\"float32\"}") != std::string::npos);
-    assert(json.find("\"imu\":{\"type\":\"array\",\"shape\":[3],\"dtype\":\"float32\"}") !=
+    assert(json.find("\"imu\":{\"type\":\"tensor\",\"shape\":[3],\"dtype\":\"float32\"}") !=
            std::string::npos);
     const auto parsed = DatasetSpec::parse(json);
     assert(parsed.index == DataType::Fraction);
@@ -133,8 +133,9 @@ void test_main(int, char**) {
             R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"image","shape":[3,0,3]}}})",
             R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"image","shape":[4,5,3],"pixel_format":"unknown"}}})",
             R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"float32","extra":1}}})",
-            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"array","shape":[3]}}})",
-            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"array","shape":[3],"dtype":"object"}}})",
+            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"tensor","shape":[3]}}})",
+            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"tensor","shape":[3],"dtype":"object"}}})",
+            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"array","shape":[3],"dtype":"float32"}}})",
             R"({"version":"2.0.0","index":{"type":"fraction"},"columns":[]})",
             R"({"version":"2.0.0","index":{"type":{"name":"fraction"}},"columns":{}})",
             R"({"version":"2.0.0","index":{"type":"fraction"},"columns":[{"name":"x","type":{"name":"object"}}]})",

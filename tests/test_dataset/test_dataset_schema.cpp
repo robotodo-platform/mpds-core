@@ -1,5 +1,7 @@
 #include "../support/dataset_test_support.hpp"
 #include "mpds/container/mp4.hpp"
+#include "mpds/dataset/codec_registry.hpp"
+#include "mpds/errors.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -20,7 +22,7 @@ template <class F> void rejects(F&& fn) {
     assert(rejected);
 }
 
-void check_pixel(const mpds::DatasetValue& image, std::uint8_t expected) {
+void check_pixel(const mpds::Value& image, std::uint8_t expected) {
     assert(std::abs(int(pixel(image)) - int(expected)) <= 3);
 }
 } // namespace
@@ -62,6 +64,31 @@ void test_main(int, char**) {
         check_pixel(reader->read(Timestamp(2, 25)).get().at("second"), 112);
         assert(reader->read(Timestamp(1, 25)).get().count("second") == 0);
         reader->close().get();
+    }
+    {
+        // A deliberately incompatible logical default must not override the
+        // actual video codec recorded in the MP4 sample description.
+        auto registry = std::make_shared<DatasetCodecRegistry>();
+        registry->register_default_decoder(CodecCategory::Image, "json");
+        OpenOptions automatic;
+        automatic.codec_registry = registry;
+        auto reader = Dataset::open(file, std::move(automatic)).get();
+        check_pixel(reader->read(Timestamp(0, 25)).get().at("first"), 16);
+        reader->close().get();
+
+        // An explicit data decoder cannot be used to decode stored video.
+        OpenOptions incompatible;
+        incompatible.codec_registry = registry;
+        incompatible.column_options["first"].decoder = "json";
+        auto rejected_reader = Dataset::open(file, std::move(incompatible)).get();
+        bool rejected = false;
+        try {
+            rejected_reader->read(Timestamp(0, 25)).get();
+        } catch (const UnsupportedError&) {
+            rejected = true;
+        }
+        assert(rejected);
+        rejected_reader->close().get();
     }
     {
         auto one = std::make_shared<utils::MemoryFile>();
@@ -180,7 +207,7 @@ void test_main(int, char**) {
     rejects([&] {
         Dataset::create(
             std::make_shared<utils::MemoryFile>(),
-            {.spec = DatasetSpec{.columns = {{"array", TensorSpec{.shape = {3},
+            {.spec = DatasetSpec{.columns = {{"tensor", TensorSpec{.shape = {3},
                                                                  .dtype = DataType::Float32}}}}})
             .get();
     });

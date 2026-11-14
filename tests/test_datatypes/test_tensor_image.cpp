@@ -34,6 +34,7 @@ void test_main(int, char**) {
     assert(view.strides[0] == 8 && view.strides[1] == 3 && view.strides[2] == 1);
     assert(view.data == pixels.data());
     assert(view.byte_offset == 0);
+    assert(padded.to_cpu().view().data == view.data); // CPU view is zero-copy.
 
     const auto image = TensorImage(padded, PixelFormat::RGB24);
     assert(image.width() == 2 && image.height() == 2);
@@ -105,6 +106,7 @@ void test_main(int, char**) {
     assert(gpu_export->dl_tensor.device.device_type == kDLCUDA);
     gpu_export->deleter(gpu_export);
     rejects([&] { (void)cuda.bytes(); });
+    rejects([&] { (void)gpu.to_cpu(); }); // Fake pointer is not a CUDA allocation.
     auto gpu_image = TensorImage(gpu, PixelFormat::GRAY8);
     auto gpu_roundtrip = gpu_image.tensor();
     assert(gpu_roundtrip.view().device.device_type == kDLCUDA);

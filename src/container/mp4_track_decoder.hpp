@@ -23,13 +23,13 @@ namespace mpds::container {
 class MP4TrackDecoder final {
   public:
     MP4TrackDecoder(MP4Container& container, TrackIndex track_index,
-                    std::function<codecs::Decoder()> make_decoder);
+                    std::function<codecs::Decoder(const codecs::CodecConfig&)> make_decoder);
     ~MP4TrackDecoder();
 
     MP4TrackDecoder(const MP4TrackDecoder&) = delete;
     MP4TrackDecoder& operator=(const MP4TrackDecoder&) = delete;
 
-    utils::Task<std::optional<DatasetValue>> read(utils::Fraction timestamp,
+    utils::Task<std::optional<Value>> read(utils::Fraction timestamp,
                                                   MP4Container::SearchMode mode);
     utils::Task<void> close();
 
@@ -52,9 +52,10 @@ class MP4TrackDecoder final {
 
     MP4Container& container_;
     TrackIndex track_index_;
-    std::function<codecs::Decoder()> make_decoder_;
+    std::function<codecs::Decoder(const codecs::CodecConfig&)> make_decoder_;
     const MP4Container::TrackKind kind_;
     std::unique_ptr<codecs::DataDecoder> data_decoder_;
+    std::string data_codec_id_;
 
     mutable std::mutex mutex_;
     std::mutex data_mutex_;

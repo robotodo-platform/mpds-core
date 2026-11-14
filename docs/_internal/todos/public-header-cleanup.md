@@ -13,14 +13,13 @@ No `include/mpds/detail/`, forwarding headers, or one-header-per-source scaffold
   `DataType` live in `tensor.hpp`. `DType` and `DatasetSpec` live in
   `dataset.hpp`, with `DatasetSpec` implemented in `src/dataset.cpp`.
   There is no standalone `spec.hpp`, `src/spec.cpp`, or `ArraySpec` alias.
-  Its dedicated test is `tests/test_dataset/test_datasetspec.cpp`.
+  Its dedicated test is `tests/test_dataset/test_spec.cpp`.
 - `DatasetSpec::columns` uses `std::map<std::string, DType>` for named columns.
   No column-order API contract or explicit uniqueness validation is imposed.
   Track identity is based on column titles; the V2 metadata shape is unchanged.
 - `CreateOptions` and `OpenOptions` use `column_options` for per-column
   encoder/decoder settings, distinct from the schema's `columns`.
-- `TensorSpec` keeps the existing V2 serialized `"type": "array"` representation;
-  this C++ rename does not change persisted MPDS metadata.
+- `TensorSpec` uses the V2 serialized `"type": "tensor"` representation.
 - `datatypes/buffer.hpp` is the shared storage primitive used by tensor/image
   and packet code, not a fourth logical column datatype.
 - `include/mpds/codecs/` exposes exactly `common.hpp`, `av_gstreamer.hpp`,

@@ -34,8 +34,8 @@ void test_main(int, char**) {
             },
     };
     assert(!packet_only.config && packet_only.packet->data == mpds::Bytes{0x11});
-    mpds::DataValue scalar = mpds::Scalar{3.5};
-    mpds::DataValue object = mpds::Object::object();
+    mpds::Value scalar = mpds::Scalar{3.5};
+    mpds::Value object = mpds::Object{mpds::Object::object()};
     assert(std::holds_alternative<mpds::Scalar>(scalar));
     assert(std::holds_alternative<mpds::Object>(object));
 

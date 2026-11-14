@@ -1,8 +1,9 @@
 #pragma once
 
 #include "mpds/datatypes/image.hpp"
-#include "mpds/datatypes/object.hpp"
+#include "mpds/datatypes/value.hpp"
 #include "mpds/datatypes/tensor.hpp"
+#include "mpds/dataset/spec.hpp"
 #include "mpds/device.hpp"
 #include "mpds/utils/fraction.hpp"
 #include "mpds/utils/io.hpp"
@@ -37,27 +38,16 @@ class AsyncEvent;
 
 namespace mpds {
 
-using DType = std::variant<DataType, TensorSpec, ImageSpec>;
-
-// Column descriptions are keyed by name. Container details and runtime
-// codec configuration do not belong in the Dataset schema.
-struct DatasetSpec {
-    DataType index = DataType::Fraction;
-    std::map<std::string, DType> columns;
-
-    void validate() const;
-    std::string serialize() const;
-    static DatasetSpec parse(std::string_view json);
-};
+class DatasetCodecRegistry;
 
 using Timestamp = utils::Fraction;
-using Row = std::unordered_map<std::string, DatasetValue>;
+using Row = std::unordered_map<std::string, Value>;
 
 // One stored sample from one Dataset column.
 struct DatasetSample {
     Timestamp timestamp;
     std::string column;
-    DatasetValue value;
+    Value value;
 };
 
 // Exact requires a sample at the requested timestamp. Previous selects the
@@ -77,6 +67,7 @@ struct ColumnCreateOptions {
 struct CreateOptions {
     DatasetSpec spec;
     std::map<std::string, ColumnCreateOptions> column_options;
+    std::shared_ptr<const DatasetCodecRegistry> codec_registry;
 };
 
 struct ColumnOpenOptions {
@@ -88,6 +79,7 @@ struct ColumnOpenOptions {
 
 struct OpenOptions {
     std::map<std::string, ColumnOpenOptions> column_options;
+    std::shared_ptr<const DatasetCodecRegistry> codec_registry;
 };
 
 class Dataset {
@@ -147,7 +139,8 @@ class Dataset {
     utils::Task<void> close();
 
   private:
-    void initialize(DatasetSpec spec, const std::map<std::string, ColumnCreateOptions>& options);
+    void initialize(DatasetSpec spec, const std::map<std::string, ColumnCreateOptions>& options,
+                    const DatasetCodecRegistry& registry);
     void set_schema(DatasetSpec spec);
     Dataset();
     utils::Task<Row> read_row(Timestamp timestamp, std::optional<std::vector<std::string>> columns,

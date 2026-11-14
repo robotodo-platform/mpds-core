@@ -90,7 +90,7 @@ and `nv12`; pre-rename strings are intentionally unsupported. Dataset
 specs use logical shape (RGB HWC, others HW). `ImageSpec` is declared in
 `datatypes/image.hpp`, `TensorSpec` (formerly `ArraySpec`) and `DataType`
 in `datatypes/tensor.hpp`, and `DatasetSpec` / `DType` in `dataset.hpp`.
-The V2 `"array"` wire type is unchanged.
+The V2 tensor wire type is `"tensor"`.
 GStreamer retains `GstSample` natively; a compatible native source and encoder
 input can share the same `GstMemory` through a shallow `GstBuffer` header copy.
 GStreamer uses one input mechanism for both directions: `gst_pad_push()`

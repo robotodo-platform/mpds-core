@@ -19,7 +19,7 @@ void test_main(int, char**) {
     annotation["tags"] = Object::array({"road", "vehicle"});
     const utils::Fraction timestamp{1, 25};
     encoder.encode({
-        .value = DataValue{annotation},
+        .value = Value{annotation},
         .timestamp = timestamp,
     });
     encoder.flush().get();
@@ -54,7 +54,7 @@ void test_main(int, char**) {
                               });
         // A second packet can reuse the description without duplicating stsd.
         encoder.encode({
-            .value = DataValue{annotation},
+            .value = Value{annotation},
             .timestamp = utils::Fraction{2, 25},
         });
         auto second = encoder.try_receive();
@@ -94,7 +94,7 @@ void test_main(int, char**) {
     bool rejected = false;
     try {
         encoder.encode({
-            .value = DataValue{Scalar{std::string{"not an object"}}},
+            .value = Value{Scalar{std::string{"not an object"}}},
             .timestamp = timestamp,
         });
     } catch (const std::invalid_argument&) {

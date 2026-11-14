@@ -26,7 +26,7 @@ inline std::uint8_t pixel(const std::shared_ptr<const Image>& image) {
     return image_bytes(image).front();
 }
 
-inline std::uint8_t pixel(const DatasetValue& value) {
+inline std::uint8_t pixel(const Value& value) {
     return pixel(std::get<std::shared_ptr<const Image>>(value));
 }
 

@@ -28,8 +28,8 @@ class MP4TrackEncoder final {
     MP4TrackEncoder& operator=(const MP4TrackEncoder&) = delete;
 
     void validate_timestamp(utils::Fraction timestamp) const;
-    utils::Task<void> configure(const DatasetValue& value);
-    utils::Task<void> write(utils::Fraction timestamp, DatasetValue value);
+    utils::Task<void> configure(const Value& value);
+    utils::Task<void> write(utils::Fraction timestamp, Value value);
     utils::Task<void> flush();
     bool configured() const;
     utils::Task<void> close();
@@ -43,7 +43,7 @@ class MP4TrackEncoder final {
     void finish_operation();
     void validate_timestamp_locked(utils::Fraction timestamp) const;
     void validate_timestamp_value_locked(utils::Fraction timestamp) const;
-    void configure_locked(const DatasetValue& value);
+    void configure_locked(const Value& value);
     void write_outputs_locked();
     void finish_flush(bool failed);
 

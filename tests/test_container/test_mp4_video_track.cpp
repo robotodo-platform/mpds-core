@@ -50,12 +50,13 @@ void verify_data_track_decoder(const utils::Schedule& schedule) {
         std::size_t factory_calls = 0;
         MP4TrackDecoder reader(
             storage, *track,
-            [&factory_calls] {
+            [&factory_calls](const codecs::CodecConfig& config) {
+                assert(std::holds_alternative<codecs::DataConfig>(config));
                 ++factory_calls;
                 return codecs::Decoder{std::make_unique<codecs::JsonDecoder>()};
             });
-        // The one decoder created during construction is retained and reused.
-        assert(factory_calls == 1);
+        // The decoder is selected from the stored format on first read and reused.
+        assert(factory_calls == 0);
         auto first_read = reader.read(utils::Fraction(0, 25), MP4Container::SearchMode::Exact);
         auto second_read = reader.read(utils::Fraction(1, 25), MP4Container::SearchMode::Exact);
         std::barrier read_start(2);
@@ -85,9 +86,10 @@ void verify_data_track_decoder(const utils::Schedule& schedule) {
         try {
             MP4TrackDecoder reader(
                 storage, *track,
-                [schedule] {
+                [schedule](const codecs::CodecConfig&) {
                     return codecs::Decoder{make_gstreamer_decoder({}, {}, schedule)};
                 });
+            reader.read(utils::Fraction(0, 25), MP4Container::SearchMode::Exact).get();
         } catch (const std::invalid_argument&) {
             rejected = true;
         }
@@ -171,7 +173,10 @@ void test_main(int, char**) {
         try {
             MP4TrackDecoder mismatch(
                 storage, *track,
-                [] { return codecs::Decoder{std::make_unique<codecs::JsonDecoder>()}; });
+                [](const codecs::CodecConfig&) {
+                    return codecs::Decoder{std::make_unique<codecs::JsonDecoder>()};
+                });
+            mismatch.read(utils::Fraction(0, 25), MP4Container::SearchMode::Exact).get();
         } catch (const std::invalid_argument&) {
             rejected = true;
         }
@@ -179,7 +184,8 @@ void test_main(int, char**) {
 
         MP4TrackDecoder reader(
             storage, *track,
-            [schedule] {
+            [schedule](const codecs::CodecConfig& config) {
+                assert(std::holds_alternative<codecs::VideoConfig>(config));
                 auto decoder = make_gstreamer_decoder({}, {}, schedule);
                 decoder->set_output_pixel_format(PixelFormat::L);
                 return codecs::Decoder{std::move(decoder)};
@@ -187,13 +193,13 @@ void test_main(int, char**) {
 
         // Cancel a read at whichever async boundary the backend reaches. The
         // context must be reusable (or safely discarded) by subsequent reads.
-        auto cancelled = std::make_unique<utils::Task<std::optional<DatasetValue>>>(
+        auto cancelled = std::make_unique<utils::Task<std::optional<Value>>>(
             reader.read(utils::Fraction(5, 25), MP4Container::SearchMode::Exact));
         cancelled->start();
         cancelled.reset();
 
         constexpr std::array<std::size_t, 8> targets{31, 0, 19, 7, 25, 3, 14, 10};
-        std::vector<utils::Task<std::optional<DatasetValue>>> reads;
+        std::vector<utils::Task<std::optional<Value>>> reads;
         reads.reserve(targets.size());
         for (const auto index : targets)
             reads.emplace_back(

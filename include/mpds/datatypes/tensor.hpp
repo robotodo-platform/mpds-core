@@ -45,6 +45,7 @@ class Tensor {
     static Tensor from_dlpack(DLManagedTensorVersioned* handle,
                               std::optional<CudaStream> stream = {}); // Adopts ownership.
     DLManagedTensorVersioned* to_dlpack() const; // Caller owns exported handle.
+    Tensor to_cpu() const; // Zero-copy on CPU; copies and synchronizes CUDA storage.
 
     const DLTensor& view() const noexcept {
         return managed_->dl_tensor;

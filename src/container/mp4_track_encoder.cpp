@@ -78,7 +78,7 @@ void MP4TrackEncoder::validate_timestamp(utils::Fraction timestamp) const {
     this->validate_timestamp_locked(timestamp);
 }
 
-void MP4TrackEncoder::configure_locked(const DatasetValue& value) {
+void MP4TrackEncoder::configure_locked(const Value& value) {
     if (this->closed_ || this->failed_)
         throw std::logic_error("track encoder is not configurable");
     if (auto* encoder = std::get_if<std::unique_ptr<VideoEncoder>>(&this->encoder_)) {
@@ -91,12 +91,10 @@ void MP4TrackEncoder::configure_locked(const DatasetValue& value) {
                 .height = (*image)->height(),
                 .input_pixel_format = (*image)->pixel_format(),
             });
-    } else if (!std::holds_alternative<Object>(value)) {
-        throw std::invalid_argument("data track requires a structured value");
     }
 }
 
-utils::Task<void> MP4TrackEncoder::configure(const DatasetValue& value) {
+utils::Task<void> MP4TrackEncoder::configure(const Value& value) {
     this->begin_operation();
     utils::ScopeExit operation([this] { this->finish_operation(); });
     std::lock_guard lock(this->mutex_);
@@ -126,7 +124,7 @@ void MP4TrackEncoder::write_outputs_locked() {
         this->encoder_);
 }
 
-utils::Task<void> MP4TrackEncoder::write(utils::Fraction timestamp, DatasetValue value) {
+utils::Task<void> MP4TrackEncoder::write(utils::Fraction timestamp, Value value) {
     this->begin_operation();
     utils::ScopeExit operation([this] { this->finish_operation(); });
     std::lock_guard lock(this->mutex_);
@@ -144,7 +142,7 @@ utils::Task<void> MP4TrackEncoder::write(utils::Fraction timestamp, DatasetValue
                     });
                 } else {
                     encoder->encode({
-                        .value = DataValue{std::move(std::get<Object>(value))},
+                        .value = std::move(value),
                         .timestamp = timestamp,
                         .duration = std::nullopt,
                     });
