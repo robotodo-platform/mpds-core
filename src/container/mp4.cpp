@@ -782,8 +782,8 @@ codecs::EncodedSample MP4Container::read(TrackIndex track_index, std::size_t sam
     auto stored = read_sample(track_index, sample_index);
     const auto index = stored.description_index;
     const auto& descriptions = descriptions_[track_index];
-    if (!index || index > descriptions.size() || !descriptions[index - 1])
-        throw std::invalid_argument("unsupported MP4 sample description");
+    if (!index || index > descriptions.size())
+        throw std::invalid_argument("invalid MP4 sample description index");
 
     // Always provide the new decoder config at a stsd transition, even when
     // the caller requests packet-only reads.

@@ -1,4 +1,5 @@
 #include "mpds/container/mp4.hpp"
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <fstream>
@@ -98,6 +99,62 @@ void test_main(int, char**) {
     const codecs::CodecConfig first = data_config("urn:example:array:v1", {0, 1, 255});
     const codecs::CodecConfig second = data_config("urn:example:array:v2", {3, 4, 5});
 
+    // PyAV's bin_data stream produces a gpmd sample entry. GPAC can read its
+    // packets even though gpmd does not provide a recognized codec config.
+    {
+        std::ifstream fixture(std::string(MPDS_FIXTURE_DIR) + "/gpmd.mp4", std::ios::binary);
+        assert(fixture.good());
+        auto input = std::make_shared<utils::MemoryFile>();
+        input->write_at(0, Bytes(std::istreambuf_iterator<char>{fixture}, {}));
+        MP4Container unknown(input);
+        assert(unknown.tracks().size() == 1);
+        assert(unknown.tracks()[0].kind == TrackKind::Data);
+        assert(unknown.count_samples(0) == 3);
+        for (std::size_t i = 0; i < 3; ++i) {
+            const auto stored = unknown.read(0, i);
+            const auto value = std::string("{\"x\":") + std::to_string(i + 1) + "}";
+            assert(!stored.config);
+            assert(stored.packet);
+            assert(stored.packet->data == Bytes(value.begin(), value.end()));
+            assert(stored.packet->timestamp == ticks(static_cast<std::int64_t>(i * 10)));
+            assert(!unknown.read(0, i, false).config);
+        }
+        auto fork = unknown.fork_reader();
+        assert(fork->read(0, 1).packet->data == unknown.read(0, 1).packet->data);
+        assert(!fork->read(0, 1).config);
+    }
+
+    // An unknown description can coexist with a recognized one. The original
+    // stsd indices and configuration transitions must remain intact.
+    {
+        auto mixed = std::make_shared<utils::MemoryFile>();
+        {
+            MP4Container writer(mixed, MP4Container::Mode::Write);
+            const auto track = add_data_track(writer, 1000, "mixed");
+            writer.write(track, {.config = first, .packet = packet(0, {0x11})});
+            writer.write(track, {.config = second, .packet = packet(10, {0x22})});
+            writer.write(track, {.config = first, .packet = packet(20, {0x33})});
+            writer.finalize();
+        }
+        Bytes bytes(mixed->size());
+        assert(mixed->read_at(0, bytes) == bytes.size());
+        constexpr std::array<std::uint8_t, 4> urim{'u', 'r', 'i', 'm'};
+        constexpr std::array<std::uint8_t, 4> gpmd{'g', 'p', 'm', 'd'};
+        const auto entry = std::search(bytes.begin(), bytes.end(), urim.begin(), urim.end());
+        assert(entry != bytes.end());
+        mixed->write_at(static_cast<std::size_t>(entry - bytes.begin()), gpmd);
+
+        MP4Container reader(mixed);
+        assert(!reader.read(0, 0).config);
+        assert(reader.read(0, 0).packet->data == (Bytes{0x11}));
+        assert(reader.read(0, 1).config == second);
+        assert(reader.read(0, 1).packet->data == (Bytes{0x22}));
+        assert(!reader.read(0, 2).config);
+        assert(reader.read(0, 2).packet->data == (Bytes{0x33}));
+        assert(reader.read(0, 1, false).config == second); // stsd transition
+        assert(!reader.read(0, 2, false).config);          // unknown transition
+    }
+
     // A configuration-only write installs an MP4 description, without a
     // packet. Midstream changes and revisiting old configurations are ordered.
     auto file = std::make_shared<utils::MemoryFile>();
@@ -157,6 +214,20 @@ void test_main(int, char**) {
     assert(reader.find_sample_index(0, ticks(10), MP4Container::SearchMode::Exact) == 2);
     assert(reader.find_sample_index(0, ticks(15), MP4Container::SearchMode::Before) == 2);
     assert(reader.find_sample_index(0, ticks(15), MP4Container::SearchMode::After) == 1);
+
+    // A malformed recognized sample description is still an error, rather
+    // than being treated like an unsupported (but readable) format.
+    {
+        Bytes bytes(file->size());
+        assert(file->read_at(0, bytes) == bytes.size());
+        const std::string uri = "urn:example:array:v1";
+        const auto match = std::search(bytes.begin(), bytes.end(), uri.begin(), uri.end());
+        assert(match != bytes.end());
+        *match = ':'; // A codec URI may not start with a scheme separator.
+        auto malformed = std::make_shared<utils::MemoryFile>();
+        malformed->write_at(0, bytes);
+        rejects([&] { MP4Container invalid(malformed); });
+    }
 
     // Forked readers preserve independent sample cursors, decoder configs,
     // timestamp indexes, and the same sample identity across reordered PTS.
