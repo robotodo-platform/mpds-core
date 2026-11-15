@@ -198,17 +198,11 @@ void test_main(int, char**) {
         assert(container.tracks()[0].timescale == 30000);
     }
 
-    // Schema serialization remains general; Dataset I/O deliberately accepts video only.
+    // Scalar and bytes columns still have no registered default encoder.
+    // Tensor columns now use the built-in arraycodec default.
     rejects([&] {
         Dataset::create(std::make_shared<utils::MemoryFile>(),
                         {.spec = DatasetSpec{.columns = {{"scalar", DataType::Float32}}}})
-            .get();
-    });
-    rejects([&] {
-        Dataset::create(
-            std::make_shared<utils::MemoryFile>(),
-            {.spec = DatasetSpec{.columns = {{"tensor", TensorSpec{.shape = {3},
-                                                                 .dtype = DataType::Float32}}}}})
             .get();
     });
     rejects([&] {
@@ -248,7 +242,7 @@ void test_main(int, char**) {
                 R"({"version":"1.1.0","features":{"legacy":{"type":"application/octet-stream","index":0,"time_base":"1/1000"}}})");
             writer.finalize();
         }
-        // V1 files are not auto-detected or migrated by the V2 Dataset path.
+        // A legacy column with an unrecognized media type is unsupported.
         rejects([&] { Dataset::open(legacy).get(); });
     }
 }

@@ -596,11 +596,12 @@ MP4Container::MP4Container(std::shared_ptr<utils::FileIO> file, Mode mode,
                                          &second_media, &second_mode) == GF_OK &&
                         first_mode == GF_ISOM_EDIT_EMPTY && first_time == 0 &&
                         second_mode == GF_ISOM_EDIT_NORMAL && second_time == delay &&
-                        second_media == 0 && movie_timescale_ != 0 &&
+                        second_media <= INT64_MAX && movie_timescale_ != 0 &&
                         (static_cast<__int128>(delay) * t.timescale) % movie_timescale_ == 0) {
                         const auto offset =
-                            static_cast<__int128>(delay) * t.timescale / movie_timescale_;
-                        if (offset <= INT64_MAX)
+                            static_cast<__int128>(delay) * t.timescale / movie_timescale_ -
+                            static_cast<__int128>(second_media);
+                        if (offset >= INT64_MIN && offset <= INT64_MAX)
                             origin = static_cast<Timestamp>(offset);
                     }
                 }

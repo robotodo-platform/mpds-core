@@ -1,4 +1,5 @@
 #include "mpds/dataset/codec_registry.hpp"
+#include "mpds/codecs/data_arraycodec.hpp"
 #include "mpds/codecs/data_json.hpp"
 #include "mpds/dataset.hpp"
 #include "mpds/errors.hpp"
@@ -83,6 +84,26 @@ void insert_registration(std::map<std::string, Registration>& entries, std::stri
 } // namespace
 
 DatasetCodecRegistry::DatasetCodecRegistry(bool register_json) {
+    this->register_encoder("arraycodec", DataEncoderRegistration{
+        .codecs = {"urn:mpds:arraycodec"},
+        .factory = [](std::string_view, const ColumnCreateOptions& options) {
+            if (!options.encoder_options.empty() || options.device)
+                throw std::invalid_argument(
+                    "arraycodec encoder does not support options or device selection");
+            return std::make_unique<codecs::ArrayCodecEncoder>();
+        },
+    });
+    this->register_decoder("arraycodec", DataDecoderRegistration{
+        .codecs = {"urn:mpds:arraycodec"},
+        .factory = [](std::string_view, const ColumnOpenOptions& options) {
+            if (!options.decoder_options.empty() || options.device)
+                throw std::invalid_argument(
+                    "arraycodec decoder does not support options or device selection");
+            return std::make_unique<codecs::ArrayCodecDecoder>();
+        },
+    });
+    this->register_default_encoder(CodecCategory::Tensor, "arraycodec");
+    this->register_default_decoder(CodecCategory::Tensor, "arraycodec");
     if (register_json) {
         this->register_encoder("json", DataEncoderRegistration{
             .codecs = {"urn:ietf:rfc:8259"},

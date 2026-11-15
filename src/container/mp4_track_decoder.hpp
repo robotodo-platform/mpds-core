@@ -23,7 +23,8 @@ namespace mpds::container {
 class MP4TrackDecoder final {
   public:
     MP4TrackDecoder(MP4Container& container, TrackIndex track_index,
-                    std::function<codecs::Decoder(const codecs::CodecConfig&)> make_decoder);
+                    std::function<codecs::Decoder(const codecs::CodecConfig&)> make_decoder,
+                    std::optional<codecs::CodecConfig> config_override = {});
     ~MP4TrackDecoder();
 
     MP4TrackDecoder(const MP4TrackDecoder&) = delete;
@@ -49,10 +50,12 @@ class MP4TrackDecoder final {
     void release_context(Context* context);
     void finish_read();
     static void clear_progress(Context& context);
+    codecs::EncodedSample read_sample(std::size_t sample_index, bool include_configuration);
 
     MP4Container& container_;
     TrackIndex track_index_;
     std::function<codecs::Decoder(const codecs::CodecConfig&)> make_decoder_;
+    std::optional<codecs::CodecConfig> config_override_;
     const MP4Container::TrackKind kind_;
     std::unique_ptr<codecs::DataDecoder> data_decoder_;
     std::string data_codec_id_;

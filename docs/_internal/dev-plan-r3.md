@@ -635,11 +635,12 @@ being written is not.
 
 ### M5 — P0 Nonvideo format parity with current mpds-python
 
-**Partially implemented: JSON Object columns are supported end-to-end.**
-Prioritize the tensor/NumPy and ArrayCodec round-trips provided by the current
-Python handlers, then remaining scalar/array representations needed by real
-Python Dataset workflows. Use the existing V2 Dataset path; do not revive V1,
-add another storage engine, or introduce a generic codec registry.
+**Partially implemented:** JSON Object and native ArrayCodec tensor columns
+are supported end-to-end. The native ArrayCodec MessagePack payload matches
+the original Python handler; a six-track random-noise V1 fixture generated
+through `mpds-python` main now passes C++ and Python readback tests. The
+ArrayCodec URI is still provisional. Continue work on remaining scalar/array
+representations and Python API parity without adding another storage engine.
 
 **9 November 2026 MP4 foundation:** The container now has one `add_track`
 contract (`TrackInfo{title, kind, timescale}`) and one codec-facing read/write
@@ -647,7 +648,8 @@ contract (`EncodedSample{CodecConfig?, Packet?}`). MP4 sample-description
 indices, selection, and GPAC's `stsc` mapping remain internal. Video RFC 6381
 configuration is persisted in the appropriate MP4 codec boxes; data codecs
 use `urim` with optional binary `uriI`. JSON selects
-`urn:ietf:rfc:8259`; future array codec identifiers remain undecided.
+`urn:ietf:rfc:8259`; the current native ArrayCodec URI is provisional
+([identifier TODO](todos/arraycodec-uri.md)).
 Multiple configurations per track, independent forked reads, timed samples,
 and known video-format remuxing remain supported.
 
@@ -670,6 +672,12 @@ depends on the pinned dependency fix documented in the interleaving TODO.
   encoder/decoder and MP4 lifecycle as video. Cover JSON-only and mixed
   video/data round-trips, sparse/exact/previous reads, batch/range reads, and
   schema/value validation in the native Dataset tests.
+- [x] Implement native `ArrayCodecEncoder`/`ArrayCodecDecoder` and register
+  `arraycodec` as the tensor default. Verify Python MessagePack byte
+  compatibility, native Dataset round-trips, and actual main-branch V1
+  `.mpds.mp4` storage with sparse interleaved tensors, JSON, and B-frame
+  H.264 video. Final codec URI is tracked separately in
+  [the TODO](todos/arraycodec-uri.md).
 - [x] Use `DataConfig{codec_uri, codec_privdata}` for binary data codec
   output. Persist its URI and arbitrary initialization data through `urim` /
   optional `uriI`. JSON uses `urn:ietf:rfc:8259` with no initialization data.

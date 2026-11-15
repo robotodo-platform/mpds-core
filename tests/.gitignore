@@ -8,3 +8,5 @@
 !/fixtures/*.sh
 !/fixtures/*.mp4
 !/fixtures/*.msgpack
+!/fixtures/*.py
+!/fixtures/*.json

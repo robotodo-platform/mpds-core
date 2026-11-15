@@ -1,6 +1,7 @@
 #include "mpds/dataset.hpp"
 #include "container/mp4_track_decoder.hpp"
 #include "container/mp4_track_encoder.hpp"
+#include "dataset/resolve.hpp"
 #include "mpds/dataset/codec_registry.hpp"
 #include "mpds/container/mp4.hpp"
 #include "utils/async_event.hpp"
@@ -183,16 +184,28 @@ utils::Task<std::unique_ptr<Dataset>> Dataset::open(std::shared_ptr<utils::FileI
     auto raw = dataset->storage_->metadata("mpds_metadata");
     if (!raw)
         throw std::invalid_argument("file is not an MPDS dataset");
-    const auto spec = DatasetSpec::parse(*raw);
+    dataset_detail::ResolvedDataset resolved;
+    if (auto legacy = dataset_detail::resolve_legacy(*raw, *dataset->storage_)) {
+        resolved = std::move(*legacy);
+    } else {
+        resolved.spec = DatasetSpec::parse(*raw);
+        for (const auto& [name, dtype] : resolved.spec.columns) {
+            const auto index = dataset->storage_->find_track_by_title(name);
+            if (!index)
+                throw std::invalid_argument("MPDS column track missing: " + name);
+            resolved.columns.emplace(name, dataset_detail::ResolvedColumn{
+                                               .track = *index,
+                                               .config_override = std::nullopt,
+                                           });
+        }
+    }
     for (const auto& [name, setting] : options.column_options)
-        if (!spec.columns.contains(name))
+        if (!resolved.spec.columns.contains(name))
             throw std::invalid_argument("unknown MPDS column option: " + name);
-    dataset->set_schema(std::move(spec));
+    dataset->set_schema(std::move(resolved.spec));
     const auto registry = options.codec_registry ? options.codec_registry : DatasetCodecRegistry::defaults();
     for (const auto& [name, dtype] : dataset->spec_.columns) {
-        const auto index = dataset->storage_->find_track_by_title(name);
-        if (!index)
-            throw std::invalid_argument("MPDS column track missing: " + name);
+        const auto& binding = resolved.columns.at(name);
         const auto found = options.column_options.find(name);
         ColumnOpenOptions setting{};
         if (found != options.column_options.end()) {
@@ -212,7 +225,8 @@ utils::Task<std::unique_ptr<Dataset>> Dataset::open(std::shared_ptr<utils::FileI
             };
         dataset->readers_.emplace(
             name, std::make_unique<container::MP4TrackDecoder>(
-                      *dataset->storage_, *index, std::move(make_decoder)));
+                      *dataset->storage_, binding.track, std::move(make_decoder),
+                      binding.config_override));
     }
     co_return dataset;
 }

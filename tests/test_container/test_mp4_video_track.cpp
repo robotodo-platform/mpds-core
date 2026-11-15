@@ -3,6 +3,7 @@
 #include "../support/dataset_test_support.hpp"
 #include "mpds/codecs/data_json.hpp"
 #include "mpds/codecs/av_gstreamer.hpp"
+#include "mpds/errors.hpp"
 
 #include <array>
 #include <atomic>
@@ -95,6 +96,85 @@ void verify_data_track_decoder(const utils::Schedule& schedule) {
         }
         assert(rejected);
     }
+}
+
+void verify_config_override() {
+    // gpmd has no recognized MP4 codec description, so a caller-supplied
+    // configuration is required to decode it.
+    MP4Container legacy(std::make_shared<utils::DiskFile>(
+        std::string(MPDS_FIXTURE_DIR) + "/legacy.mpds.mp4"));
+    assert(legacy.tracks()[1].kind == TrackKind::Data);
+    const auto json_config = codecs::CodecConfig{
+        codecs::DataConfig{.codec_uri = "urn:ietf:rfc:8259"}};
+    auto json_decoder = [](const codecs::CodecConfig&) {
+        return codecs::Decoder{std::make_unique<codecs::JsonDecoder>()};
+    };
+    {
+        MP4TrackDecoder no_override(legacy, 1, json_decoder);
+        bool unsupported = false;
+        try {
+            (void)no_override.read(utils::Fraction(0, 1), MP4Container::SearchMode::Exact).get();
+        } catch (const UnsupportedError&) {
+            unsupported = true;
+        }
+        assert(unsupported);
+        no_override.close().get();
+    }
+    {
+        MP4TrackDecoder override(legacy, 1, json_decoder, json_config);
+        const auto value =
+            override.read(utils::Fraction(0, 1), MP4Container::SearchMode::Exact).get();
+        assert(value && std::get<Object>(*value) == Object::parse(R"({"label":"first"})"));
+        override.close().get();
+    }
+    {
+        bool rejected = false;
+        try {
+            MP4TrackDecoder wrong_kind(legacy, 1, json_decoder,
+                codecs::CodecConfig{codecs::VideoConfig{.codec_id = "avc1"}});
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        assert(rejected);
+    }
+
+    // Override supersedes a known urim format and remains effective across
+    // MP4 sample-description transitions.
+    auto file = std::make_shared<utils::MemoryFile>();
+    {
+        MP4Container writer(file, MP4Container::Mode::Write);
+        const auto track = writer.add_track(
+            {.title = "json", .kind = TrackKind::Data, .timescale = 25});
+        for (int i = 0; i < 2; ++i) {
+            const auto text = std::string("{\"value\":") + std::to_string(i) + "}";
+            writer.write(track, {
+                .config = codecs::DataConfig{.codec_uri =
+                    i ? "urn:example:wrong-second" : "urn:example:wrong-first"},
+                .packet = Packet{.data = Bytes(text.begin(), text.end()),
+                                 .timestamp = utils::Fraction(i, 25)},
+            });
+        }
+        writer.finalize();
+    }
+    MP4Container storage(file);
+    std::size_t factory_calls = 0;
+    MP4TrackDecoder reader(
+        storage, 0,
+        [&](const codecs::CodecConfig& config) {
+            assert(config == json_config);
+            ++factory_calls;
+            return codecs::Decoder{std::make_unique<codecs::JsonDecoder>()};
+        },
+        json_config);
+    for (int i = 0; i < 2; ++i) {
+        const auto value =
+            reader.read(utils::Fraction(i, 25), MP4Container::SearchMode::Exact).get();
+        assert(value && std::get<Object>(*value) ==
+                            Object::parse(std::string("{\"value\":") +
+                                          std::to_string(i) + "}"));
+    }
+    assert(factory_calls == 1);
+    reader.close().get();
 }
 
 } // namespace
@@ -229,4 +309,5 @@ void test_main(int, char**) {
     }
 
     verify_data_track_decoder(schedule);
+    verify_config_override();
 }
