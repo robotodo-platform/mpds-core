@@ -2365,12 +2365,6 @@ std::string default_decoder(std::string_view media, std::optional<Device> device
     throw std::invalid_argument("unsupported GStreamer decoder media: " + std::string(media));
 }
 
-void append_property(std::map<std::string, std::string>& properties, std::string key, int value) {
-    const auto [position, inserted] = properties.emplace(key, std::to_string(value));
-    if (!inserted)
-        throw std::invalid_argument("conflicting GStreamer property: " + key);
-}
-
 std::string select_device_plugin(std::string plugin, std::optional<Device> device) {
     if (!device)
         return plugin;
@@ -2384,8 +2378,11 @@ std::string select_device_plugin(std::string plugin, std::optional<Device> devic
     }
     if (device->type != DeviceType::CUDA)
         throw std::invalid_argument("GStreamer codec does not support this device type");
-    if (backend == NvidiaBackend::V4L2)
+    if (backend == NvidiaBackend::V4L2) {
+        // V4L2 selects NVIDIA hardware, but does not select a GPU by index.
+        // TODO: Warn if a nonzero index was requested; do not reject it.
         return plugin;
+    }
     if (backend != NvidiaBackend::NvCodec)
         throw std::invalid_argument("selected GStreamer codec cannot target the requested CUDA device");
 
@@ -2418,13 +2415,6 @@ std::string select_device_plugin(std::string plugin, std::optional<Device> devic
         return selected;
     }
     throw std::invalid_argument("selected GStreamer codec cannot target the requested CUDA device");
-}
-
-void apply_device(std::map<std::string, std::string>& properties, std::string_view plugin,
-                  std::optional<Device> device) {
-    if (device && device->type == DeviceType::CUDA &&
-        nvidia_backend(plugin) == NvidiaBackend::V4L2)
-        append_property(properties, "gpu-id", device->index);
 }
 
 #ifdef MPDS_HAS_GSTREAMER_CUDA
@@ -2475,7 +2465,6 @@ GStreamerPipeline encoder_pipeline(const VideoConfig& config,
         .cuda_context = selected_cuda_context(options, plugin),
     };
     auto properties = options.properties;
-    apply_device(properties, plugin, options.device);
     if (!options.pixel_format.empty() && options.pixel_format != "I420" &&
         options.pixel_format != "NV12")
         throw std::invalid_argument("unsupported GStreamer encoder pixel format");
@@ -2603,11 +2592,11 @@ GStreamerPipeline decoder_pipeline(const VideoConfig& config,
         .cuda_context = selected_cuda_context(options, plugin),
     };
     auto properties = options.properties;
-    apply_device(properties, plugin, options.device);
     const auto backend = nvidia_backend(plugin);
-    const bool cuda_output = options.device && options.device->type == DeviceType::CUDA;
-    if (cuda_output && backend != NvidiaBackend::NvCodec)
-        throw std::invalid_argument("CUDA output requires a CUDA-backed decoder");
+    // Device selects the hardware decoder. Output memory depends on the
+    // implementation: Jetson V4L2 decoders produce NVMM, not CUDA allocations.
+    const bool cuda_output = backend == NvidiaBackend::NvCodec && options.device &&
+                             options.device->type == DeviceType::CUDA;
     if (backend == NvidiaBackend::V4L2) {
         pipeline.elements.push_back(
             GStreamerElement{.factory = plugin, .properties = std::move(properties)});
@@ -2629,7 +2618,7 @@ GStreamerPipeline decoder_pipeline(const VideoConfig& config,
         pipeline.elements.push_back(
             GStreamerElement{.factory = plugin, .properties = std::move(properties)});
         if (cuda_output) {
-            // The selected decoder device is also the output memory domain.
+            // nvcodec can expose decoded frames directly as CUDA memory.
             pipeline.elements.push_back(GStreamerElement{
                 .factory = "cudaconvert",
                 .output_caps =

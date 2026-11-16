@@ -67,11 +67,11 @@ EMSCRIPTEN_KEEPALIVE int mpds_dataset_begin(const std::uint8_t* config, int conf
         }));
         writer->write(video_track, {.config = parameters, .packet = std::nullopt});
         const mpds::DatasetSpec spec{
-            .columns = {
+            .data = mpds::DatasetSpecV2{.columns = {
                 {"video", mpds::ImageSpec{
                               .shape = std::vector<std::size_t>{static_cast<std::size_t>(height),
                                                                 static_cast<std::size_t>(width), 3},
-                              .pixel_format = mpds::PixelFormat::RGB}}}};
+                              .pixel_format = mpds::PixelFormat::RGB}}}}};
         writer->set_metadata("mpds_metadata", spec.serialize());
         return 0;
     } catch (const std::exception& error) {
@@ -123,7 +123,7 @@ EMSCRIPTEN_KEEPALIVE int mpds_dataset_open_poll() {
             return 0;
         reader = pending_open->await_resume();
         pending_open.reset();
-        if (reader->spec().columns.size() != 1)
+        if (reader->spec().v2().columns.size() != 1)
             throw std::runtime_error("MPDS video metadata not round-tripped");
         return 1;
     } catch (const std::exception& error) {

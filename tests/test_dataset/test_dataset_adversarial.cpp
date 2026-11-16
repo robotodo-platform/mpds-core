@@ -1,14 +1,10 @@
 #include "../support/dataset_test_support.hpp"
-#include "mpds/codecs/av_gstreamer.hpp"
-#include "mpds/container/mp4.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <map>
-#include <optional>
 #include <random>
-#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -82,58 +78,6 @@ void check_row(const Row& row, Fraction timestamp, ReadMode mode, const Expected
     require(row.size() == expected_columns, "Dataset returned unexpected columns");
 }
 
-void check_encoded_track(container::MP4Container& mp4, container::TrackIndex track,
-                         const ExpectedFrames& expected, bool expect_reordering,
-                         std::set<Fraction>& independent_sync_points) {
-    require(mp4.count_samples(track) == expected.size(), "MP4 sample count changed");
-    std::vector<Fraction> timestamps;
-    timestamps.reserve(expected.size());
-    for (const auto& [timestamp, value] : expected)
-        timestamps.push_back(timestamp);
-    require(mp4.presentation_times(track) == timestamps, "MP4 PTS changed after close");
-
-    bool reordered = false;
-    bool negative_dts = false;
-    bool open_gop_recovery = false;
-    std::optional<Fraction> last_dts;
-    for (std::size_t i = 0; i < expected.size(); ++i) {
-        const auto sample = mp4.read(track, i, false);
-        require(sample.packet.has_value(), "MP4 sample has no payload");
-        const auto& packet = *sample.packet;
-        require(packet.decode_timestamp.has_value(), "MP4 sample has no DTS");
-        require(!last_dts || *last_dts < *packet.decode_timestamp,
-                "MP4 DTS is not strictly increasing");
-        last_dts = packet.decode_timestamp;
-        reordered |= packet.timestamp != *packet.decode_timestamp;
-        negative_dts |= *packet.decode_timestamp < Fraction{};
-
-        const auto sync = mp4.find_sync_sample_index(track, i);
-        if (sync && *sync == i)
-            independent_sync_points.insert(packet.timestamp);
-        else if (packet.type == PacketType::Key)
-            open_gop_recovery = true;
-    }
-
-    require(reordered == expect_reordering, "Unexpected B-frame reordering");
-    if (expect_reordering)
-        require(negative_dts, "B-frame track did not exercise negative DTS");
-    require(independent_sync_points.size() >= (expect_reordering ? 1u : 2u),
-            expect_reordering ? "B-frame track has no safe decode start"
-                              : "B=0 track lacks multiple independent GOP boundaries");
-    if (expect_reordering)
-        require(open_gop_recovery, "B-frame track lacks open-GOP recovery points");
-
-    // The MP4 index must resolve every requested presentation timestamp even
-    // though the samples themselves are stored in decode order.
-    for (const auto& timestamp : timestamps) {
-        const auto index =
-            mp4.find_sample_index(track, timestamp, container::MP4Container::SearchMode::Exact);
-        require(index.has_value(), "MP4 exact timestamp lookup failed");
-        require(mp4.find_decode_start_index(track, *index).has_value(),
-                "No safe decode start for an existing frame");
-    }
-}
-
 } // namespace
 
 void test_main(int, char**) {
@@ -166,27 +110,8 @@ void test_main(int, char**) {
         writer->close().get();
     }
 
-    // Inspect our own encoded packets only to assert that the fixture really
-    // exercises its intended B-frames, independent GOPs and exact timebases.
-    // Decoded-frame correctness is checked against the original submitted data.
-    {
-        container::MP4Container mp4(file);
-        const auto track_a = mp4.find_track_by_title("a");
-        const auto track_b = mp4.find_track_by_title("b");
-        require(track_a && track_b && *track_a != *track_b,
-                "Dataset did not persist two distinct tracks");
-        require(mp4.tracks().at(*track_a).timescale == 25'000 &&
-                    mp4.tracks().at(*track_b).timescale == 30'000,
-                "Dataset lost independent timescales");
-
-        std::set<Fraction> sync_a, sync_b;
-        check_encoded_track(mp4, *track_a, a, false, sync_a);
-        check_encoded_track(mp4, *track_b, b, true, sync_b);
-        require(sync_a != sync_b, "The fixture has identical GOP boundaries");
-        require(b_time(6) - b_time(5) != b_time(5) - b_time(4),
-                "The fixture has no variable frame rate");
-    }
-
+    // Assert decoded frames and their timestamps, not MP4 packets, GOP
+    // selection or decoder internals.
     auto reader = open_dataset(file);
     std::vector<Fraction> queries;
     for (const auto& [timestamp, value] : a)
@@ -226,8 +151,7 @@ void test_main(int, char**) {
         require(batch[2].size() == batch[4].size(),
                 "Repeated batch timestamp returned different columns");
         for (const auto& [name, value] : batch[2])
-            require(std::get<std::shared_ptr<const Image>>(value) ==
-                        std::get<std::shared_ptr<const Image>>(batch[4].at(name)),
+            require(image_bytes(value) == image_bytes(batch[4].at(name)),
                     "Repeated batch timestamp returned different frames");
     }
 

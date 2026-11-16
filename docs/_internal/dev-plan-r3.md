@@ -19,10 +19,11 @@ Jetson/CUDA verification. Earlier hardware and browser results in
 [platforms.md](platforms.md) are configuration-specific historical evidence.
 
 **Interop implementation checkpoint:** The core DLPack-capable CPU/CUDA image
-path exists. Its **current-tree CUDA/Jetson validation is now P0**, tied to
-Python parity rather than a later optional optimization. `Image::tensor()`
-returns one tensor and may convert pixel formats, but must preserve zero-copy
-for compatible layouts. See [interop evidence](reports/image-tensor-interop.md).
+path exists. **Current-tree validation of supported native CUDA/Jetson media
+paths remains P0.** Advanced Python CUDA/DLPack stream interoperability is an
+enhancement outside M1. `Image::tensor()` returns one tensor and may convert
+pixel formats, but must preserve zero-copy for compatible layouts. See
+[interop evidence](reports/image-tensor-interop.md).
 
 ## Immediate priorities — Python parity and hardware validation
 
@@ -30,14 +31,16 @@ for compatible layouts. See [interop evidence](reports/image-tensor-interop.md).
    `mpds-python` `MPDataset` behavior against the native core and thin binding.
    Close missing data-format and Dataset API gaps, retaining existing Python
    convenience operations in Python rather than duplicating them in C++.
-   Test equivalent workloads against the existing implementation. Do **not**
-   implement V1 parsing or carry over the PyAV/handler pipeline.
+   Compare Python-owned API behavior against the existing implementation;
+   native correctness remains tested in core. V1 compatibility belongs in
+   core: do not add a Python V1 parser or carry over the PyAV/handler pipeline.
 2. **P0 — CUDA and Jetson validation (M0.5 + M1).** Exercise *current-tree*
    C++ and Python Dataset create/write/close/reopen/read, exact timestamps,
-   random seeks, CPU/GPU Image ownership and DLPack stream semantics on
-   available RTX CUDA and Jetson hardware. Report support by device, BSP,
-   GStreamer version, codec and pixel format. Distinguish known upstream
-   failures from MPDS regressions; do not add device-specific workarounds.
+   random seeks and supported CPU/GPU Image ownership on available RTX CUDA
+   and Jetson hardware. Advanced Python CUDA/DLPack stream interoperability is
+   not an M1 gate. Report support by device, BSP, GStreamer version, codec and
+   pixel format. Distinguish known upstream failures from MPDS regressions;
+   do not add device-specific workarounds.
 3. **P1 — Packaging required for parity testing (M6).** Validate the actual
    installed Python/native package and its GStreamer dependencies on target
    systems; stabilize broader distribution after parity and hardware gates.
@@ -194,12 +197,12 @@ remaining performance parity/tuning (M2) and non-blocking enhancements.
   consumer stream. CUDA events replace context-wide host synchronization.
   A consumer omitting `stream` retains a stream-local blocking fallback.
   CuPy is an optional test dependency.
-- [ ] **P0 hardware validation:** Retest the current Dataset and Python
-  binding on CUDA and Jetson, including stream-aware DLPack ownership,
-  mixed CPU/GPU input, device-resident output and frame/timestamp identity.
-  Cover PyTorch CUDA when installed, and document untested multi-GPU or
-  cross-device behavior rather than inferring support. Synthetic stream
-  benchmarks on RTX 4060: event handoff 0.365 µs/call vs idle
+- [ ] **P1.5 enhancement validation (not an M1 gate):** Retest the current
+  Dataset and Python binding on CUDA and Jetson, including stream-aware DLPack
+  ownership, mixed CPU/GPU input, device-resident output and frame/timestamp
+  identity. Cover PyTorch CUDA when installed, and document untested
+  multi-GPU or cross-device behavior rather than inferring support. Synthetic
+  stream benchmarks on RTX 4060: event handoff 0.365 µs/call vs idle
   `cuCtxSynchronize()` 0.160 µs/call (3000 iterations); with an unrelated
   128 MiB GPU transfer, event submission 4.82 µs vs a context barrier
   blocking 12.35 ms (5 iterations). These are **not** Dataset FPS comparisons.
@@ -210,7 +213,7 @@ remaining performance parity/tuning (M2) and non-blocking enhancements.
   CUDA/Torch dependencies.
 
 Source-level contract, evaluated alternatives, feasibility blockers and
-acceptance tests: [P0 interop review](reports/image-tensor-interop.md).
+acceptance tests: [P1.5 interop enhancement review](reports/image-tensor-interop.md).
 
 ### M1 — Video/MP4 correctness and persistence
 
@@ -547,16 +550,29 @@ acceptance tests: [P0 interop review](reports/image-tensor-interop.md).
 
 Detailed PoC boundary and sequence: [Python binding evaluation](reports/python-dataset-bindings.md).
 
+### Test ownership boundary
+
+Tests follow implementation ownership. `mpds-core` owns exhaustive native
+Dataset, container, codec, storage-compatibility, Image/Tensor and backend
+correctness tests. `mpds-python` tests only Cython conversion/exception/
+lifetime behavior, Python-owned codecs and protocols, Python Image/Tensor
+interoperability, and the Python Dataset adapter contract. Python must not
+retest native correctness through duplicate Dataset round-trips. The core V1/
+V2 golden fixtures and manifest are canonical; Python consumes them directly
+for a small binding smoke test rather than keeping copies. See the
+[test ownership decision](testing-boundary.md).
+
 ### M3b — P0 Python functionality parity with existing mpds-python
 
 - [ ] Reuse and extend the M3a binding; do not introduce a second native
   engine or duplicate the Dataset call paths.
 - [ ] Use `packages/mpds/dataset/stdv1.py` and its public tests as the
-  functional baseline, not a blueprint for internal architecture. Map and
-  port equivalent tests for creation/opening, metadata, selection, count,
-  timeline, read/get, sparse access, traversal, explicit timestamp writes,
-  supported append behavior and resource lifetime. Do not port deprecated
-  interval-based append semantics.
+  functional baseline, not a blueprint for internal architecture. Port the
+  Python API contract for selection, views, count, timeline, sparse access,
+  traversal, explicit timestamp writes, supported append behavior and
+  resource lifetime. Do not duplicate native Dataset correctness tests or
+  port deprecated interval-based append semantics. Follow the
+  [test ownership boundary](testing-boundary.md).
 - [ ] Expose the existing native range/batch/previous-sample primitives and
   any narrowly needed per-column timestamp/count queries. Implement Python
   views, interpolation, conversion to NumPy/pandas, display, and ergonomic
@@ -687,9 +703,11 @@ depends on the pinned dependency fix documented in the interleaving TODO.
   video and `urim` data codecs, with no obsolete remux path.
 - [ ] Add remaining scalar and array/tensor formats to the same Dataset/MP4
   lifecycle and concurrency model; do not add a parallel storage path.
-- [ ] Extend tests for multiple data sample descriptions, error propagation
-  and resource ownership. Expand the Python facade on top of the same core
-  rather than maintaining a separate path. Empty-track persistence is a
+- [ ] Extend core tests for multiple data sample descriptions, native error
+  propagation and native resource ownership. Python tests cover only
+  exception translation and Python-side ownership at the Cython boundary.
+  Expand the Python facade on top of the same core rather than maintaining a
+  separate path. Empty-track persistence is a
   [non-blocking enhancement](todos/empty-video-track-persistence.md).
 
 ### M6 — P1 Installed-package validation; broader distribution later

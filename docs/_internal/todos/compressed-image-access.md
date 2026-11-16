@@ -8,7 +8,8 @@ Keep `Image` limited to `pixel_format()`, `width()`, `height()` and
 `tensor()`. Use a single `PixelFormat` enum (`GRAY8`, `RGB24`, `YUV420P`, `NV12`)
 with user-friendly `RGB` and `L` aliases. Do not add `ImageMode` or a separate
 format/plane-access hierarchy. Backend implementations own CPU or device
-storage; DLPack interop is a separate P0 milestone, not part of this proposal.
+storage; advanced DLPack/CUDA interoperability is a separate P1.5 enhancement,
+not part of this proposal or the M1 parity gate.
 
 ## Deferred question
 

@@ -5,6 +5,8 @@ per-change protocol. Update this document when a decision is agreed;
 replace the latest audit snapshot rather than accumulating a diary.
 [R3](dev-plan-r3.md) tracks roadmap and active work;
 [architecture](architecture.md) owns component design.
+The [test ownership boundary](testing-boundary.md) governs tests across
+`mpds-core` and its thin `mpds-python` binding.
 
 ## Protocol for every change
 

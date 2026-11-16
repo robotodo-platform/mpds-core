@@ -3,11 +3,183 @@
 #include "../utils/cuda_sync.hpp"
 #endif
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace mpds {
+
+namespace {
+constexpr std::array type_names{
+    std::pair{DataType::Bool, "bool"},       std::pair{DataType::Int8, "int8"},
+    std::pair{DataType::Int16, "int16"},     std::pair{DataType::Int32, "int32"},
+    std::pair{DataType::Int64, "int64"},     std::pair{DataType::UInt8, "uint8"},
+    std::pair{DataType::UInt16, "uint16"},   std::pair{DataType::UInt32, "uint32"},
+    std::pair{DataType::UInt64, "uint64"},   std::pair{DataType::Float32, "float32"},
+    std::pair{DataType::Float64, "float64"}, std::pair{DataType::Fraction, "fraction"},
+    std::pair{DataType::String, "string"},   std::pair{DataType::Bytes, "bytes"},
+    std::pair{DataType::Object, "object"},   std::pair{DataType::Tensor, "tensor"},
+    std::pair{DataType::Image, "image"},
+};
+} // namespace
+
+DataType parse_data_type(std::string_view name) {
+    for (const auto& [type, text] : type_names)
+        if (name == text)
+            return type;
+    throw std::invalid_argument("unknown MPDS datatype: " + std::string(name));
+}
+
+std::string_view data_type_name(DataType type) {
+    for (const auto& [item, name] : type_names)
+        if (type == item)
+            return name;
+    throw std::invalid_argument("unknown MPDS datatype");
+}
+
+std::vector<std::size_t> parse_shape(const jsoncons::ojson& value) {
+    if (!value.is_array())
+        throw std::invalid_argument("MPDS shape must be an array");
+    std::vector<std::size_t> shape;
+    for (const auto& dimension : value.array_range()) {
+        if (!dimension.is_int64() && !dimension.is_uint64())
+            throw std::invalid_argument("MPDS shape dimensions must be integers");
+        if (dimension.is_int64() && dimension.as<std::int64_t>() <= 0)
+            throw std::invalid_argument("MPDS shape dimensions must be positive");
+        const auto number = dimension.as<std::uint64_t>();
+        if (!number || number > std::numeric_limits<std::size_t>::max())
+            throw std::invalid_argument("MPDS shape dimensions must be positive and bounded");
+        shape.push_back(static_cast<std::size_t>(number));
+    }
+    if (shape.empty())
+        throw std::invalid_argument("MPDS shape must not be empty");
+    return shape;
+}
+
+jsoncons::ojson serialize_shape(const std::vector<std::size_t>& shape) {
+    if (shape.empty())
+        throw std::invalid_argument("MPDS shape must not be empty");
+    auto result = jsoncons::ojson::array();
+    for (const auto dimension : shape) {
+        if (!dimension)
+            throw std::invalid_argument("MPDS shape dimensions must be positive");
+        result.push_back(static_cast<std::uint64_t>(dimension));
+    }
+    return result;
+}
+
+CommonDataSpec CommonDataSpec::parse(const jsoncons::ojson& value) {
+    if (!value.is_object() || !value.contains("type") || !value.at("type").is_string())
+        throw std::invalid_argument("invalid MPDS datatype specification");
+    CommonDataSpec spec;
+    spec.type = parse_data_type(value.at("type").as<std::string>());
+    if (value.contains("user_data"))
+        spec.user_data = value.at("user_data");
+    return spec;
+}
+
+jsoncons::ojson CommonDataSpec::serialize() const {
+    validate();
+    jsoncons::ojson result = jsoncons::ojson::object();
+    result["type"] = std::string(data_type_name(type));
+    if (user_data)
+        result["user_data"] = *user_data;
+    return result;
+}
+
+void CommonDataSpec::validate() const {
+    (void)data_type_name(type);
+}
+
+ScalarSpec ScalarSpec::parse(const jsoncons::ojson& value) {
+    ScalarSpec spec;
+    static_cast<CommonDataSpec&>(spec) = CommonDataSpec::parse(value);
+    spec.validate();
+    return spec;
+}
+
+jsoncons::ojson ScalarSpec::serialize() const {
+    validate();
+    return CommonDataSpec::serialize();
+}
+
+void ScalarSpec::validate() const {
+    CommonDataSpec::validate();
+    if (type == DataType::Tensor || type == DataType::Image)
+        throw std::invalid_argument("scalar specification requires a scalar datatype");
+}
+
+TensorSpec TensorSpec::parse(const jsoncons::ojson& value) {
+    TensorSpec spec;
+    static_cast<CommonDataSpec&>(spec) = CommonDataSpec::parse(value);
+    if (value.contains("shape"))
+        spec.shape = parse_shape(value.at("shape"));
+    if (value.contains("dtype")) {
+        if (!value.at("dtype").is_string())
+            throw std::invalid_argument("invalid MPDS tensor dtype");
+        spec.dtype = parse_data_type(value.at("dtype").as<std::string>());
+    }
+    spec.validate();
+    return spec;
+}
+
+jsoncons::ojson TensorSpec::serialize() const {
+    validate();
+    auto result = CommonDataSpec::serialize();
+    if (!shape.empty())
+        result["shape"] = serialize_shape(shape);
+    if (dtype)
+        result["dtype"] = std::string(data_type_name(*dtype));
+    return result;
+}
+
+void TensorSpec::validate() const {
+    CommonDataSpec::validate();
+    if (type != DataType::Tensor ||
+        (!shape.empty() &&
+         std::any_of(shape.begin(), shape.end(), [](std::size_t dimension) { return !dimension; })) ||
+        (dtype && (*dtype == DataType::Object || *dtype == DataType::Tensor ||
+                   *dtype == DataType::Image)))
+        throw std::invalid_argument("invalid MPDS tensor specification");
+    if (dtype)
+        (void)data_type_name(*dtype);
+}
+
+void TensorSpec::validate(const Tensor& tensor) const {
+    validate();
+    const auto& view = tensor.view();
+    if (!shape.empty()) {
+        if (view.ndim != static_cast<std::int32_t>(shape.size()))
+            throw std::invalid_argument("tensor rank does not match TensorSpec");
+        for (std::size_t i = 0; i < shape.size(); ++i)
+            if (view.shape[i] != static_cast<std::int64_t>(shape[i]))
+                throw std::invalid_argument("tensor shape does not match TensorSpec");
+    }
+    if (!dtype)
+        return;
+
+    DLDataType expected{};
+    switch (*dtype) {
+    case DataType::Bool: expected = {kDLBool, 8, 1}; break;
+    case DataType::Int8: expected = {kDLInt, 8, 1}; break;
+    case DataType::Int16: expected = {kDLInt, 16, 1}; break;
+    case DataType::Int32: expected = {kDLInt, 32, 1}; break;
+    case DataType::Int64: expected = {kDLInt, 64, 1}; break;
+    case DataType::UInt8: expected = {kDLUInt, 8, 1}; break;
+    case DataType::UInt16: expected = {kDLUInt, 16, 1}; break;
+    case DataType::UInt32: expected = {kDLUInt, 32, 1}; break;
+    case DataType::UInt64: expected = {kDLUInt, 64, 1}; break;
+    case DataType::Float32: expected = {kDLFloat, 32, 1}; break;
+    case DataType::Float64: expected = {kDLFloat, 64, 1}; break;
+    default: throw std::invalid_argument("tensor dtype is not representable in DLPack");
+    }
+    if (view.dtype.code != expected.code || view.dtype.bits != expected.bits ||
+        view.dtype.lanes != expected.lanes)
+        throw std::invalid_argument("tensor dtype does not match TensorSpec");
+}
+
 namespace {
 
 struct Owned {

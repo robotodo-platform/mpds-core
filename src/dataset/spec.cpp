@@ -1,51 +1,18 @@
 #include "mpds/dataset/spec.hpp"
-#include <algorithm>
-#include <array>
+#include "mpds/errors.hpp"
+#include <charconv>
 #include <cstdint>
-#include <jsoncons/json.hpp>
 #include <limits>
 #include <stdexcept>
 #include <string>
-#include <type_traits>
-#include <vector>
+#include <unordered_set>
+#include <utility>
 
 namespace mpds {
 namespace {
 
 using Json = jsoncons::ojson;
 
-constexpr std::array scalar_names{
-    std::pair{DataType::Bool, "bool"},       std::pair{DataType::Int8, "int8"},
-    std::pair{DataType::Int16, "int16"},     std::pair{DataType::Int32, "int32"},
-    std::pair{DataType::Int64, "int64"},     std::pair{DataType::UInt8, "uint8"},
-    std::pair{DataType::UInt16, "uint16"},   std::pair{DataType::UInt32, "uint32"},
-    std::pair{DataType::UInt64, "uint64"},   std::pair{DataType::Float32, "float32"},
-    std::pair{DataType::Float64, "float64"}, std::pair{DataType::Fraction, "fraction"},
-    std::pair{DataType::String, "string"},   std::pair{DataType::Bytes, "bytes"},
-    std::pair{DataType::Object, "object"},
-};
-constexpr std::array pixel_formats{
-    std::pair{PixelFormat::GRAY8, "gray"},
-    std::pair{PixelFormat::RGB24, "rgb24"},
-    std::pair{PixelFormat::YUV420P, "yuv420p"},
-    std::pair{PixelFormat::NV12, "nv12"},
-};
-
-template <class E, std::size_t N>
-const char* name_of(E value, const std::array<std::pair<E, const char*>, N>& names) {
-    for (auto [item, name] : names)
-        if (item == value)
-            return name;
-    throw std::invalid_argument("unknown MPDS datatype");
-}
-
-template <class E, std::size_t N>
-E from_name(std::string_view value, const std::array<std::pair<E, const char*>, N>& names) {
-    for (auto [item, name] : names)
-        if (value == name)
-            return item;
-    throw std::invalid_argument("unknown MPDS datatype: " + std::string(value));
-}
 
 const Json& field(const Json& object, const char* key) {
     if (!object.is_object() || !object.contains(key))
@@ -60,153 +27,166 @@ std::string string_field(const Json& object, const char* key) {
     return value.as<std::string>();
 }
 
-void size_is(const Json& object, std::size_t size) {
-    if (!object.is_object() || object.size() != size)
-        throw std::invalid_argument("unexpected MPDS schema field");
+Json encode_dtype(const DataSpec& spec) {
+    return std::visit([](const auto& type) { return type.serialize(); }, spec);
 }
 
-Json encode_shape(const std::vector<std::size_t>& shape) {
-    if (shape.empty())
-        throw std::invalid_argument("MPDS shape must not be empty");
-    Json result = Json::array();
-    for (auto dimension : shape) {
-        if (!dimension)
-            throw std::invalid_argument("MPDS shape dimensions must be positive");
-        result.push_back(static_cast<std::uint64_t>(dimension));
+DataSpec decode_dtype(const Json& value) {
+    const auto type = parse_data_type(string_field(value, "type"));
+    if (type == DataType::Image)
+        return ImageSpec::parse(value);
+    if (type == DataType::Tensor)
+        return TensorSpec::parse(value);
+    return ScalarSpec::parse(value);
+}
+
+std::size_t legacy_track_index(const Json& feature) {
+    const auto& value = field(feature, "index");
+    if ((!value.is_uint64() && !value.is_int64()) ||
+        (value.is_int64() && value.as<std::int64_t>() < 0))
+        throw std::invalid_argument("legacy MPDS track index must be a nonnegative integer");
+    const auto index = value.as<std::uint64_t>();
+    if (index > std::numeric_limits<std::size_t>::max())
+        throw std::invalid_argument("legacy MPDS track index is out of range");
+    return static_cast<std::size_t>(index);
+}
+
+ImageSpec legacy_image_spec(const Json& feature) {
+    ImageSpec image;
+    if (feature.contains("image.mode")) {
+        const auto mode = string_field(feature, "image.mode");
+        if (mode == "RGB")
+            image.pixel_format = PixelFormat::RGB24;
+        else if (mode == "L")
+            image.pixel_format = PixelFormat::GRAY8;
+        else
+            throw UnsupportedError("unsupported legacy MPDS image mode: " + mode);
     }
-    return result;
+    return image;
 }
-
-std::vector<std::size_t> decode_shape(const Json& value) {
-    if (!value.is_array())
-        throw std::invalid_argument("MPDS shape must be an array");
-    std::vector<std::size_t> shape;
-    for (const auto& dimension : value.array_range()) {
-        if (!dimension.is_int64() && !dimension.is_uint64())
-            throw std::invalid_argument("MPDS shape dimensions must be integers");
-        if (dimension.is_int64() && dimension.as<std::int64_t>() <= 0)
-            throw std::invalid_argument("MPDS shape dimensions must be positive");
-        const auto number = dimension.as<std::uint64_t>();
-        if (!number || number > std::numeric_limits<std::size_t>::max())
-            throw std::invalid_argument("MPDS shape dimensions must be positive and bounded");
-        shape.push_back(static_cast<std::size_t>(number));
-    }
-    if (shape.empty())
-        throw std::invalid_argument("MPDS shape must not be empty");
-    return shape;
-}
-
-Json encode_dtype(const DType& dtype) {
-    Json result = Json::object();
-    std::visit(
-        [&](const auto& type) {
-            using T = std::decay_t<decltype(type)>;
-            if constexpr (std::is_same_v<T, DataType>) {
-                result["type"] = name_of(type, scalar_names);
-            } else if constexpr (std::is_same_v<T, TensorSpec>) {
-                result["type"] = "tensor";
-                result["shape"] = encode_shape(type.shape);
-                result["dtype"] = name_of(type.dtype, scalar_names);
-            } else {
-                type.validate();
-                result["type"] = "image";
-                if (type.shape)
-                    result["shape"] = encode_shape(*type.shape);
-                if (type.pixel_format)
-                    result["pixel_format"] = name_of(*type.pixel_format, pixel_formats);
-            }
-        },
-        dtype);
-    return result;
-}
-
-DType decode_dtype(const Json& value) {
-    const auto name = string_field(value, "type");
-    if (name == "image") {
-        const auto expected_fields = 1u + static_cast<unsigned>(value.contains("shape")) +
-                                     static_cast<unsigned>(value.contains("pixel_format"));
-        size_is(value, expected_fields);
-        ImageSpec image;
-        if (value.contains("shape"))
-            image.shape = decode_shape(field(value, "shape"));
-        if (value.contains("pixel_format"))
-            image.pixel_format = from_name(string_field(value, "pixel_format"), pixel_formats);
-        image.validate();
-        return image;
-    }
-    if (name == "tensor") {
-        size_is(value, 3);
-        const auto dtype = from_name(string_field(value, "dtype"), scalar_names);
-        if (dtype == DataType::Object)
-            throw std::invalid_argument("tensor elements must be primitive scalar types");
-        return TensorSpec{.shape = decode_shape(field(value, "shape")), .dtype = dtype};
-    }
-    size_is(value, 1);
-    return from_name(name, scalar_names);
-}
-
 
 } // namespace
 
-void DatasetSpec::validate() const {
-    if (this->index != DataType::Fraction)
+DatasetSpecV2 DatasetSpecV1::to_v2() const {
+    const auto& features = field(this->fields, "features");
+    if (!features.is_object())
+        throw std::invalid_argument("legacy MPDS features must be an object");
+    DatasetSpecV2 result;
+    for (const auto& entry : features.object_range()) {
+        const auto name = std::string(entry.key());
+        if (name.empty())
+            throw std::invalid_argument("legacy MPDS feature name must be nonempty");
+        const auto& feature = entry.value();
+        const auto type = string_field(feature, "type");
+
+        DataSpec dtype;
+        if (type.rfind("video/", 0) == 0)
+            dtype = legacy_image_spec(feature);
+        else if (type == "application/json")
+            dtype = ScalarSpec{CommonDataSpec{.type = DataType::Object, .user_data = {}}};
+        else if (type == "application/vnd.mpds.arraycodec")
+            dtype = TensorSpec{};
+        else
+            throw UnsupportedError("unsupported legacy MPDS feature type: " + type);
+        result.columns.emplace(name, std::move(dtype));
+    }
+    result.validate();
+    return result;
+}
+
+std::map<std::string, LegacyColumnOptions> DatasetSpecV1::resolve_legacy_column_options() const {
+    const auto& features = field(this->fields, "features");
+    if (!features.is_object())
+        throw std::invalid_argument("legacy MPDS features must be an object");
+    std::map<std::string, LegacyColumnOptions> result;
+    std::unordered_set<std::size_t> assigned;
+    for (const auto& entry : features.object_range()) {
+        const auto name = std::string(entry.key());
+        if (name.empty())
+            throw std::invalid_argument("legacy MPDS feature name must be nonempty");
+        const auto& feature = entry.value();
+        const auto index = legacy_track_index(feature);
+        if (!assigned.insert(index).second)
+            throw std::invalid_argument("multiple legacy MPDS features reference one track");
+        const auto type = string_field(feature, "type");
+        LegacyColumnOptions setting{.track_index = index, .codec_uri = std::nullopt};
+        if (type == "application/json")
+            setting.codec_uri = "urn:ietf:rfc:8259";
+        else if (type == "application/vnd.mpds.arraycodec")
+            setting.codec_uri = "urn:mpds:arraycodec";
+        else if (type.rfind("video/", 0) != 0)
+            throw UnsupportedError("unsupported legacy MPDS feature type: " + type);
+        result.emplace(name, std::move(setting));
+    }
+    return result;
+}
+
+void DatasetSpecV2::validate() const {
+    if (this->index.type != DataType::Fraction)
         throw std::invalid_argument("unsupported MPDS index type");
+    this->index.validate();
     for (const auto& [name, dtype] : this->columns) {
         if (name.empty())
             throw std::invalid_argument("MPDS column names must be nonempty");
-        std::visit(
-            [](const auto& type) {
-                using T = std::decay_t<decltype(type)>;
-                if constexpr (std::is_same_v<T, ImageSpec>) {
-                    type.validate();
-                } else if constexpr (std::is_same_v<T, TensorSpec>) {
-                    if (type.shape.empty() ||
-                        std::any_of(type.shape.begin(), type.shape.end(),
-                                    [](std::size_t n) { return n == 0; }) ||
-                        type.dtype == DataType::Object)
-                        throw std::invalid_argument("invalid MPDS tensor specification");
-                } else {
-                    (void)name_of(type, scalar_names);
-                }
-            },
-            dtype);
+        std::visit([](const auto& type) { type.validate(); }, dtype);
+    }
+}
+
+DatasetSpecV2& DatasetSpec::v2() {
+    return std::get<DatasetSpecV2>(this->data);
+}
+
+const DatasetSpecV2& DatasetSpec::v2() const {
+    return std::get<DatasetSpecV2>(this->data);
+}
+
+void DatasetSpec::validate() const {
+    if ((this->version.major == 1 && !std::holds_alternative<DatasetSpecV1>(this->data)) ||
+        (this->version.major == 2 && !std::holds_alternative<DatasetSpecV2>(this->data)))
+        throw std::invalid_argument("MPDS schema version and payload disagree");
+    if (this->version.major != 1 && this->version.major != 2)
+        throw std::invalid_argument("unsupported MPDS schema version");
+    if (this->version.major == 2) {
+        if (this->version.minor != 0)
+            throw std::invalid_argument("unsupported MPDS schema minor version");
+        this->v2().validate();
     }
 }
 
 std::string DatasetSpec::serialize() const {
     this->validate();
+    if (const auto* v1 = std::get_if<DatasetSpecV1>(&this->data)) {
+        Json document = v1->fields;
+        document["version"] = this->version.to_string();
+        return document.to_string();
+    }
+
+    const auto& spec = this->v2();
     Json document = Json::object();
-    document["version"] = "2.0.0";
-    document["index"]["type"] = "fraction";
+    document["version"] = this->version.to_string();
+    document["index"] = spec.index.serialize();
     document["columns"] = Json::object();
-    for (const auto& [name, type] : this->columns)
+    for (const auto& [name, type] : spec.columns)
         document["columns"][name] = encode_dtype(type);
+    if (spec.user_data)
+        document["user_data"] = *spec.user_data;
     return document.to_string();
 }
 
-DatasetSpec DatasetSpec::parse(std::string_view text) {
-    Json document;
-    try {
-        const std::string json(text);
-        document = Json::parse(json);
-    } catch (const std::exception& e) {
-        throw std::invalid_argument(std::string("invalid MPDS JSON: ") + e.what());
-    }
-    size_is(document, 3);
-    if (string_field(document, "version") != "2.0.0")
-        throw std::invalid_argument("unsupported MPDS schema version");
+namespace {
+DatasetSpecV2 parse_v2(const Json& document) {
     const auto& index = field(document, "index");
-    size_is(index, 1);
-    const auto index_name = string_field(index, "type");
-    const auto index_dtype = from_name(index_name, scalar_names);
-    if (index_dtype != DataType::Fraction)
+    const auto index_spec = ScalarSpec::parse(index);
+    if (index_spec.type != DataType::Fraction)
         throw std::invalid_argument("only fraction indexes are supported");
 
     const auto& columns = field(document, "columns");
     if (!columns.is_object())
         throw std::invalid_argument("MPDS columns must be an object");
-    DatasetSpec spec;
-    spec.index = index_dtype;
+    DatasetSpecV2 spec;
+    spec.index = index_spec;
+    if (document.contains("user_data"))
+        spec.user_data = document.at("user_data");
     for (const auto& column : columns.object_range()) {
         auto name = std::string(column.key());
         if (name.empty())
@@ -214,6 +194,61 @@ DatasetSpec DatasetSpec::parse(std::string_view text) {
         spec.columns.emplace(std::move(name), decode_dtype(column.value()));
     }
     return spec;
+}
+} // namespace
+
+DatasetVersion DatasetVersion::parse(std::string_view version_text) {
+    DatasetVersion result{};
+    unsigned* values[] = {&result.major, &result.minor, &result.patch};
+    for (std::size_t i = 0; i < 3; ++i) {
+        if (version_text.empty())
+            throw std::invalid_argument("invalid MPDS dataset version");
+        const auto [end, error] = std::from_chars(version_text.data(),
+                                                  version_text.data() + version_text.size(),
+                                                  *values[i]);
+        if (error != std::errc{} || end == version_text.data() ||
+            (i < 2 && (end == version_text.data() + version_text.size() || *end != '.')) ||
+            (i == 2 && end != version_text.data() + version_text.size()))
+            throw std::invalid_argument("invalid MPDS dataset version");
+        version_text.remove_prefix(static_cast<std::size_t>(end - version_text.data()) +
+                                   static_cast<std::size_t>(i < 2));
+    }
+    return result;
+}
+
+std::string DatasetVersion::to_string() const {
+    return std::to_string(this->major) + "." + std::to_string(this->minor) + "." +
+           std::to_string(this->patch);
+}
+
+DatasetSpec DatasetSpec::parse(std::string_view serialized_spec) {
+    Json document;
+    try {
+        document = Json::parse(std::string(serialized_spec));
+    } catch (const std::exception& e) {
+        throw std::invalid_argument(std::string("invalid MPDS JSON: ") + e.what());
+    }
+    auto version = document.contains("version")
+                       ? DatasetVersion::parse(string_field(document, "version"))
+                       : DatasetVersion{};
+    DatasetSpec result;
+    result.version = version;
+    switch (version.major) {
+    case 1: {
+        if (!field(document, "features").is_object())
+            throw std::invalid_argument("legacy MPDS features must be an object");
+        document.erase("version");
+        result.data = DatasetSpecV1{.fields = std::move(document)};
+        break;
+    }
+    case 2:
+        result.data = parse_v2(document);
+        break;
+    default:
+        throw UnsupportedError("unsupported MPDS schema version: " + version.to_string());
+    }
+    result.validate();
+    return result;
 }
 
 } // namespace mpds

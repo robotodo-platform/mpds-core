@@ -30,13 +30,13 @@ void check_pixel(const mpds::Value& image, std::uint8_t expected) {
 void test_main(int, char**) {
     // Track identity comes from column names, not physical track positions.
     auto spec = video_schema({"second", "first"});
-    spec.index = DataType::Fraction;
+    spec.v2().index = ScalarSpec{};
     auto file = std::make_shared<utils::MemoryFile>();
     auto options = video_create_options();
     {
         options.spec = spec;
         auto writer = create_dataset(file, options);
-        assert(writer->spec().columns == spec.columns);
+        assert(writer->spec().v2().columns == spec.v2().columns);
         rejects([&] { writer->write(Timestamp(1, 25), {{"absent", video_frame(9)}}).get(); });
         writer->write(Timestamp(0, 25), {{"first", video_frame(16)}}).get();
         // Track clocks are fixed at creation, independently of first-write order.
@@ -45,15 +45,6 @@ void test_main(int, char**) {
         writer->write(Timestamp(2, 25), {{"first", video_frame(80)}, {"second", video_frame(112)}})
             .get();
         writer->close().get();
-    }
-    {
-        container::MP4Container container(file);
-        assert(container.tracks().size() == 2);
-        assert(container.find_track_by_title("first").has_value());
-        assert(container.find_track_by_title("second").has_value());
-        assert(container.tracks()[0].timescale == container::MP4Container::DefaultTimescale);
-        assert(container.tracks()[1].timescale == container::MP4Container::DefaultTimescale);
-        assert(container.metadata("mpds_metadata") == spec.serialize());
     }
     {
         auto reader = open_dataset(file);
@@ -97,8 +88,6 @@ void test_main(int, char**) {
         rejects([&] { writer->write(Timestamp(1, 24), {{"only", video_frame(8)}}).get(); });
         writer->write(Timestamp(0, 25), {{"only", video_frame(64)}}).get();
         writer->close().get();
-        container::MP4Container container(one);
-        assert(container.tracks()[0].timescale == container::MP4Container::DefaultTimescale);
         auto reader = open_dataset(one);
         check_pixel(reader->read(Timestamp(0, 25)).get().at("only"), 64);
         reader->close().get();
@@ -120,10 +109,10 @@ void test_main(int, char**) {
                                                  Buffer::from_vector(Bytes(64 * 64 * 3, value)));
         };
         auto storage = std::make_shared<utils::MemoryFile>();
-        DatasetSpec schema{.columns = {{"camera", constraint}}};
+        DatasetSpec schema{.data = DatasetSpecV2{.columns = {{"camera", constraint}}}};
         {
             auto writer = create_dataset(storage, {.spec = schema});
-            assert(writer->spec().columns == schema.columns);
+            assert(writer->spec().v2().columns == schema.v2().columns);
             if (name == "shape_only")
                 rejects(
                     [&] { writer->write(Timestamp(0, 25), {{"camera", video_frame(20)}}).get(); });
@@ -141,10 +130,8 @@ void test_main(int, char**) {
             writer->write(Timestamp(1, 25), {{"camera", make_image(80)}}).get();
             writer->close().get();
         }
-        container::MP4Container container(storage);
-        assert(container.metadata("mpds_metadata") == schema.serialize());
         auto reader = open_dataset(storage);
-        assert(reader->spec().columns == schema.columns);
+        assert(reader->spec().v2().columns == schema.v2().columns);
         const auto decoded = reader->read(Timestamp(1, 25)).get().at("camera");
         const auto& image = std::get<std::shared_ptr<const Image>>(decoded);
         assert(image && image->width() == 64 && image->height() == 64);
@@ -163,9 +150,9 @@ void test_main(int, char**) {
             return native_planar_image(width, height, format, std::move(pixels));
         };
         auto storage = std::make_shared<utils::MemoryFile>();
-        DatasetSpec schema{
+        DatasetSpec schema{.data = DatasetSpecV2{
             .columns = {{"camera", ImageSpec{.shape = std::vector<std::size_t>{height, width},
-                                             .pixel_format = format}}}};
+                                             .pixel_format = format}}}}};
         {
             auto writer = create_dataset(storage, {.spec = schema});
             for (int i = 0; i < 4; ++i)
@@ -173,7 +160,7 @@ void test_main(int, char**) {
             writer->close().get();
         }
         auto reader = open_dataset(storage);
-        assert(reader->spec().columns == schema.columns);
+        assert(reader->spec().v2().columns == schema.v2().columns);
         for (int i = 0; i < 4; ++i) {
             const auto frame = reader->read(Timestamp(i, 25)).get().at("camera");
             const auto& image = std::get<std::shared_ptr<const Image>>(frame);
@@ -194,20 +181,60 @@ void test_main(int, char**) {
         auto writer = create_dataset(file, std::move(options));
         writer->write(Timestamp(1, 25), {{"a", video_frame(96)}}).get();
         writer->close().get();
-        container::MP4Container container(file);
-        assert(container.tracks()[0].timescale == 30000);
+        auto reader = open_dataset(file);
+        check_pixel(reader->read(Timestamp(1, 25)).get().at("a"), 96);
+        reader->close().get();
+    }
+
+    // A tensor column needs no declared shape, element dtype, or codec
+    // options. Both may change between samples and still round-trip.
+    {
+        const Bytes first{1, 0, 2, 0, 3, 0, 4, 0};
+        const Bytes second{5, 6, 7};
+        auto storage = std::make_shared<utils::MemoryFile>();
+        {
+            auto writer = Dataset::create(
+                storage, {.spec = DatasetSpec{.data = DatasetSpecV2{
+                              .columns = {{"state", TensorSpec{}}}}}}).get();
+            writer->write(Timestamp(0, 25),
+                          {{"state", Tensor(Buffer::from_vector(first),
+                                             DLDataType{.code = kDLInt, .bits = 16, .lanes = 1},
+                                             {2, 2})}}).get();
+            writer->write(Timestamp(1, 25),
+                          {{"state", Tensor(Buffer::from_vector(second),
+                                             DLDataType{.code = kDLUInt, .bits = 8, .lanes = 1},
+                                             {3})}}).get();
+            writer->close().get();
+        }
+        auto reader = Dataset::open(storage).get();
+        for (const auto& [time, shape, code, bits, expected] :
+             std::vector<std::tuple<Timestamp, std::vector<std::int64_t>, std::uint8_t,
+                                    std::uint8_t, Bytes>>{
+                 {Timestamp(0, 25), {2, 2}, kDLInt, 16, first},
+                 {Timestamp(1, 25), {3}, kDLUInt, 8, second}}) {
+            const auto row = reader->read(time).get();
+            const auto& tensor = std::get<Tensor>(row.at("state")).view();
+            assert(tensor.ndim == static_cast<int>(shape.size()));
+            for (std::size_t i = 0; i < shape.size(); ++i)
+                assert(tensor.shape[i] == shape[i]);
+            assert(tensor.dtype.code == code && tensor.dtype.bits == bits);
+            const auto* bytes = static_cast<const std::uint8_t*>(tensor.data) + tensor.byte_offset;
+            assert(Bytes(bytes, bytes + expected.size()) == expected);
+        }
+        reader->close().get();
     }
 
     // Scalar and bytes columns still have no registered default encoder.
-    // Tensor columns now use the built-in arraycodec default.
     rejects([&] {
         Dataset::create(std::make_shared<utils::MemoryFile>(),
-                        {.spec = DatasetSpec{.columns = {{"scalar", DataType::Float32}}}})
+                        {.spec = DatasetSpec{.data = DatasetSpecV2{
+                             .columns = {{"scalar", ScalarSpec{CommonDataSpec{.type = DataType::Float32}}}}}}})
             .get();
     });
     rejects([&] {
         Dataset::create(std::make_shared<utils::MemoryFile>(),
-                        {.spec = DatasetSpec{.columns = {{"bytes", DataType::Bytes}}}})
+                        {.spec = DatasetSpec{.data = DatasetSpecV2{
+                             .columns = {{"bytes", ScalarSpec{CommonDataSpec{.type = DataType::Bytes}}}}}}})
             .get();
     });
     rejects([&] {

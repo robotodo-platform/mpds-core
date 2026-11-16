@@ -45,7 +45,7 @@ void test_main(int, char**) {
     writer->close().get();
 
     auto reader = open_dataset(file);
-    assert(reader->spec().columns.size() == 2);
+    assert(reader->spec().v2().columns.size() == 2);
     auto at_zero = reader->read(Timestamp(0, 25)).get();
     assert(at_zero.size() == 1 && at_zero.contains("a"));
     check_pixel(at_zero.at("a"), 16);
@@ -71,8 +71,7 @@ void test_main(int, char**) {
     auto batch = reader->read_batch(times).get();
     assert(batch[0].size() == batch[2].size() && batch[3].size() == 1);
     for (const auto& [name, value] : batch[0])
-        assert(std::get<std::shared_ptr<const Image>>(value) ==
-               std::get<std::shared_ptr<const Image>>(batch[2].at(name)));
+        assert(image_bytes(value) == image_bytes(batch[2].at(name)));
     auto selected_batch = reader->read_batch(times, std::span<const std::string>(only_a)).get();
     assert(selected_batch[0].size() == 1 && selected_batch[0].contains("a"));
 

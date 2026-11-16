@@ -99,8 +99,7 @@ foreach(source IN LISTS MPDS_TEST_SOURCES)
     target_link_libraries(${target} PRIVATE PkgConfig::GSTREAMER)
     target_compile_definitions(${target} PRIVATE MPDS_TEST_GSTREAMER_IMAGE=1)
   endif()
-  if(relative STREQUAL "test_dataset/test_dataset_concurrency.cpp"
-      OR relative STREQUAL "test_container/test_mp4_video_track.cpp")
+  if(relative STREQUAL "test_dataset/test_dataset_concurrency.cpp")
     target_link_libraries(${target} PRIVATE PkgConfig::GSTREAMER)
   endif()
 

@@ -2,24 +2,63 @@
 
 #include "mpds/datatypes/image.hpp"
 #include "mpds/datatypes/tensor.hpp"
+#include <jsoncons/json.hpp>
+#include <compare>
+#include <cstddef>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <variant>
 
 namespace mpds {
 
-using DType = std::variant<DataType, TensorSpec, ImageSpec>;
+using DataSpec = std::variant<ScalarSpec, TensorSpec, ImageSpec>;
 
-// Column descriptions are keyed by name. Container details and runtime
-// codec configuration do not belong in the Dataset schema.
-struct DatasetSpec {
-    DataType index = DataType::Fraction;
-    std::map<std::string, DType> columns;
+struct DatasetVersion {
+    unsigned major = 2;
+    unsigned minor = 0;
+    unsigned patch = 0;
+
+    static DatasetVersion parse(std::string_view);
+    std::string to_string() const;
+    auto operator<=>(const DatasetVersion&) const = default;
+};
+
+// Legacy bindings do not depend on the Dataset runtime.
+struct LegacyColumnOptions {
+    std::size_t track_index;
+    std::optional<std::string> codec_uri;
+};
+
+struct DatasetSpecV2;
+
+// V1 metadata is retained for explicit, read-only import.
+struct DatasetSpecV1 {
+    jsoncons::ojson fields = jsoncons::ojson::object();
+
+    DatasetSpecV2 to_v2() const;
+    std::map<std::string, LegacyColumnOptions> resolve_legacy_column_options() const;
+};
+
+// Canonical V2 column descriptions. Runtime codec configuration is separate.
+struct DatasetSpecV2 {
+    ScalarSpec index{};
+    std::map<std::string, DataSpec> columns;
+    std::optional<jsoncons::ojson> user_data;
 
     void validate() const;
+};
+
+struct DatasetSpec {
+    DatasetVersion version{};
+    std::variant<DatasetSpecV1, DatasetSpecV2> data{DatasetSpecV2{}};
+
+    DatasetSpecV2& v2();
+    const DatasetSpecV2& v2() const;
+    void validate() const;
     std::string serialize() const;
-    static DatasetSpec parse(std::string_view json);
+    static DatasetSpec parse(std::string_view);
 };
 
 } // namespace mpds

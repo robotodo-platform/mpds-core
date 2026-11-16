@@ -22,8 +22,9 @@ is the oracle: video is lossy, so the test compares decoded frame markers
 within tolerances and data/timestamps exactly. Binary H.264/MP4 hashes are
 not required to be stable across different encoder executions.
 
-Mirror the three golden files into
-`mpds-python/packages/mpds/_tests/fixtures/golden/` for standalone Python
-compatibility tests. The shared multi-codec MP4 used by codec/container tests
-lives under `tests/test_container/fixtures/`. ArrayCodec wire-format bytes
-are embedded directly in its protocol unit tests.
+`mpds-python` source-tree tests consume these same files directly; do not copy
+the binaries or manifest into the Python repository. Core owns exhaustive
+golden verification, while Python checks only that the binding opens both
+versions and returns representative Python values. The shared multi-codec
+MP4 used by codec/container tests lives under `tests/test_container/fixtures/`.
+ArrayCodec has a standalone encode/decode roundtrip test without fixtures.

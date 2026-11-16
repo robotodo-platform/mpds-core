@@ -1,10 +1,65 @@
 #include "mpds/datatypes/image.hpp"
+#include <array>
 #include <limits>
 #include <stdexcept>
+#include <string>
 
 namespace mpds {
 
+namespace {
+constexpr std::array pixel_formats{
+    std::pair{PixelFormat::GRAY8, "gray"},
+    std::pair{PixelFormat::RGB24, "rgb24"},
+    std::pair{PixelFormat::YUV420P, "yuv420p"},
+    std::pair{PixelFormat::NV12, "nv12"},
+};
+} // namespace
+
+ImageSpec ImageSpec::parse(const jsoncons::ojson& value) {
+    ImageSpec spec;
+    static_cast<CommonDataSpec&>(spec) = CommonDataSpec::parse(value);
+    if (value.contains("shape"))
+        spec.shape = parse_shape(value.at("shape"));
+    if (value.contains("pixel_format")) {
+        const auto& format = value.at("pixel_format");
+        if (!format.is_string())
+            throw std::invalid_argument("invalid MPDS pixel format");
+        const auto name = format.as<std::string>();
+        bool matched = false;
+        for (const auto& [item, text] : pixel_formats) {
+            if (name == text) {
+                spec.pixel_format = item;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched)
+            throw std::invalid_argument("unknown MPDS pixel format: " + name);
+    }
+    spec.validate();
+    return spec;
+}
+
+jsoncons::ojson ImageSpec::serialize() const {
+    validate();
+    auto result = CommonDataSpec::serialize();
+    if (shape)
+        result["shape"] = serialize_shape(*shape);
+    if (pixel_format) {
+        for (const auto& [item, name] : pixel_formats) {
+            if (*pixel_format == item) {
+                result["pixel_format"] = name;
+                break;
+            }
+        }
+    }
+    return result;
+}
+
 void ImageSpec::validate() const {
+    CommonDataSpec::validate();
+    if (type != DataType::Image)
+        throw std::invalid_argument("image specification requires the image datatype");
     if (pixel_format && *pixel_format != PixelFormat::RGB24 &&
         *pixel_format != PixelFormat::GRAY8 && *pixel_format != PixelFormat::YUV420P &&
         *pixel_format != PixelFormat::NV12)

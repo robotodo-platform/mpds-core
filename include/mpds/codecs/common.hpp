@@ -34,7 +34,7 @@ struct DataConfig {
 using CodecConfig = std::variant<VideoConfig, DataConfig>;
 using EncodedSample = ::mpds::EncodedSample<CodecConfig>;
 using VideoSample = ::mpds::EncodedSample<VideoConfig>;
-using DataSample = ::mpds::EncodedSample<DataConfig>;
+using EncodedDataSample = ::mpds::EncodedSample<DataConfig>;
 
 struct VideoFrame {
     std::shared_ptr<const Image> image;
@@ -42,7 +42,7 @@ struct VideoFrame {
     std::optional<utils::Fraction> duration;
 };
 
-struct DataFrame {
+struct DataSample {
     Value value;
     utils::Fraction timestamp;
     std::optional<utils::Fraction> duration;
@@ -111,7 +111,7 @@ class VideoEncoder {
 };
 
 // Requested encoder identity; the encoder reports its actual decoder
-// configuration through DataSample, just like a video encoder.
+// configuration through EncodedDataSample, just like a video encoder.
 // Same submit/receive, configuration, and lifecycle roles as the video
 // interfaces. Synchronous codecs can produce output immediately; no pipeline,
 // worker, or queue implementation is required by this contract.
@@ -120,8 +120,8 @@ class DataEncoder {
     virtual ~DataEncoder() = default;
     virtual CodecState state() const noexcept = 0;
     virtual void configure() = 0;
-    virtual void encode(DataFrame frame) = 0;
-    virtual std::optional<DataSample> try_receive() = 0;
+    virtual void encode(DataSample frame) = 0;
+    virtual std::optional<EncodedDataSample> try_receive() = 0;
     virtual utils::Task<void> flush() = 0;
     virtual void reset() = 0;
     virtual void close() noexcept = 0;
@@ -131,8 +131,8 @@ class DataDecoder {
   public:
     virtual ~DataDecoder() = default;
     virtual CodecState state() const noexcept = 0;
-    virtual void decode(DataSample sample) = 0;
-    virtual std::optional<DataFrame> try_receive() = 0;
+    virtual void decode(EncodedDataSample sample) = 0;
+    virtual std::optional<DataSample> try_receive() = 0;
     virtual utils::Task<void> flush() = 0;
     virtual void reset() = 0;
     virtual void close() noexcept = 0;

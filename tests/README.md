@@ -21,8 +21,8 @@ CTest enumerates the executables automatically, not individual assertions.
 - `test_container/fixtures/`: shared multi-codec MP4 input and its
   generation script. Container, codec, and JSON integration tests consume
   this same file; it is not an MPDS Dataset golden fixture.
-- ArrayCodec wire-format golden bytes live directly in
-  `test_codecs/test_data_arraycodec/test_protocol.cpp`, without file indirection.
+- ArrayCodec has one standalone encode/decode roundtrip in
+  `test_codecs/test_data_arraycodec/test_protocol.cpp`, without a fixture or Dataset setup.
 - `test_codecs/test_av_webcodecs/`: C++ WASM fixtures compiled by the standalone
   Emscripten test project; browser runtime tests are not registered here.
 - `test_codecs/test_av_gstreamer/`: GStreamer-specific C++ tests; hardware

@@ -50,7 +50,7 @@ class DatasetFixture {
         if (!codec || !info.timescale)
             throw std::invalid_argument("video track requires a codec and positive timescale");
         auto spec = schema_.value_or(DatasetSpec{});
-        if (spec.columns.contains(name))
+        if (spec.v2().columns.contains(name))
             throw std::invalid_argument("duplicate fixture column: " + name);
         const auto& config = codec->config();
         if (!config.width || !config.height)
@@ -59,7 +59,7 @@ class DatasetFixture {
         auto shape = std::vector<std::size_t>{config.height, config.width};
         if (mode == PixelFormat::RGB)
             shape.push_back(3);
-        spec.columns.emplace(name, ImageSpec{.shape = std::move(shape), .pixel_format = mode});
+        spec.v2().columns.emplace(name, ImageSpec{.shape = std::move(shape), .pixel_format = mode});
         schema_ = std::move(spec);
         auto& column = options_.column_options[name];
         column.timescale = info.timescale;
@@ -79,7 +79,7 @@ class DatasetFixture {
             throw std::invalid_argument("invalid source video track or decoder");
         const auto& track = tracks[index];
         auto spec = schema_.value_or(DatasetSpec{});
-        if (!spec.columns.contains(name)) {
+        if (!spec.v2().columns.contains(name)) {
             if (source_->metadata("mpds_metadata"))
                 throw std::invalid_argument("source track is not declared in the MPDS spec: " +
                                             name);
@@ -91,12 +91,12 @@ class DatasetFixture {
             const auto& video = std::get<codecs::VideoConfig>(*description);
             if (!video.width || !video.height)
                 throw std::invalid_argument("source video track has no dimensions");
-            spec.columns.emplace(
+            spec.v2().columns.emplace(
                 name, ImageSpec{.shape = std::vector<std::size_t>{video.height, video.width, 3},
                                 .pixel_format = PixelFormat::RGB});
         } else {
-            const auto expected = spec.columns.find(name);
-            if (expected == spec.columns.end())
+            const auto expected = spec.v2().columns.find(name);
+            if (expected == spec.v2().columns.end())
                 throw std::invalid_argument("attached codec requires an image column: " + name);
             const auto& [column_name, type] = *expected;
             if (!std::holds_alternative<ImageSpec>(type))
@@ -169,7 +169,7 @@ class DatasetFixture {
             throw std::logic_error("fixture requires a V2 DatasetSpec");
         auto options = options_;
         options.spec = *schema_;
-        for (const auto& [name, dtype] : schema_->columns) {
+        for (const auto& [name, dtype] : schema_->v2().columns) {
             auto found = encoders_.find(name);
             std::shared_ptr<CodecCollector> codec;
             if (found != encoders_.end()) {
@@ -223,7 +223,7 @@ class DatasetFixture {
         if (!schema_)
             throw std::logic_error("fixture requires a V2 DatasetSpec");
         OpenOptions options{.column_options = decoder_options_};
-        for (const auto& [name, dtype] : schema_->columns) {
+        for (const auto& [name, dtype] : schema_->v2().columns) {
             auto found = decoders_.find(name);
             std::shared_ptr<CodecCollector> codec;
             if (found != decoders_.end()) {

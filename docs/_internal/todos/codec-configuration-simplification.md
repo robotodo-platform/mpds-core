@@ -125,3 +125,14 @@ parameter-set semantics, required MP4 codec private data, and WebCodecs'
 need for concrete codec strings internally. Avoid duplicate paths, new codec
 hierarchies, or speculative compatibility code. Review qualified constraint
 semantics before implementing; then add focused regression coverage.
+
+## Deferred: Jetson V4L2 CUDA device-index warning (16 November 2026)
+
+- Selecting `DeviceType::CUDA` should choose available NVIDIA hardware codecs on
+  Jetson Orin, without requiring an explicit device index.
+- V4L2 ignores a supplied GPU index rather than injecting `gpu-id` or
+  rejecting the request. The decoder's native output memory remains an
+  implementation detail.
+- TODO: Issue a backend warning if a nonzero index is supplied but cannot be
+  honored. Defer until an appropriate logging mechanism exists; do not add
+  `std::cout`/`std::cerr` just for this warning.

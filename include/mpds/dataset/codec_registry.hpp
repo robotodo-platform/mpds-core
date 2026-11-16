@@ -56,12 +56,12 @@ class DatasetCodecRegistry {
                                  const ColumnOpenOptions& options) const;
     // Prefer the datatype's registered default only when it supports the stored format.
     // Otherwise, find a compatible implementation by the stored codec identifier.
-    codecs::Decoder make_decoder(const DType& type, const codecs::CodecConfig& config,
+    codecs::Decoder make_decoder(const DataSpec& type, const codecs::CodecConfig& config,
                                  ColumnOpenOptions options) const;
 
     // A missing selector is resolved from the column type here, not in Dataset.
-    codecs::Encoder make_encoder(const DType& type, ColumnCreateOptions options) const;
-    codecs::Decoder make_decoder(const DType& type, ColumnOpenOptions options) const;
+    codecs::Encoder make_encoder(const DataSpec& type, ColumnCreateOptions options) const;
+    codecs::Decoder make_decoder(const DataSpec& type, ColumnOpenOptions options) const;
 
     // Immutable built-ins shared by Datasets that do not supply a registry.
     static std::shared_ptr<const DatasetCodecRegistry> defaults();

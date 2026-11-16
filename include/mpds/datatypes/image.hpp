@@ -20,9 +20,12 @@ enum class PixelFormat {
 
 class Image;
 
-struct ImageSpec {
+struct ImageSpec : detail::FixedDataSpec<DataType::Image> {
     std::optional<std::vector<std::size_t>> shape;
     std::optional<PixelFormat> pixel_format;
+
+    static ImageSpec parse(const jsoncons::ojson&);
+    jsoncons::ojson serialize() const;
 
     // Validate the descriptor itself and, when supplied, an image against it.
     void validate() const;

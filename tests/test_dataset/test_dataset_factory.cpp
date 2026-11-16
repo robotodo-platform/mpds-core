@@ -4,13 +4,9 @@
 #include <atomic>
 #include <cassert>
 #include <cmath>
-#include <type_traits>
 
 using namespace mpds;
 using namespace mpds::test;
-
-static_assert(std::is_aggregate_v<CreateOptions>);
-static_assert(std::is_aggregate_v<OpenOptions>);
 
 namespace {
 

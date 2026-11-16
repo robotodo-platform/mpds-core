@@ -82,8 +82,9 @@ int main(int argc, char** argv) {
     });
 
     mpds::CreateOptions options;
-    options.spec.columns.emplace("sample_data", mpds::DataType::Object);
-    options.spec.columns.emplace(
+    options.spec.v2().columns.emplace("sample_data", mpds::ScalarSpec{
+        mpds::CommonDataSpec{.type = mpds::DataType::Object}});
+    options.spec.v2().columns.emplace(
         "sample_video",
         mpds::ImageSpec{.shape = std::vector<std::size_t>{height, width, 3},
                         .pixel_format = mpds::PixelFormat::RGB24});

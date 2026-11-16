@@ -19,7 +19,7 @@ namespace mpds {
 
 namespace {
 
-CodecCategory codec_category(const DType& spec) {
+CodecCategory codec_category(const DataSpec& spec) {
     return std::visit(
         [](const auto& dtype) -> CodecCategory {
             using T = std::decay_t<decltype(dtype)>;
@@ -27,8 +27,8 @@ CodecCategory codec_category(const DType& spec) {
                 return CodecCategory::Image;
             if constexpr (std::is_same_v<T, TensorSpec>)
                 return CodecCategory::Tensor;
-            if constexpr (std::is_same_v<T, DataType>)
-                return dtype == DataType::Object ? CodecCategory::Object : CodecCategory::Scalar;
+            if constexpr (std::is_same_v<T, ScalarSpec>)
+                return dtype.type == DataType::Object ? CodecCategory::Object : CodecCategory::Scalar;
         },
         spec);
 }
@@ -290,7 +290,7 @@ codecs::Decoder DatasetCodecRegistry::make_decoder(const codecs::CodecConfig& co
     return decoder;
 }
 
-codecs::Decoder DatasetCodecRegistry::make_decoder(const DType& type,
+codecs::Decoder DatasetCodecRegistry::make_decoder(const DataSpec& type,
                                                   const codecs::CodecConfig& config,
                                                   ColumnOpenOptions options) const {
     if (options.decoder.empty()) {
@@ -315,7 +315,7 @@ codecs::Decoder DatasetCodecRegistry::make_decoder(const DType& type,
     return this->make_decoder(config, options);
 }
 
-codecs::Encoder DatasetCodecRegistry::make_encoder(const DType& type,
+codecs::Encoder DatasetCodecRegistry::make_encoder(const DataSpec& type,
                                                    ColumnCreateOptions options) const {
     if (options.encoder.empty()) {
         std::shared_lock lock(this->mutex_);
@@ -327,7 +327,7 @@ codecs::Encoder DatasetCodecRegistry::make_encoder(const DType& type,
     return this->make_encoder(options);
 }
 
-codecs::Decoder DatasetCodecRegistry::make_decoder(const DType& type,
+codecs::Decoder DatasetCodecRegistry::make_decoder(const DataSpec& type,
                                                    ColumnOpenOptions options) const {
     if (options.decoder.empty()) {
         std::shared_lock lock(this->mutex_);

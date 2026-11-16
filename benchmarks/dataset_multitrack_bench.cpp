@@ -50,7 +50,7 @@ double run_once(std::size_t tracks, int bframes) {
         {"key-int-max", "16"}};
     for (std::size_t track = 0; track < tracks; ++track) {
         const auto name = "camera" + std::to_string(track);
-        options.spec.columns.emplace(
+        options.spec.v2().columns.emplace(
             name, mpds::ImageSpec{.shape = std::vector<std::size_t>{height, width, 3},
                                   .pixel_format = mpds::PixelFormat::RGB});
         options.column_options.emplace(

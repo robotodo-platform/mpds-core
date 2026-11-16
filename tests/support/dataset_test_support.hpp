@@ -38,7 +38,7 @@ inline ImageSpec video_image_spec() {
 inline DatasetSpec video_schema(std::initializer_list<std::string> columns) {
     DatasetSpec spec;
     for (const auto& name : columns)
-        spec.columns.emplace(name, video_image_spec());
+        spec.v2().columns.emplace(name, video_image_spec());
     return spec;
 }
 

@@ -4,13 +4,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <dlpack/dlpack.h>
+#include <jsoncons/json.hpp>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 namespace mpds {
 
-// Logical types used by tensor element and Dataset column descriptions.
+// Canonical logical datatype identities.
 enum class DataType {
     Bool,
     Int8,
@@ -27,11 +29,57 @@ enum class DataType {
     String,
     Bytes,
     Object,
+    Tensor,
+    Image,
 };
 
-struct TensorSpec {
+DataType parse_data_type(std::string_view);
+std::string_view data_type_name(DataType);
+std::vector<std::size_t> parse_shape(const jsoncons::ojson&);
+jsoncons::ojson serialize_shape(const std::vector<std::size_t>&);
+
+struct CommonDataSpec {
+    DataType type = DataType::Fraction;
+    std::optional<jsoncons::ojson> user_data;
+
+    static CommonDataSpec parse(const jsoncons::ojson&);
+    jsoncons::ojson serialize() const;
+    void validate() const;
+
+    bool operator==(const CommonDataSpec&) const = default;
+};
+
+// Give specialized aggregate specs a fixed default type while preserving
+// named-field initialization for their optional constraints.
+namespace detail {
+template <DataType Type> struct FixedDataSpec : CommonDataSpec {
+    FixedDataSpec() {
+        type = Type;
+    }
+
+    bool operator==(const FixedDataSpec&) const = default;
+};
+} // namespace detail
+
+struct ScalarSpec : CommonDataSpec {
+    static ScalarSpec parse(const jsoncons::ojson&);
+    jsoncons::ojson serialize() const;
+    void validate() const;
+
+    bool operator==(const ScalarSpec&) const = default;
+};
+
+class Tensor;
+
+struct TensorSpec : detail::FixedDataSpec<DataType::Tensor> {
+    // Empty shape and missing dtype mean an unconstrained tensor shape/type.
     std::vector<std::size_t> shape;
-    DataType dtype;
+    std::optional<DataType> dtype;
+
+    static TensorSpec parse(const jsoncons::ojson&);
+    jsoncons::ojson serialize() const;
+    void validate() const;
+    void validate(const Tensor& tensor) const;
 
     bool operator==(const TensorSpec&) const = default;
 };

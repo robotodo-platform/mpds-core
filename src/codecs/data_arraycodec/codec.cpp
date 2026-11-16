@@ -219,14 +219,14 @@ void ArrayCodecEncoder::configure() {
     state_ = CodecState::Configured;
 }
 
-void ArrayCodecEncoder::encode(DataFrame frame) {
+void ArrayCodecEncoder::encode(DataSample frame) {
     if (state_ != CodecState::Configured)
         throw std::logic_error("arraycodec encoder is not configured");
     const auto* tensor = std::get_if<Tensor>(&frame.value);
     if (!tensor)
         throw std::invalid_argument("arraycodec encoder expects a Tensor");
     auto payload = serialize(*tensor);
-    DataSample sample;
+    EncodedDataSample sample;
     if (emit_config_)
         sample.config = DataConfig{.codec_uri = std::string(CodecUri)};
     sample.packet = Packet{.data = std::move(payload),
@@ -235,7 +235,7 @@ void ArrayCodecEncoder::encode(DataFrame frame) {
     emit_config_ = false;
 }
 
-std::optional<DataSample> ArrayCodecEncoder::try_receive() {
+std::optional<EncodedDataSample> ArrayCodecEncoder::try_receive() {
     if (output_.empty())
         return std::nullopt;
     auto sample = std::move(output_.front());
@@ -262,7 +262,7 @@ void ArrayCodecEncoder::close() noexcept {
     state_ = CodecState::Closed;
 }
 
-void ArrayCodecDecoder::decode(DataSample sample) {
+void ArrayCodecDecoder::decode(EncodedDataSample sample) {
     if (state_ == CodecState::Closed)
         throw std::logic_error("arraycodec decoder is closed");
     if (!sample.config && !sample.packet)
@@ -281,7 +281,7 @@ void ArrayCodecDecoder::decode(DataSample sample) {
                        .timestamp = packet.timestamp, .duration = packet.duration});
 }
 
-std::optional<DataFrame> ArrayCodecDecoder::try_receive() {
+std::optional<DataSample> ArrayCodecDecoder::try_receive() {
     if (output_.empty())
         return std::nullopt;
     auto frame = std::move(output_.front());

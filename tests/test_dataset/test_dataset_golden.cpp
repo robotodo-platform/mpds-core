@@ -1,7 +1,5 @@
-#include "mpds/container/mp4.hpp"
 #include "mpds/dataset.hpp"
 #include "mpds/datatypes/image.hpp"
-#include "mpds/utils/io.hpp"
 
 #include <jsoncons/json.hpp>
 #include <algorithm>
@@ -11,6 +9,7 @@
 #include <cstdint>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <span>
 #include <string>
@@ -65,26 +64,13 @@ void check_video(const Value& value, int marker) {
 void check_version(const std::string& version, const Json& oracle) {
     const auto path =
         std::string(MPDS_DATASET_FIXTURE_DIR) + "/dataset_" + version + ".mpds.mp4";
-    container::MP4Container mp4(std::make_shared<utils::DiskFile>(path));
-    const auto tracks = mp4.tracks();
-    assert(tracks.size() == 2);
-    assert(tracks[0].kind == container::MP4Container::TrackKind::Data);
-    assert(tracks[1].kind == container::MP4Container::TrackKind::Video);
-    assert(tracks[0].timescale != tracks[1].timescale);
-    assert(mp4.count_samples(0) == oracle.at("sample_data").at("samples").size());
-    assert(mp4.count_samples(1) == oracle.at("sample_video").at("samples").size());
-    assert(mp4.read(0, 0).config.has_value() == (version == "v2"));
-
-    // VFR is part of the golden contract, not merely a generator option.
-    const auto video_times = mp4.presentation_times(1);
-    assert(video_times.size() >= 20);
-    assert(video_times[1] - video_times[0] != video_times[2] - video_times[1]);
-
     auto reader = Dataset::open(path).get();
-    const auto& schema = reader->spec().columns;
+    const auto schema = reader->spec().version.major == 1
+                            ? std::get<DatasetSpecV1>(reader->spec().data).to_v2().columns
+                            : reader->spec().v2().columns;
     assert(schema.size() == 2);
     assert(schema.contains("sample_video") && schema.contains("sample_data"));
-    assert(schema.at("sample_data") == DType{DataType::Object});
+    assert(schema.at("sample_data") == DataSpec{ScalarSpec{CommonDataSpec{.type = DataType::Object}}});
     const auto& video_spec = std::get<ImageSpec>(schema.at("sample_video"));
     assert(video_spec.pixel_format == PixelFormat::RGB24);
 
@@ -125,11 +111,21 @@ void check_version(const std::string& version, const Json& oracle) {
     check_video(batch[1].at("sample_video"), video_samples.at(0).at("marker").as<int>());
     check_video(batch[2].at("sample_video"), video_samples.at(12).at("marker").as<int>());
 
-    std::size_t traversed = 0;
+    // Verify every persisted sample's timestamp through the Dataset API.
+    // This also detects missing frames, duplicated samples and lost VFR timing.
+    std::map<std::string, std::vector<Timestamp>> observed;
     auto range = reader->read_range();
     while (auto sample = range.next().get()) {
         assert(sample->column == "sample_video" || sample->column == "sample_data");
-        ++traversed;
+        observed[sample->column].push_back(sample->timestamp);
+    }
+    std::size_t traversed = 0;
+    for (const auto& name : {"sample_video", "sample_data"}) {
+        std::vector<Timestamp> expected;
+        for (const auto& sample : oracle.at(name).at("samples").array_range())
+            expected.push_back(timestamp(sample));
+        assert(observed.at(name) == expected);
+        traversed += expected.size();
     }
     assert(traversed == count);
     reader->close().get();

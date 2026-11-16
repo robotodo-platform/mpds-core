@@ -18,14 +18,14 @@ void JsonEncoder::configure() {
     this->state_ = CodecState::Configured;
 }
 
-void JsonEncoder::encode(DataFrame frame) {
+void JsonEncoder::encode(DataSample frame) {
     if (this->state_ != CodecState::Configured)
         throw std::logic_error("JSON encoder is not configured");
     const auto* object = std::get_if<Object>(&frame.value);
     if (!object)
         throw std::invalid_argument("JSON encoder expects a structured JSON value");
     const auto encoded = object->to_string();
-    DataSample sample;
+    EncodedDataSample sample;
     if (this->emit_config_)
         sample.config = DataConfig{.codec_uri = std::string(JsonCodecUri)};
     sample.packet = Packet{
@@ -37,7 +37,7 @@ void JsonEncoder::encode(DataFrame frame) {
     this->emit_config_ = false;
 }
 
-std::optional<DataSample> JsonEncoder::try_receive() {
+std::optional<EncodedDataSample> JsonEncoder::try_receive() {
     if (this->output_.empty())
         return std::nullopt;
     auto sample = std::move(this->output_.front());
@@ -64,7 +64,7 @@ void JsonEncoder::close() noexcept {
     this->state_ = CodecState::Closed;
 }
 
-void JsonDecoder::decode(DataSample sample) {
+void JsonDecoder::decode(EncodedDataSample sample) {
     if (this->state_ == CodecState::Closed)
         throw std::logic_error("JSON decoder is closed");
     if (!sample.config && !sample.packet)
@@ -91,7 +91,7 @@ void JsonDecoder::decode(DataSample sample) {
     }
 }
 
-std::optional<DataFrame> JsonDecoder::try_receive() {
+std::optional<DataSample> JsonDecoder::try_receive() {
     if (this->output_.empty())
         return std::nullopt;
     auto frame = std::move(this->output_.front());

@@ -1,4 +1,4 @@
-# P0 — Image / tensor interoperability
+# P1.5 Enhancement — Image / tensor interoperability
 
 **Status (7 November 2026):** CPU interop and native CUDA RGB24 input/output
 are implemented and verified on RTX 4060, including CuPy DLPack import,
@@ -97,7 +97,7 @@ test consumer behavior instead of promising enforced immutability.
   without conversion, and this allocation is allowed by the `.tensor()`
   contract. No misleading zero-copy claim.
 
-## P0 validation gates (x86/RTX 4060; Jetson deferred)
+## P1.5 validation gates (enhancement; outside M1)
 
 1. CPU: NumPy and C++ RGB24/GRAY8 producer/consumer pointer identity on
    compatible layouts, strided rows, dtype/shape/stride preservation,

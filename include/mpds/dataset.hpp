@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mpds/codecs/common.hpp"
 #include "mpds/datatypes/image.hpp"
 #include "mpds/datatypes/value.hpp"
 #include "mpds/datatypes/tensor.hpp"
@@ -141,6 +142,14 @@ class Dataset {
   private:
     void initialize(DatasetSpec spec, const std::map<std::string, ColumnCreateOptions>& options,
                     const DatasetCodecRegistry& registry);
+    void open_column(const std::string& name, const DataSpec& dtype, std::size_t track,
+                     const OpenOptions& options,
+                     std::shared_ptr<const DatasetCodecRegistry> registry,
+                     std::optional<codecs::CodecConfig> config_override = {});
+    void _open_v1(const DatasetSpecV1& spec, const OpenOptions& options,
+                  std::shared_ptr<const DatasetCodecRegistry> registry);
+    void _open_v2(const DatasetSpecV2& spec, const OpenOptions& options,
+                  std::shared_ptr<const DatasetCodecRegistry> registry);
     void set_schema(DatasetSpec spec);
     Dataset();
     utils::Task<Row> read_row(Timestamp timestamp, std::optional<std::vector<std::string>> columns,
@@ -167,6 +176,7 @@ class Dataset {
     std::deque<std::uint64_t> write_waiters_;
     std::exception_ptr close_error_;
     DatasetSpec spec_;
+    std::map<std::string, DataSpec> columns_;
     std::unordered_map<std::string, std::unique_ptr<container::MP4TrackEncoder>> writers_;
     std::unordered_map<std::string, std::unique_ptr<container::MP4TrackDecoder>> readers_;
     bool closed_ = false;

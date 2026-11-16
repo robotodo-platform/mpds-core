@@ -104,7 +104,7 @@ void test_main(int, char**) {
     cuda_check(cuInit(0));
     auto file = std::make_shared<utils::MemoryFile>();
     CreateOptions create;
-    create.spec.columns.emplace("camera",
+    create.spec.v2().columns.emplace("camera",
                                      ImageSpec{.shape = std::vector<std::size_t>{180, 320, 3},
                                                .pixel_format = PixelFormat::RGB24});
     create.column_options["camera"].encoder = "gstreamer:nvh264enc";

@@ -54,7 +54,7 @@ void test_main(int argc, char** argv) {
 
     {
         auto dataset = open_dataset(memory);
-        assert(dataset->spec().columns.size() == 1);
+        assert(dataset->spec().v2().columns.size() == 1);
         assert(std::abs(int(pixel(dataset->read(stamp).get().at("video"))) - 42) <= 3);
         assert(dataset->read(Timestamp(4, 25)).get().empty());
         dataset->close().get();
