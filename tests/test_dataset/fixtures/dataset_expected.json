@@ -1,0 +1,314 @@
+{
+  "seed": 1297106003,
+  "sample_video": {
+    "shape": [
+      64,
+      96,
+      3
+    ],
+    "pixel_format": "rgb24",
+    "time_base": "1/1000",
+    "source": "lcg32-msb-rgb24; state = (state * 1664525 + 1013904223) modulo 2^32; sequential across frames; patch [12:28,12:28,:] overwritten with marker",
+    "samples": [
+      {
+        "time": "30/1000",
+        "marker": 18
+      },
+      {
+        "time": "66/1000",
+        "marker": 24
+      },
+      {
+        "time": "117/1000",
+        "marker": 30
+      },
+      {
+        "time": "144/1000",
+        "marker": 36
+      },
+      {
+        "time": "177/1000",
+        "marker": 42
+      },
+      {
+        "time": "211/1000",
+        "marker": 48
+      },
+      {
+        "time": "256/1000",
+        "marker": 54
+      },
+      {
+        "time": "301/1000",
+        "marker": 60
+      },
+      {
+        "time": "344/1000",
+        "marker": 66
+      },
+      {
+        "time": "390/1000",
+        "marker": 72
+      },
+      {
+        "time": "427/1000",
+        "marker": 78
+      },
+      {
+        "time": "460/1000",
+        "marker": 84
+      },
+      {
+        "time": "507/1000",
+        "marker": 90
+      },
+      {
+        "time": "550/1000",
+        "marker": 96
+      },
+      {
+        "time": "591/1000",
+        "marker": 102
+      },
+      {
+        "time": "628/1000",
+        "marker": 108
+      },
+      {
+        "time": "660/1000",
+        "marker": 114
+      },
+      {
+        "time": "714/1000",
+        "marker": 120
+      },
+      {
+        "time": "746/1000",
+        "marker": 126
+      },
+      {
+        "time": "790/1000",
+        "marker": 132
+      },
+      {
+        "time": "838/1000",
+        "marker": 138
+      },
+      {
+        "time": "876/1000",
+        "marker": 144
+      },
+      {
+        "time": "921/1000",
+        "marker": 150
+      },
+      {
+        "time": "971/1000",
+        "marker": 156
+      }
+    ]
+  },
+  "sample_data": {
+    "time_base": "1/10000",
+    "samples": [
+      {
+        "time": "300/10000",
+        "json": {
+          "index": 0,
+          "label": "噪声-0 / 🧪",
+          "enabled": true,
+          "nested": {
+            "id": 7,
+            "values": [
+              0,
+              0,
+              0
+            ],
+            "optional": null
+          },
+          "text": "π / 帧 / 😀"
+        }
+      },
+      {
+        "time": "550/10000",
+        "json": {
+          "index": 1,
+          "label": "噪声-1 / 🧪",
+          "enabled": false,
+          "nested": {
+            "id": 8,
+            "values": [
+              1,
+              -1,
+              1
+            ],
+            "optional": null
+          },
+          "text": "vfr-test"
+        }
+      },
+      {
+        "time": "1100/10000",
+        "json": {
+          "index": 2,
+          "label": "噪声-2 / 🧪",
+          "enabled": true,
+          "nested": {
+            "id": 11,
+            "values": [
+              2,
+              -2,
+              4
+            ],
+            "optional": null
+          },
+          "text": "vfr-test"
+        }
+      },
+      {
+        "time": "1440/10000",
+        "json": {
+          "index": 3,
+          "label": "噪声-3 / 🧪",
+          "enabled": false,
+          "nested": {
+            "id": 16,
+            "values": [
+              3,
+              -3,
+              9
+            ],
+            "optional": null
+          },
+          "text": "π / 帧 / 😀"
+        }
+      },
+      {
+        "time": "1815/10000",
+        "json": {
+          "index": 4,
+          "label": "噪声-4 / 🧪",
+          "enabled": true,
+          "nested": {
+            "id": 23,
+            "values": [
+              4,
+              -4,
+              16
+            ],
+            "optional": null
+          },
+          "text": "vfr-test"
+        }
+      },
+      {
+        "time": "2893/10000",
+        "json": {
+          "index": 5,
+          "label": "噪声-5 / 🧪",
+          "enabled": false,
+          "nested": {
+            "id": 32,
+            "values": [
+              5,
+              -5,
+              25
+            ],
+            "optional": null
+          },
+          "text": "vfr-test"
+        }
+      },
+      {
+        "time": "4200/10000",
+        "json": {
+          "index": 6,
+          "label": "噪声-6 / 🧪",
+          "enabled": true,
+          "nested": {
+            "id": 43,
+            "values": [
+              6,
+              -6,
+              36
+            ],
+            "optional": null
+          },
+          "text": "π / 帧 / 😀"
+        }
+      },
+      {
+        "time": "5500/10000",
+        "json": {
+          "index": 7,
+          "label": "噪声-7 / 🧪",
+          "enabled": false,
+          "nested": {
+            "id": 56,
+            "values": [
+              7,
+              -7,
+              49
+            ],
+            "optional": null
+          },
+          "text": "vfr-test"
+        }
+      },
+      {
+        "time": "6600/10000",
+        "json": {
+          "index": 8,
+          "label": "噪声-8 / 🧪",
+          "enabled": true,
+          "nested": {
+            "id": 71,
+            "values": [
+              8,
+              -8,
+              64
+            ],
+            "optional": null
+          },
+          "text": "vfr-test"
+        }
+      },
+      {
+        "time": "7315/10000",
+        "json": {
+          "index": 9,
+          "label": "噪声-9 / 🧪",
+          "enabled": false,
+          "nested": {
+            "id": 88,
+            "values": [
+              9,
+              -9,
+              81
+            ],
+            "optional": null
+          },
+          "text": "π / 帧 / 😀"
+        }
+      },
+      {
+        "time": "9000/10000",
+        "json": {
+          "index": 10,
+          "label": "噪声-10 / 🧪",
+          "enabled": true,
+          "nested": {
+            "id": 107,
+            "values": [
+              10,
+              -10,
+              100
+            ],
+            "optional": null
+          },
+          "text": "vfr-test"
+        }
+      }
+    ]
+  }
+}

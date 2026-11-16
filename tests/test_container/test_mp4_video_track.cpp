@@ -99,21 +99,21 @@ void verify_data_track_decoder(const utils::Schedule& schedule) {
 }
 
 void verify_config_override() {
-    // gpmd has no recognized MP4 codec description, so a caller-supplied
-    // configuration is required to decode it.
+    // The v1 sample entry has no recognized codec configuration, so a
+    // caller-supplied configuration is required to decode its data track.
     MP4Container legacy(std::make_shared<utils::DiskFile>(
-        std::string(MPDS_FIXTURE_DIR) + "/legacy.mpds.mp4"));
-    assert(legacy.tracks()[1].kind == TrackKind::Data);
+        std::string(MPDS_DATASET_FIXTURE_DIR) + "/dataset_v1.mpds.mp4"));
+    assert(legacy.tracks()[0].kind == TrackKind::Data);
     const auto json_config = codecs::CodecConfig{
         codecs::DataConfig{.codec_uri = "urn:ietf:rfc:8259"}};
     auto json_decoder = [](const codecs::CodecConfig&) {
         return codecs::Decoder{std::make_unique<codecs::JsonDecoder>()};
     };
     {
-        MP4TrackDecoder no_override(legacy, 1, json_decoder);
+        MP4TrackDecoder no_override(legacy, 0, json_decoder);
         bool unsupported = false;
         try {
-            (void)no_override.read(utils::Fraction(0, 1), MP4Container::SearchMode::Exact).get();
+            (void)no_override.read(utils::Fraction(3, 100), MP4Container::SearchMode::Exact).get();
         } catch (const UnsupportedError&) {
             unsupported = true;
         }
@@ -121,16 +121,16 @@ void verify_config_override() {
         no_override.close().get();
     }
     {
-        MP4TrackDecoder override(legacy, 1, json_decoder, json_config);
+        MP4TrackDecoder override(legacy, 0, json_decoder, json_config);
         const auto value =
-            override.read(utils::Fraction(0, 1), MP4Container::SearchMode::Exact).get();
-        assert(value && std::get<Object>(*value) == Object::parse(R"({"label":"first"})"));
+            override.read(utils::Fraction(3, 100), MP4Container::SearchMode::Exact).get();
+        assert(value && std::get<Object>(*value).at("index").as<int>() == 0);
         override.close().get();
     }
     {
         bool rejected = false;
         try {
-            MP4TrackDecoder wrong_kind(legacy, 1, json_decoder,
+            MP4TrackDecoder wrong_kind(legacy, 0, json_decoder,
                 codecs::CodecConfig{codecs::VideoConfig{.codec_id = "avc1"}});
         } catch (const std::invalid_argument&) {
             rejected = true;

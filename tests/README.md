@@ -14,7 +14,15 @@ converts only `mpds::UnsupportedError` to skip exit code 77; CTest uses
 CTest enumerates the executables automatically, not individual assertions.
 
 - `support/`: reusable C++ test-only helpers; not standalone tests.
-- `fixtures/`: reusable data for tests, such as MP4 and MessagePack files.
+- `test_dataset/fixtures/`: the two versioned MPDS datasets and one
+  independent logical ground-truth manifest. Each writer has its own
+  generation project (`v1/pixi.toml`, `v2/CMakeLists.txt`); generators are
+  never run by CTest.
+- `test_container/fixtures/`: shared multi-codec MP4 input and its
+  generation script. Container, codec, and JSON integration tests consume
+  this same file; it is not an MPDS Dataset golden fixture.
+- ArrayCodec wire-format golden bytes live directly in
+  `test_codecs/test_data_arraycodec/test_protocol.cpp`, without file indirection.
 - `test_codecs/test_av_webcodecs/`: C++ WASM fixtures compiled by the standalone
   Emscripten test project; browser runtime tests are not registered here.
 - `test_codecs/test_av_gstreamer/`: GStreamer-specific C++ tests; hardware

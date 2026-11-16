@@ -29,7 +29,7 @@ void test_main(int, char**) {
     assert(!encoder.try_receive());
 
     // Compose JSON and an existing, independently encoded H.264 stream.
-    std::ifstream fixture(std::string(MPDS_FIXTURE_DIR) + "/multi_codec.mp4", std::ios::binary);
+    std::ifstream fixture(std::string(MPDS_CONTAINER_FIXTURE_DIR) + "/multi_codec.mp4", std::ios::binary);
     assert(fixture.good());
     auto source_file = std::make_shared<utils::MemoryFile>();
     const Bytes source_bytes(std::istreambuf_iterator<char>{fixture}, {});

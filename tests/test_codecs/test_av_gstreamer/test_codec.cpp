@@ -523,7 +523,7 @@ void test_typed_ordered_reconfigure() {
 // without losing frames or invalidating caller-owned output.
 void test_typed_decoder_reuse() {
     using namespace mpds::codecs;
-    std::ifstream file(std::string(MPDS_FIXTURE_DIR) + "/multi_codec.mp4", std::ios::binary);
+    std::ifstream file(std::string(MPDS_CONTAINER_FIXTURE_DIR) + "/multi_codec.mp4", std::ios::binary);
     auto io = std::make_shared<mpds::utils::MemoryFile>();
     const Bytes bytes(std::istreambuf_iterator<char>{file}, {});
     io->write_at(0, bytes);
@@ -683,7 +683,7 @@ void test_avc3_sample_entry_from_caps() {
 }
 
 void test_native_image_output() {
-    std::ifstream file(std::string(MPDS_FIXTURE_DIR) + "/multi_codec.mp4", std::ios::binary);
+    std::ifstream file(std::string(MPDS_CONTAINER_FIXTURE_DIR) + "/multi_codec.mp4", std::ios::binary);
     const mpds::Bytes bytes(std::istreambuf_iterator<char>{file}, {});
     auto io = std::make_shared<mpds::utils::MemoryFile>();
     io->write_at(0, bytes);
@@ -938,7 +938,7 @@ void test_native_planar_images() {
 }
 
 void test_mp4_decoder_bridge(bool minimal = false, int workers = 0) {
-    std::ifstream file(std::string(MPDS_FIXTURE_DIR) + "/multi_codec.mp4", std::ios::binary);
+    std::ifstream file(std::string(MPDS_CONTAINER_FIXTURE_DIR) + "/multi_codec.mp4", std::ios::binary);
     if (!file)
         throw std::runtime_error("MP4 codec fixture missing");
     const mpds::Bytes bytes(std::istreambuf_iterator<char>{file}, {});
@@ -985,7 +985,7 @@ void test_mp4_decoder_bridge(bool minimal = false, int workers = 0) {
 }
 
 void test_dataset_codec_read(std::size_t track_index, mpds::test::Pipeline pipeline) {
-    std::ifstream file(std::string(MPDS_FIXTURE_DIR) + "/multi_codec.mp4", std::ios::binary);
+    std::ifstream file(std::string(MPDS_CONTAINER_FIXTURE_DIR) + "/multi_codec.mp4", std::ios::binary);
     const mpds::Bytes bytes(std::istreambuf_iterator<char>{file}, {});
     auto io = std::make_shared<mpds::utils::MemoryFile>();
     io->write_at(0, bytes);
@@ -1011,7 +1011,7 @@ void test_dataset_codec_read(std::size_t track_index, mpds::test::Pipeline pipel
 // three B-frames and open GOPs. Its presentation-order raw output is decoded
 // by the FFmpeg command-line decoder, not by MPDS or GStreamer. Exercise
 // arbitrary seeks through Dataset and compare logical RGB pixels.
-void test_direct_ffmpeg_reference(const std::string& filename = std::string(MPDS_FIXTURE_DIR) +
+void test_direct_ffmpeg_reference(const std::string& filename = std::string(MPDS_CONTAINER_FIXTURE_DIR) +
                                                                 "/multi_codec.mp4",
                                   std::size_t track_index = 1, int random_queries = 80) {
 #ifdef MPDS_TEST_FFMPEG

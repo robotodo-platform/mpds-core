@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -99,31 +100,6 @@ void test_main(int, char**) {
     const codecs::CodecConfig first = data_config("urn:example:array:v1", {0, 1, 255});
     const codecs::CodecConfig second = data_config("urn:example:array:v2", {3, 4, 5});
 
-    // PyAV's bin_data stream produces a gpmd sample entry. GPAC can read its
-    // packets even though gpmd does not provide a recognized codec config.
-    {
-        std::ifstream fixture(std::string(MPDS_FIXTURE_DIR) + "/gpmd.mp4", std::ios::binary);
-        assert(fixture.good());
-        auto input = std::make_shared<utils::MemoryFile>();
-        input->write_at(0, Bytes(std::istreambuf_iterator<char>{fixture}, {}));
-        MP4Container unknown(input);
-        assert(unknown.tracks().size() == 1);
-        assert(unknown.tracks()[0].kind == TrackKind::Data);
-        assert(unknown.count_samples(0) == 3);
-        for (std::size_t i = 0; i < 3; ++i) {
-            const auto stored = unknown.read(0, i);
-            const auto value = std::string("{\"x\":") + std::to_string(i + 1) + "}";
-            assert(!stored.config);
-            assert(stored.packet);
-            assert(stored.packet->data == Bytes(value.begin(), value.end()));
-            assert(stored.packet->timestamp == ticks(static_cast<std::int64_t>(i * 10)));
-            assert(!unknown.read(0, i, false).config);
-        }
-        auto fork = unknown.fork_reader();
-        assert(fork->read(0, 1).packet->data == unknown.read(0, 1).packet->data);
-        assert(!fork->read(0, 1).config);
-    }
-
     // An unknown description can coexist with a recognized one. The original
     // stsd indices and configuration transitions must remain intact.
     {
@@ -139,10 +115,17 @@ void test_main(int, char**) {
         Bytes bytes(mixed->size());
         assert(mixed->read_at(0, bytes) == bytes.size());
         constexpr std::array<std::uint8_t, 4> urim{'u', 'r', 'i', 'm'};
-        constexpr std::array<std::uint8_t, 4> gpmd{'g', 'p', 'm', 'd'};
+        // Random but repeatable *unregistered* FourCC, not the real legacy
+        // gpmd format. The test must not depend on a known media type.
+        std::mt19937 rng{0x4d504453};
+        std::uniform_int_distribution<int> letter('A', 'Z');
+        std::array<std::uint8_t, 4> unknown{};
+        for (auto& c : unknown)
+            c = static_cast<std::uint8_t>(letter(rng));
+        assert(unknown != urim && unknown != (std::array<std::uint8_t, 4>{'g','p','m','d'}));
         const auto entry = std::search(bytes.begin(), bytes.end(), urim.begin(), urim.end());
         assert(entry != bytes.end());
-        mixed->write_at(static_cast<std::size_t>(entry - bytes.begin()), gpmd);
+        mixed->write_at(static_cast<std::size_t>(entry - bytes.begin()), unknown);
 
         MP4Container reader(mixed);
         assert(!reader.read(0, 0).config);
@@ -153,6 +136,9 @@ void test_main(int, char**) {
         assert(reader.read(0, 2).packet->data == (Bytes{0x33}));
         assert(reader.read(0, 1, false).config == second); // stsd transition
         assert(!reader.read(0, 2, false).config);          // unknown transition
+        auto fork = reader.fork_reader();
+        assert(fork->read(0, 0).packet->data == reader.read(0, 0).packet->data);
+        assert(!fork->read(0, 0).config);
     }
 
     // A configuration-only write installs an MP4 description, without a
@@ -244,7 +230,7 @@ void test_main(int, char**) {
 
     // Known video formats can be remuxed using the very same add_track/write
     // interface, without configuring MP4 sample entries separately.
-    std::ifstream fixture(std::string(MPDS_FIXTURE_DIR) + "/multi_codec.mp4", std::ios::binary);
+    std::ifstream fixture(std::string(MPDS_CONTAINER_FIXTURE_DIR) + "/multi_codec.mp4", std::ios::binary);
     assert(fixture.good());
     auto source_file = std::make_shared<utils::MemoryFile>();
     source_file->write_at(0, Bytes(std::istreambuf_iterator<char>{fixture}, {}));

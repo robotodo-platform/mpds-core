@@ -39,6 +39,10 @@ if(EMSCRIPTEN)
   return()
 endif()
 
+# Dataset golden producers have their own build/dependency specs beside the fixtures.
+# They are explicit maintenance targets, never invoked by CTest.
+add_subdirectory(test_dataset/fixtures/v2)
+
   option(MPDS_TEST_NVIDIA "Enable NVIDIA NVENC/NVDEC hardware integration tests" OFF)
   option(MPDS_TEST_JETSON_V4L2 "Enable Jetson V4L2/NVMM hardware integration tests" OFF)
   if(MPDS_TEST_JETSON_V4L2)
@@ -71,7 +75,8 @@ foreach(source IN LISTS MPDS_TEST_SOURCES)
   add_executable(${target} "${source}" "${CMAKE_CURRENT_SOURCE_DIR}/support/main.cpp")
   target_link_libraries(${target} PRIVATE mpds_core)
   target_compile_definitions(${target} PRIVATE
-    MPDS_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+    MPDS_CONTAINER_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test_container/fixtures"
+    MPDS_DATASET_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test_dataset/fixtures"
     MPDS_TEST_OUTPUT_DIR="${PROJECT_BINARY_DIR}")
   # These are assertion-based standalone programs: never compile out assert().
   if(MSVC)

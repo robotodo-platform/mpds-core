@@ -77,7 +77,7 @@ class SlowFile final : public utils::FileIO {
 };
 
 void test_main(int, char**) {
-    std::ifstream file(std::string(MPDS_FIXTURE_DIR) + "/multi_codec.mp4", std::ios::binary);
+    std::ifstream file(std::string(MPDS_CONTAINER_FIXTURE_DIR) + "/multi_codec.mp4", std::ios::binary);
     assert(file.good());
     auto io = std::make_shared<SlowFile>(
         std::vector<std::uint8_t>(std::istreambuf_iterator<char>{file}, {}));
