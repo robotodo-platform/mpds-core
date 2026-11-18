@@ -62,22 +62,22 @@ std::shared_ptr<const Image> cuda_image(int brightness) {
     cuda_check(cuMemcpy2D(&copy));
     cuda_check(cuCtxSetCurrent(previous));
 
-    Tensor tensor(Buffer::wrap(gpu, reinterpret_cast<void*>(gpu->pointer),
+    auto tensor = Tensor::from_buffer(Buffer::wrap(gpu, reinterpret_cast<void*>(gpu->pointer),
                                pitch * (height - 1) + width * 3, {DeviceType::CUDA, 0}),
                   {kDLUInt, 8, 1}, {height, width, 3}, {static_cast<std::int64_t>(pitch), 3, 1});
-    return std::make_shared<TensorImage>(tensor, PixelFormat::RGB24);
+    return std::make_shared<TensorImage>(*tensor, ImageFormat::RGB24);
 }
 
 std::shared_ptr<const Image> cpu_image(int brightness) {
     constexpr std::uint32_t width = 320, height = 180;
     return std::make_shared<TensorImage>(
-        width, height, PixelFormat::RGB24,
+        width, height, ImageFormat::RGB24,
         Buffer::from_vector(
             std::vector<std::uint8_t>(width * height * 3, static_cast<std::uint8_t>(brightness))));
 }
 
 void assert_cuda_pixels(const Tensor& tensor, int expected) {
-    const auto& view = tensor.view();
+    const auto& view = tensor->view();
     if (view.device.device_type != kDLCUDA || view.device.device_id != 0 || view.ndim != 3 ||
         view.dtype.bits != 8 || view.shape[0] != 180 || view.shape[1] != 320 || view.shape[2] != 3)
         throw std::runtime_error("NVDEC output is not CUDA RGB24");
@@ -106,7 +106,7 @@ void test_main(int, char**) {
     CreateOptions create;
     create.spec.v2().columns.emplace("camera",
                                      ImageSpec{.shape = std::vector<std::size_t>{180, 320, 3},
-                                               .pixel_format = PixelFormat::RGB24});
+                                               .format = ImageFormat::RGB24});
     create.column_options["camera"].encoder = "gstreamer:nvh264enc";
     create.column_options["camera"].encoder_options = {{"bframes", "0"}};
     create.column_options["camera"].device = Device{.type = DeviceType::CUDA, .index = 0};

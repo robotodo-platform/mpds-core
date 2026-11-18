@@ -2,7 +2,7 @@
 
 #include "mpds/container/common.hpp"
 #include "mpds/datatypes/image.hpp"
-#include "mpds/datatypes/value.hpp"
+#include "mpds/datatypes/common.hpp"
 #include "mpds/utils/task.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -21,7 +21,7 @@ struct VideoConfig {
     Bytes codec_privdata{};
     std::uint32_t width = 0;
     std::uint32_t height = 0;
-    PixelFormat input_pixel_format = PixelFormat::RGB24;
+    ImageFormat input_format = ImageFormat::RGB24;
     bool operator==(const VideoConfig&) const = default;
 };
 
@@ -78,7 +78,8 @@ class VideoDecoder {
     virtual utils::Task<void> wait_for_output() = 0;
     // Completes after preceding inputs and all their outputs are queued.
     virtual utils::Task<void> flush() = 0;
-    // Abort queued work and pending flushes; return to Unconfigured.
+    // Abort queued work and pending operations; return to Unconfigured.
+    // Closed codecs cannot be reset.
     virtual void reset() = 0;
     // Final and idempotent. Cancel pending work and discard queued output.
     virtual void close() noexcept = 0;
@@ -86,7 +87,7 @@ class VideoDecoder {
     // Native seek optimization: decode references normally but discard earlier
     // output before mapping/copying pixels. nullopt restores all output.
     virtual void set_output_timestamp_threshold(std::optional<utils::Fraction> timestamp) = 0;
-    virtual void set_output_pixel_format(PixelFormat format) = 0;
+    virtual void set_output_format(ImageFormat format) = 0;
 };
 
 class VideoEncoder {

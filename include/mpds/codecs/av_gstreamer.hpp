@@ -8,7 +8,14 @@
 #include <string>
 #include <string_view>
 
+namespace mpds {
+class DatasetCodecRegistry;
+}
+
 namespace mpds::codecs {
+
+// Register this module's implementations and datatype defaults.
+void register_av_gstreamer(DatasetCodecRegistry& registry);
 
 // Opaque, explicitly shared CUDA device context. Independent codec sessions
 // may refer to one owner without imposing GPU lifetime policy on Dataset.
@@ -24,7 +31,7 @@ struct GStreamerEncoderOptions {
     std::optional<Device> device;
     std::shared_ptr<GStreamerCudaContext> cuda_context;
     // Optional encoder-side raw format, independently of the image input format.
-    std::string pixel_format; // I420 or NV12
+    std::optional<std::string> pixel_format; // I420 or NV12
 };
 
 struct GStreamerDecoderOptions {
@@ -34,7 +41,6 @@ struct GStreamerDecoderOptions {
     std::shared_ptr<GStreamerCudaContext> cuda_context;
 };
 
-// Empty plugin selects the backend default based on the stream configuration.
 // Factories construct unconfigured codecs. GStreamer owns plugin validation.
 // Without an explicit schedule, the backend supplies deferred dispatch.
 std::unique_ptr<VideoDecoder> make_gstreamer_decoder(std::string_view plugin,

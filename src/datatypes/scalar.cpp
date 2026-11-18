@@ -1,0 +1,62 @@
+#include "mpds/datatypes/scalar.hpp"
+#include <array>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+namespace mpds {
+
+namespace {
+constexpr std::array type_names{
+    std::pair{DataType::Bool, "bool"},       std::pair{DataType::Int8, "int8"},
+    std::pair{DataType::Int16, "int16"},     std::pair{DataType::Int32, "int32"},
+    std::pair{DataType::Int64, "int64"},     std::pair{DataType::UInt8, "uint8"},
+    std::pair{DataType::UInt16, "uint16"},   std::pair{DataType::UInt32, "uint32"},
+    std::pair{DataType::UInt64, "uint64"},   std::pair{DataType::Float32, "float32"},
+    std::pair{DataType::Float64, "float64"}, std::pair{DataType::Fraction, "fraction"},
+    std::pair{DataType::String, "string"},   std::pair{DataType::Bytes, "bytes"},
+    std::pair{DataType::Object, "object"},   std::pair{DataType::Tensor, "tensor"},
+    std::pair{DataType::Image, "image"},
+};
+} // namespace
+
+DataType parse_data_type(std::string_view name) {
+    for (const auto& [type, text] : type_names)
+        if (name == text)
+            return type;
+    throw std::invalid_argument("unknown MPDS datatype: " + std::string(name));
+}
+
+std::string_view data_type_name(DataType type) {
+    for (const auto& [item, name] : type_names)
+        if (type == item)
+            return name;
+    throw std::invalid_argument("unknown MPDS datatype");
+}
+
+ScalarSpec ScalarSpec::parse(const jsoncons::ojson& value) {
+    if (!value.is_object() || !value.contains("type") || !value.at("type").is_string())
+        throw std::invalid_argument("invalid MPDS scalar specification");
+    ScalarSpec spec{parse_data_type(value.at("type").as<std::string>())};
+    if (value.contains("user_data"))
+        spec.user_data = value.at("user_data");
+    spec.validate();
+    return spec;
+}
+
+jsoncons::ojson ScalarSpec::serialize() const {
+    validate();
+    jsoncons::ojson result = jsoncons::ojson::object();
+    result["type"] = std::string(data_type_name(type));
+    if (user_data)
+        result["user_data"] = *user_data;
+    return result;
+}
+
+void ScalarSpec::validate() const {
+    (void)data_type_name(type);
+    if (type == DataType::Tensor || type == DataType::Image)
+        throw std::invalid_argument("scalar specification requires a scalar datatype");
+}
+
+} // namespace mpds

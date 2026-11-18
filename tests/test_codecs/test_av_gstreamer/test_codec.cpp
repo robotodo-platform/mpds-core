@@ -40,7 +40,7 @@ using mpds::container::TrackKind;
 
 namespace {
 mpds::codecs::detail::GStreamerCaps encoded_caps(const char* codec = "video/x-h264",
-                                             const char* format = "avc") {
+                                                 const char* format = "avc") {
     return {.media_type = codec, .strings = {{"stream-format", format}, {"alignment", "au"}}};
 }
 
@@ -48,7 +48,11 @@ void test_typed_pending_flush_cancellation() {
     using namespace mpds::codecs;
     TestExecutor executor;
     auto encoder = make_gstreamer_encoder({}, {}, executor.schedule());
+    if (encoder->state() != CodecState::Unconfigured)
+        throw std::runtime_error("new encoder is not unconfigured");
     encoder->configure({.codec_id = "", .width = 64, .height = 64});
+    if (encoder->state() != CodecState::Configured)
+        throw std::runtime_error("configured encoder has the wrong state");
 
     std::promise<void> entered;
     std::promise<void> release;
@@ -76,6 +80,8 @@ void test_typed_pending_flush_cancellation() {
     }
     if (!canceled)
         throw std::runtime_error("reset did not cancel a queued native encoder flush");
+    if (encoder->state() != CodecState::Unconfigured || encoder->encode_queue_size() != 0)
+        throw std::runtime_error("encoder reset did not return to an empty unconfigured state");
 
     encoder->configure({.codec_id = "", .width = 64, .height = 64});
     encoder->encode({
@@ -86,6 +92,23 @@ void test_typed_pending_flush_cancellation() {
     auto output = encoder->try_receive();
     if (!output || !output->packet || !output->config)
         throw std::runtime_error("reconfigured encoder failed after canceled flush");
+
+    auto waiting = make_gstreamer_encoder({}, {}, executor.schedule());
+    waiting->configure({.codec_id = "", .width = 64, .height = 64});
+    auto pending_wait = waiting->wait_for_output();
+    pending_wait.start();
+    waiting->close();
+    bool wait_canceled = false;
+    try {
+        pending_wait.get();
+    } catch (const std::exception&) {
+        wait_canceled = true;
+    }
+    if (!wait_canceled || waiting->state() != CodecState::Closed ||
+        waiting->encode_queue_size() != 0)
+        throw std::runtime_error(
+            "encoder close did not cancel pending output wait and clear state");
+    waiting->close();
 }
 
 // Decoder input must not depend on the MPDS executor making progress.
@@ -157,7 +180,7 @@ void test_typed_ordered_reconfigure() {
             encoder->configure({.codec_id = "",
                                 .width = 64,
                                 .height = 64,
-                                .input_pixel_format = mpds::PixelFormat::GRAY8});
+                                .input_format = mpds::ImageFormat::GRAY8});
         auto pixels = Bytes(64 * 64 * 3 / 2, 128);
         std::fill_n(pixels.begin(), 64 * 64, static_cast<std::uint8_t>(32 + i * 9));
         std::shared_ptr<const mpds::Image> image;
@@ -166,7 +189,7 @@ void test_typed_ordered_reconfigure() {
         else {
             pixels.resize(64 * 64);
             image = std::make_shared<mpds::TensorImage>(
-                64, 64, mpds::PixelFormat::GRAY8, mpds::Buffer::from_vector(std::move(pixels)));
+                64, 64, mpds::ImageFormat::GRAY8, mpds::Buffer::from_vector(std::move(pixels)));
         }
         encoder->encode({
             .image = std::move(image),
@@ -225,7 +248,7 @@ void test_native_padded_image_input() {
                             static_cast<std::uint8_t>(i * 8 + x + 3 * y));
         encoder->encode({
             .image = std::make_shared<mpds::TensorImage>(
-                width, height, mpds::PixelFormat::RGB24,
+                width, height, mpds::ImageFormat::RGB24,
                 mpds::Buffer::from_vector(std::move(storage)), pitch),
             .timestamp = mpds::utils::Fraction(i, 25),
         });
@@ -233,7 +256,7 @@ void test_native_padded_image_input() {
     encoder->flush().get();
 
     auto decoder = make_gstreamer_decoder("avdec_h264", {}, test_schedule());
-    decoder->set_output_pixel_format(mpds::PixelFormat::RGB24);
+    decoder->set_output_format(mpds::ImageFormat::RGB24);
     std::size_t submitted = 0;
     while (auto sample = encoder->try_receive()) {
         decoder->decode(std::move(*sample));
@@ -284,7 +307,7 @@ void test_native_nv12_input() {
         decoder->flush().get();
         int received = 0;
         while (auto frame = decoder->try_receive()) {
-            if (!frame->image || frame->image->pixel_format() != mpds::PixelFormat::RGB)
+            if (!frame->image || frame->image->format() != mpds::ImageFormat::RGB)
                 throw std::runtime_error("decoder did not return RGB logical Image");
             ++received;
         }
@@ -297,14 +320,14 @@ void test_native_planar_images() {
     using namespace mpds::codecs;
     // Non-4-byte-aligned chroma strides exercise native GstVideoMeta layouts.
     constexpr std::uint32_t width = 66, height = 34;
-    for (const auto format : {mpds::PixelFormat::YUV420P, mpds::PixelFormat::NV12}) {
+    for (const auto format : {mpds::ImageFormat::YUV420P, mpds::ImageFormat::NV12}) {
         auto encoder = make_gstreamer_encoder(
             "x264enc",
             {.properties = {{"bframes", "0"}},
-             .pixel_format = format == mpds::PixelFormat::YUV420P ? "I420" : "NV12"},
+             .pixel_format = format == mpds::ImageFormat::YUV420P ? "I420" : "NV12"},
             test_schedule());
         encoder->configure(
-            {.codec_id = "", .width = width, .height = height, .input_pixel_format = format});
+            {.codec_id = "", .width = width, .height = height, .input_format = format});
         for (int i = 0; i < 4; ++i) {
             mpds::Bytes pixels(width * height * 3 / 2, 128);
             std::fill_n(pixels.begin(), width * height, 30 + i * 30);
@@ -316,7 +339,7 @@ void test_native_planar_images() {
         }
         encoder->flush().get();
         auto decoder = make_gstreamer_decoder({}, {}, test_schedule());
-        decoder->set_output_pixel_format(format);
+        decoder->set_output_format(format);
         int submitted = 0;
         while (auto sample = encoder->try_receive()) {
             decoder->decode(std::move(*sample));
@@ -333,14 +356,14 @@ void test_native_planar_images() {
             throw std::runtime_error("native planar decoder lost frames");
         for (std::size_t i = 0; i < frames.size(); ++i) {
             const auto& image = frames[i].image;
-            if (!image || image->pixel_format() != format || image->width() != width ||
+            if (!image || image->format() != format || image->width() != width ||
                 image->height() != height)
                 throw std::runtime_error("decoded planar Image has wrong format/dimensions");
-            if (!image || image->pixel_format() != format || image->width() != width ||
+            if (!image || image->format() != format || image->width() != width ||
                 image->height() != height)
                 throw std::runtime_error("decoded planar Image has wrong format/dimensions");
             const auto tensor = image->tensor();
-            const auto& view = tensor.view();
+            const auto& view = tensor->view();
             if (view.ndim != 3 || view.shape[0] != height || view.shape[1] != width ||
                 view.shape[2] != 3 || view.device.device_type != kDLCPU)
                 throw std::runtime_error("native planar frame conversion is not RGB24");
@@ -356,10 +379,10 @@ void test_native_planar_images() {
         auto passthrough = make_gstreamer_encoder(
             "x264enc",
             {.properties = {{"bframes", "0"}},
-             .pixel_format = format == mpds::PixelFormat::YUV420P ? "I420" : "NV12"},
+             .pixel_format = format == mpds::ImageFormat::YUV420P ? "I420" : "NV12"},
             test_schedule());
         passthrough->configure(
-            {.codec_id = "", .width = width, .height = height, .input_pixel_format = format});
+            {.codec_id = "", .width = width, .height = height, .input_format = format});
         for (std::size_t i = 0; i < frames.size(); ++i)
             passthrough->encode({
                 .image = frames[i].image,
@@ -382,19 +405,19 @@ void test_nvenc_rgb_gray_inputs(bool v4l2 = false) {
     using namespace mpds::codecs;
     constexpr std::uint32_t width = 320, height = 180;
     constexpr std::array<int, 3> rgb_color{40, 110, 190};
-    for (const auto format : {mpds::PixelFormat::RGB24, mpds::PixelFormat::GRAY8}) {
+    for (const auto format : {mpds::ImageFormat::RGB24, mpds::ImageFormat::GRAY8}) {
         GStreamerEncoderOptions options;
         if (!v4l2)
             options.device = mpds::Device{.type = mpds::DeviceType::CUDA, .index = 0};
         auto encoder = make_gstreamer_encoder(v4l2 ? "nvv4l2h264enc" : "nvh264enc",
                                               std::move(options), test_schedule());
         encoder->configure(
-            {.codec_id = "", .width = width, .height = height, .input_pixel_format = format});
+            {.codec_id = "", .width = width, .height = height, .input_format = format});
         for (int i = 0; i < 4; ++i) {
-            const auto channels = format == mpds::PixelFormat::RGB24 ? 3u : 1u;
+            const auto channels = format == mpds::ImageFormat::RGB24 ? 3u : 1u;
             auto pixels =
                 mpds::Bytes(width * height * channels, static_cast<std::uint8_t>(30 + i * 30));
-            if (v4l2 && format == mpds::PixelFormat::RGB24)
+            if (v4l2 && format == mpds::ImageFormat::RGB24)
                 for (std::size_t p = 0; p < width * height; ++p) {
                     pixels[p * 3] = rgb_color[0];
                     pixels[p * 3 + 1] = rgb_color[1];
@@ -417,14 +440,14 @@ void test_nvenc_rgb_gray_inputs(bool v4l2 = false) {
         decoder->flush().get();
         int decoded = 0;
         while (auto frame = decoder->try_receive()) {
-            if (!frame->image || frame->image->pixel_format() != mpds::PixelFormat::RGB24)
+            if (!frame->image || frame->image->format() != mpds::ImageFormat::RGB24)
                 throw std::runtime_error("NVENC RGB/Gray input decoded incorrectly");
             const auto tensor = frame->image->tensor();
-            const auto& view = tensor.view();
+            const auto& view = tensor->view();
             if (view.ndim != 3 || view.shape[0] != height || view.shape[1] != width ||
                 view.shape[2] != 3)
                 throw std::runtime_error("NVENC decoded tensor shape mismatch");
-            if (v4l2 && format == mpds::PixelFormat::RGB24) {
+            if (v4l2 && format == mpds::ImageFormat::RGB24) {
                 const auto bytes = mpds::test::image_bytes(frame->image);
                 const auto offset = (height / 2 * width + width / 2) * 3;
                 for (std::size_t c = 0; c < rgb_color.size(); ++c)
@@ -445,8 +468,8 @@ void test_nvenc_native_cuda_handoff() {
     constexpr std::uint32_t width = 320, height = 180;
     constexpr int frames = 12;
     gst_init(nullptr, nullptr);
-    for (const auto format : {mpds::PixelFormat::NV12, mpds::PixelFormat::RGB24}) {
-        const bool rgb = format == mpds::PixelFormat::RGB24;
+    for (const auto format : {mpds::ImageFormat::NV12, mpds::ImageFormat::RGB24}) {
+        const bool rgb = format == mpds::ImageFormat::RGB24;
         GError* error = nullptr;
         const std::string source_description =
             "videotestsrc num-buffers=" + std::to_string(frames) +
@@ -492,8 +515,8 @@ void test_nvenc_native_cuda_handoff() {
             auto image = std::make_shared<detail::GStreamerImage>(owner, info, format);
             if (rgb) {
                 const auto tensor = image->tensor();
-                if (tensor.view().device.device_type != kDLCUDA ||
-                    tensor.view().device.device_id != 0)
+                if (tensor->view().device.device_type != kDLCUDA ||
+                    tensor->view().device.device_id != 0)
                     throw std::runtime_error("native CUDA RGB frame lost its device");
             } else {
                 bool rejected = false;
@@ -515,7 +538,7 @@ void test_nvenc_native_cuda_handoff() {
             "nvh264enc", {.device = mpds::Device{.type = mpds::DeviceType::CUDA, .index = 0}},
             test_schedule());
         encoder->configure(
-            {.codec_id = "", .width = width, .height = height, .input_pixel_format = format});
+            {.codec_id = "", .width = width, .height = height, .input_format = format});
         for (int i = 0; i < frames; ++i) {
             std::shared_ptr<const mpds::Image> cpu =
                 rgb ? std::shared_ptr<const mpds::Image>(std::make_shared<mpds::TensorImage>(
@@ -540,7 +563,7 @@ void test_nvenc_native_cuda_handoff() {
         decoder->flush().get();
         int decoded = 0;
         while (auto frame = decoder->try_receive()) {
-            if (!frame->image || frame->image->pixel_format() != mpds::PixelFormat::RGB24)
+            if (!frame->image || frame->image->format() != mpds::ImageFormat::RGB24)
                 throw std::runtime_error("native CUDA frame handoff corrupted decoder output");
             const auto pixels = mpds::test::image_bytes(*frame->image);
             const bool bright = pixels[0] > 65;
@@ -732,7 +755,11 @@ void test_gstreamer_codec_backend() {
     // Exercise the selected public encoder and decoder as an actual roundtrip.
     auto encoder = make_gstreamer_encoder(
         "x264enc", GStreamerEncoderOptions{.properties = {{"bframes", "0"}}}, schedule);
+    if (encoder->state() != CodecState::Unconfigured)
+        throw std::runtime_error("new encoder is not unconfigured");
     encoder->configure({.codec_id = "", .width = 64, .height = 64});
+    if (encoder->state() != CodecState::Configured)
+        throw std::runtime_error("encoder configure did not enter Configured");
     for (int i = 0; i < 3; ++i) {
         encoder->encode(
             VideoFrame{
@@ -743,6 +770,8 @@ void test_gstreamer_codec_backend() {
             i == 0);
     }
     encoder->flush().get();
+    if (encoder->state() != CodecState::Configured)
+        throw std::runtime_error("encoder flush changed its configured state");
 
     std::vector<VideoSample> encoded;
     std::size_t packets = 0;
@@ -752,6 +781,8 @@ void test_gstreamer_codec_backend() {
         encoded.push_back(std::move(*sample));
     }
     encoder->close();
+    if (encoder->state() != CodecState::Closed || encoder->encode_queue_size() != 0)
+        throw std::runtime_error("encoder close did not enter Closed");
     if (packets != 3)
         throw std::runtime_error("GStreamer encoder lost pictures");
 
@@ -759,10 +790,24 @@ void test_gstreamer_codec_backend() {
         "avdec_h264",
         GStreamerDecoderOptions{.device = mpds::Device{.type = mpds::DeviceType::CPU, .index = 0}},
         schedule);
-    decoder->set_output_pixel_format(mpds::PixelFormat::L);
+    if (decoder->state() != CodecState::Unconfigured)
+        throw std::runtime_error("new decoder is not unconfigured");
+    decoder->set_output_format(mpds::ImageFormat::L);
+    if (encoded.empty() || !encoded.front().config)
+        throw std::runtime_error("encoder omitted initial decoder configuration");
+    decoder->decode({.config = encoded.front().config, .packet = std::nullopt});
+    if (decoder->state() != CodecState::Configured)
+        throw std::runtime_error("decoder configuration did not enter Configured");
+    decoder->reset();
+    if (decoder->state() != CodecState::Unconfigured || decoder->decode_queue_size() != 0)
+        throw std::runtime_error("decoder reset did not return to an empty unconfigured state");
     for (auto& sample : encoded)
         decoder->decode(std::move(sample));
+    if (decoder->state() != CodecState::Configured)
+        throw std::runtime_error("decoder input did not enter Configured");
     decoder->flush().get();
+    if (decoder->state() != CodecState::Configured)
+        throw std::runtime_error("decoder flush changed its configured state");
     std::array<bool, 3> seen{};
     std::size_t decoded = 0;
     while (auto frame = decoder->try_receive()) {
@@ -771,15 +816,15 @@ void test_gstreamer_codec_backend() {
             throw std::runtime_error("GStreamer decoder returned an unexpected frame");
         seen[static_cast<std::size_t>(i)] = true;
         const auto bytes = mpds::test::image_bytes(frame->image);
-        if (bytes.size() != 64 * 64 ||
-            std::abs(int(bytes.front()) - (60 + i * 50)) > 24)
+        if (bytes.size() != 64 * 64 || std::abs(int(bytes.front()) - (60 + i * 50)) > 24)
             throw std::runtime_error("GStreamer decoder returned incorrect pixels");
         ++decoded;
     }
     decoder->close();
+    if (decoder->state() != CodecState::Closed || decoder->decode_queue_size() != 0)
+        throw std::runtime_error("decoder close did not enter Closed");
     if (decoded != 3)
         throw std::runtime_error("GStreamer decoder lost pictures");
-
 
     // An invalid backend plugin must fail rather than silently fall back.
     bool rejected = false;

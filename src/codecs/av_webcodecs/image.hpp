@@ -10,10 +10,10 @@ namespace mpds::codecs::detail {
 class WebCodecsImage final : public Image {
   public:
     WebCodecsImage(std::shared_ptr<Bytes> pixels, std::uint32_t width, std::uint32_t height,
-                   PixelFormat format)
+                   ImageFormat format)
         : pixels_(std::move(pixels)), width_(width), height_(height), format_(format) {}
 
-    PixelFormat pixel_format() const noexcept override {
+    ImageFormat format() const noexcept override {
         return format_;
     }
     std::uint32_t width() const noexcept override {
@@ -22,7 +22,7 @@ class WebCodecsImage final : public Image {
     std::uint32_t height() const noexcept override {
         return height_;
     }
-    Tensor tensor() const override;
+    std::shared_ptr<const Tensor> tensor() const override;
     std::span<const std::uint8_t> rgba_bytes() const noexcept {
         return *pixels_;
     }
@@ -30,7 +30,7 @@ class WebCodecsImage final : public Image {
   private:
     std::shared_ptr<Bytes> pixels_;
     std::uint32_t width_, height_;
-    PixelFormat format_;
+    ImageFormat format_;
 };
 
 } // namespace mpds::codecs::detail

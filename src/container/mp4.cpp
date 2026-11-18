@@ -453,10 +453,10 @@ std::mutex& gpac_handle_mutex() {
 
 constexpr u32 track_name_box = GF_4CC('n', 'a', 'm', 'e');
 
-std::string read_track_title(GF_ISOFile* file, u32 track) {
+std::optional<std::string> read_track_title(GF_ISOFile* file, u32 track) {
     const auto count = gf_isom_get_user_data_count(file, track, track_name_box, nullptr);
     if (!count)
-        return {};
+        return std::nullopt;
     if (count != 1)
         throw std::invalid_argument("ambiguous MP4 track title");
     u8* payload = nullptr;
@@ -469,14 +469,12 @@ std::string read_track_title(GF_ISOFile* file, u32 track) {
     if (length < 4 || !payload || payload[0] || payload[1] || payload[2] || payload[3])
         throw std::invalid_argument("invalid MP4 track title");
     std::string title(reinterpret_cast<const char*>(payload + 4), length - 4);
-    if (title.empty() || title.find('\0') != std::string::npos)
+    if (title.find('\0') != std::string::npos)
         throw std::invalid_argument("invalid MP4 track title");
     return title;
 }
 
 void write_track_title(GF_ISOFile* file, u32 track, std::string_view title) {
-    if (title.empty())
-        return;
     if (title.find('\0') != std::string_view::npos || title.size() > UINT32_MAX - 4)
         throw std::invalid_argument("invalid MP4 track title");
     std::vector<u8> payload(4 + title.size());
@@ -700,7 +698,8 @@ TrackIndex MP4Container::add_track(const TrackInfo& info) {
     const auto track = gf_isom_new_track(backend_->file, 0, media_type, info.timescale);
     if (!track)
         throw std::runtime_error("track creation failed");
-    write_track_title(backend_->file, track, info.title);
+    if (info.title)
+        write_track_title(backend_->file, track, *info.title);
     movie_timescale_ = static_cast<u32>(lcm);
 
     infos_.push_back(info);
@@ -816,11 +815,9 @@ MP4Container::TrackKind MP4Container::track_kind(TrackIndex track) const {
 
 std::optional<TrackIndex> MP4Container::find_track_by_title(std::string_view title) const {
     std::lock_guard lock(mutex_);
-    if (title.empty())
-        return std::nullopt;
     std::optional<TrackIndex> result;
     for (TrackIndex i = 0; i < infos_.size(); ++i) {
-        if (infos_[i].title != title)
+        if (!infos_[i].title || *infos_[i].title != title)
             continue;
         if (result)
             throw std::invalid_argument("ambiguous MP4 track title");
@@ -1062,7 +1059,10 @@ MP4Container::StoredSample MP4Container::read_sample(TrackIndex track_index,
         Packet result{
             .data = std::move(payload),
             .timestamp = utils::Fraction::from_ticks(pts, scale),
-            .duration = std::nullopt,
+            .duration = utils::Fraction::from_ticks(
+                gf_isom_get_sample_duration(backend_->file, track,
+                                            static_cast<u32>(sample_index + 1)),
+                scale),
             .type = sample->IsRAP != 0 ? PacketType::Key : PacketType::Delta,
             .decode_timestamp = utils::Fraction::from_ticks(dts, scale),
         };

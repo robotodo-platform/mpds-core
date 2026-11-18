@@ -154,21 +154,18 @@ measurements, methods and platform limitations.
 
 ## Dataset schema
 
-`DatasetSpec` is the sole Dataset schema model and the only persisted MPDS
-schema format. It serializes the V2 `2.0.0` column declaration.
-`Dataset::create` and `Dataset::open` use this model directly; opening a V1
-file is rejected. There is no V1 parser, compatibility dispatch, implicit
-migration or parallel Dataset API.
+`DatasetSpec` owns versioned metadata. Creation serializes V2 declarations;
+opening also supports explicit read-only V1 import in core. Python does not
+carry a second metadata parser or storage implementation.
 
 MP4 track titles identify V2 columns. Track IDs and physical track indexes are
 container details, not schema identities. Video codec/device options and
 per-column MP4 timescale options are runtime configuration, not schema fields;
-Dataset callers do not supply codec factories. Create/open return awaitable
+Codec modules register factories in a caller-owned DatasetCodecRegistry. Create/open return awaitable
 Tasks, and synchronous `.get()` is for the outer CLI/test boundary only.
 Schema JSON uses statically integrated jsoncons directly; there is no
-project-specific JSON helper or hand-written JSON builder. Typed scalar/array
-serialization beyond opaque Bytes remains deferred until data-codec
-registration is designed; see [R3](_internal/dev-plan-r3.md).
+project-specific JSON helper or hand-written JSON builder. Native JSON and ArrayCodec codecs own structured/tensor serialization.
+Python codec plugins may provide their own formats and defaults.
 
 ## Optional NVIDIA hardware tests
 

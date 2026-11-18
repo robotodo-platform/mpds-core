@@ -66,12 +66,12 @@ class MP4TrackDecoder::ContextLease {
     Context* context_;
 };
 
-MP4TrackDecoder::MP4TrackDecoder(MP4Container& container, TrackIndex track_index,
-                                 std::function<codecs::Decoder(const codecs::CodecConfig&)> make_decoder,
-                                 std::optional<codecs::CodecConfig> config_override)
+MP4TrackDecoder::MP4TrackDecoder(
+    MP4Container& container, TrackIndex track_index,
+    std::function<codecs::Decoder(const codecs::CodecConfig&)> make_decoder,
+    std::optional<codecs::CodecConfig> config_override)
     : container_(container), track_index_(track_index), make_decoder_(std::move(make_decoder)),
-      config_override_(std::move(config_override)),
-      kind_(container.track_kind(track_index)),
+      config_override_(std::move(config_override)), kind_(container.track_kind(track_index)),
       context_available_(std::make_shared<utils::AsyncEvent>()),
       reads_drained_(std::make_shared<utils::AsyncEvent>()) {
     if (!this->make_decoder_)
@@ -199,7 +199,7 @@ codecs::EncodedSample MP4TrackDecoder::read_sample(std::size_t sample_index,
 }
 
 utils::Task<std::optional<Value>> MP4TrackDecoder::read(utils::Fraction timestamp,
-                                                               MP4Container::SearchMode mode) {
+                                                        MP4Container::SearchMode mode) {
     {
         std::lock_guard lock(this->mutex_);
         if (this->closing_ || this->closed_)
@@ -224,11 +224,13 @@ utils::Task<std::optional<Value>> MP4TrackDecoder::read(utils::Fraction timestam
             throw UnsupportedError("MP4 data sample has no decoder configuration");
         auto config = std::get<codecs::DataConfig>(std::move(*stored.config));
         std::lock_guard lock(this->data_mutex_);
-        if (!this->data_decoder_ || this->data_codec_id_ != config.codec_uri) {
+        if (!this->data_decoder_ || this->data_codec_id_ != config.codec_uri ||
+            this->data_decoder_->state() == CodecState::Closed) {
             auto selected = this->make_decoder_(codecs::CodecConfig{config});
             auto* data = std::get_if<std::unique_ptr<codecs::DataDecoder>>(&selected);
             if (!data || !*data || (*data)->state() == CodecState::Closed)
-                throw std::invalid_argument("data decoder factory returned an invalid data decoder");
+                throw std::invalid_argument(
+                    "data decoder factory returned an invalid data decoder");
             if (this->data_decoder_)
                 this->data_decoder_->close();
             this->data_decoder_ = std::move(*data);
@@ -243,6 +245,7 @@ utils::Task<std::optional<Value>> MP4TrackDecoder::read(utils::Fraction timestam
             .config = std::move(config),
             .packet = std::move(stored.packet),
         });
+        decoder.flush().get();
         auto decoded = decoder.try_receive();
         if (!decoded)
             throw std::runtime_error("data decoder returned no value");
@@ -286,7 +289,8 @@ utils::Task<std::shared_ptr<const Image>> MP4TrackDecoder::read_context(Context&
             auto selected = this->make_decoder_(*first_sample->config);
             auto* video = std::get_if<std::unique_ptr<VideoDecoder>>(&selected);
             if (!video || !*video || (*video)->state() == CodecState::Closed)
-                throw std::invalid_argument("video decoder factory returned an invalid video decoder");
+                throw std::invalid_argument(
+                    "video decoder factory returned an invalid video decoder");
             context.codec_id = std::get<codecs::VideoConfig>(*first_sample->config).codec_id;
             context.decoder = std::move(*video);
         }
@@ -321,10 +325,11 @@ utils::Task<std::shared_ptr<const Image>> MP4TrackDecoder::read_context(Context&
                         throw std::runtime_error("decoder did not produce requested MPDS sample");
                     }
                     if (*context.next < this->container_.count_samples(this->track_index_)) {
-                        auto stored = first_sample
-                                          ? std::move(*first_sample)
-                                          : this->read_sample(*context.next,
-                                                              decoder->state() == CodecState::Unconfigured);
+                        auto stored =
+                            first_sample
+                                ? std::move(*first_sample)
+                                : this->read_sample(*context.next,
+                                                    decoder->state() == CodecState::Unconfigured);
                         first_sample.reset();
                         VideoSample sample;
                         if (stored.config) {

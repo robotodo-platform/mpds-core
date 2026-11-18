@@ -10,10 +10,10 @@ namespace mpds::codecs::detail {
 // Nothing is mapped or copied by image construction or destruction.
 class GStreamerImage final : public Image {
   public:
-    GStreamerImage(std::shared_ptr<GstSample> sample, GstVideoInfo info, PixelFormat format)
+    GStreamerImage(std::shared_ptr<GstSample> sample, GstVideoInfo info, ImageFormat format)
         : sample_(std::move(sample)), info_(info), format_(format) {}
 
-    PixelFormat pixel_format() const noexcept override {
+    ImageFormat format() const noexcept override {
         return format_;
     }
     std::uint32_t width() const noexcept override {
@@ -22,13 +22,13 @@ class GStreamerImage final : public Image {
     std::uint32_t height() const noexcept override {
         return GST_VIDEO_INFO_HEIGHT(&info_);
     }
-    Tensor tensor() const override;
+    std::shared_ptr<const Tensor> tensor() const override;
 
   private:
     friend GstSample* native_image_sample(const Image&) noexcept;
     std::shared_ptr<GstSample> sample_;
     GstVideoInfo info_;
-    PixelFormat format_;
+    ImageFormat format_;
 };
 
 // Backend-private native handoff, retaining the sample's memory and caps.

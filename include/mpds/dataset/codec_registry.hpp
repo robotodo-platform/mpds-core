@@ -15,39 +15,33 @@ namespace mpds {
 struct ColumnCreateOptions;
 struct ColumnOpenOptions;
 
-// Logical column categories; independent of shape, element type, and pixel format.
-enum class CodecCategory { Scalar, Object, Tensor, Image };
-
 // The identifiers describe formats a codec implementation can handle, not
 // runtime availability of a particular plugin or device.
 template <typename Codec, typename Options>
 struct CodecRegistration {
     std::vector<std::string> codecs;
-    std::function<std::unique_ptr<Codec>(std::string_view, const Options&)> factory;
+    std::function<Codec(std::string_view, const Options&)> factory;
 };
 
-using VideoEncoderRegistration = CodecRegistration<codecs::VideoEncoder, ColumnCreateOptions>;
-using VideoDecoderRegistration = CodecRegistration<codecs::VideoDecoder, ColumnOpenOptions>;
-using DataEncoderRegistration = CodecRegistration<codecs::DataEncoder, ColumnCreateOptions>;
-using DataDecoderRegistration = CodecRegistration<codecs::DataDecoder, ColumnOpenOptions>;
+using EncoderRegistration = CodecRegistration<codecs::Encoder, ColumnCreateOptions>;
+using DecoderRegistration = CodecRegistration<codecs::Decoder, ColumnOpenOptions>;
 
 // Registry instances belong to the caller (or its binding). A Dataset retains
 // the decoder factory, so registrations used by an open Dataset remain alive.
 // Factories return unconfigured codecs. Data encoders are configured by Dataset.
 class DatasetCodecRegistry {
   public:
-    explicit DatasetCodecRegistry(bool register_json = true);
+    // Pass false for an empty registry populated explicitly by codec modules.
+    explicit DatasetCodecRegistry(bool register_builtins = true);
 
     // Register an exact selector (e.g. "json") or a backend prefix ("gstreamer:").
     // Exact registrations win; otherwise the prefix factory receives the part
     // after ':'. "gstreamer" alone does not match "gstreamer:".
     // Duplicate names are errors.
-    void register_encoder(std::string name, VideoEncoderRegistration registration);
-    void register_encoder(std::string name, DataEncoderRegistration registration);
-    void register_decoder(std::string name, VideoDecoderRegistration registration);
-    void register_decoder(std::string name, DataDecoderRegistration registration);
-    void register_default_encoder(CodecCategory category, std::string selector);
-    void register_default_decoder(CodecCategory category, std::string selector);
+    void register_encoder(std::string name, EncoderRegistration registration);
+    void register_decoder(std::string name, DecoderRegistration registration);
+    void register_default_encoder(DataType type, std::string selector);
+    void register_default_decoder(DataType type, std::string selector);
 
     codecs::Encoder make_encoder(const ColumnCreateOptions& options) const;
     codecs::Decoder make_decoder(const ColumnOpenOptions& options) const;
@@ -68,12 +62,10 @@ class DatasetCodecRegistry {
 
   private:
     mutable std::shared_mutex mutex_;
-    std::map<std::string, VideoEncoderRegistration> video_encoders_;
-    std::map<std::string, DataEncoderRegistration> data_encoders_;
-    std::map<std::string, VideoDecoderRegistration> video_decoders_;
-    std::map<std::string, DataDecoderRegistration> data_decoders_;
-    std::map<CodecCategory, std::string> default_encoders_;
-    std::map<CodecCategory, std::string> default_decoders_;
+    std::map<std::string, EncoderRegistration> encoders_;
+    std::map<std::string, DecoderRegistration> decoders_;
+    std::map<DataType, std::string> default_encoders_;
+    std::map<DataType, std::string> default_decoders_;
 };
 
 } // namespace mpds

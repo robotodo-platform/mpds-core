@@ -1,11 +1,13 @@
 #include "mpds/codecs/data_arraycodec.hpp"
+#include "mpds/dataset.hpp"
+#include "mpds/dataset/codec_registry.hpp"
 #include "mpds/errors.hpp"
-#include <jsoncons/json.hpp>
-#include <jsoncons_ext/msgpack/msgpack.hpp>
 #include <algorithm>
 #include <bit>
 #include <charconv>
 #include <cstring>
+#include <jsoncons/json.hpp>
+#include <jsoncons_ext/msgpack/msgpack.hpp>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -51,7 +53,9 @@ std::string dtype_string(DLDataType dtype) {
                       : dtype.code == kDLInt  ? 'i'
                       : dtype.code == kDLUInt ? 'u'
                                               : 'f';
-    const char byte_order = size == 1 ? '|' : std::endian::native == std::endian::little ? '<' : '>';
+    const char byte_order = size == 1                                    ? '|'
+                            : std::endian::native == std::endian::little ? '<'
+                                                                         : '>';
     return std::string(1, byte_order) + kind + std::to_string(size);
 }
 
@@ -71,26 +75,27 @@ ParsedDType parse_dtype(std::string_view text) {
 
     DLDataType dtype{};
     switch (text[1]) {
-    case 'b': dtype = DLDataType{.code = kDLBool, .bits = 8, .lanes = 1}; break;
+    case 'b':
+        dtype = DLDataType{.code = kDLBool, .bits = 8, .lanes = 1};
+        break;
     case 'i':
-        dtype = DLDataType{.code = kDLInt, .bits = static_cast<std::uint8_t>(size * 8),
-                           .lanes = 1};
+        dtype = DLDataType{.code = kDLInt, .bits = static_cast<std::uint8_t>(size * 8), .lanes = 1};
         break;
     case 'u':
-        dtype = DLDataType{.code = kDLUInt, .bits = static_cast<std::uint8_t>(size * 8),
-                           .lanes = 1};
+        dtype =
+            DLDataType{.code = kDLUInt, .bits = static_cast<std::uint8_t>(size * 8), .lanes = 1};
         break;
     case 'f':
-        dtype = DLDataType{.code = kDLFloat, .bits = static_cast<std::uint8_t>(size * 8),
-                           .lanes = 1};
+        dtype =
+            DLDataType{.code = kDLFloat, .bits = static_cast<std::uint8_t>(size * 8), .lanes = 1};
         break;
-    default: throw UnsupportedError("arraycodec numpy dtype is not representable in DLPack");
+    default:
+        throw UnsupportedError("arraycodec numpy dtype is not representable in DLPack");
     }
     if (size > 8 || element_size(dtype) != size || (text[1] == 'b' && size != 1))
         throw UnsupportedError("unsupported arraycodec numpy dtype width");
     const auto order = text[0];
-    if ((size == 1 && order != '|') ||
-        (size != 1 && order != '<' && order != '>' && order != '='))
+    if ((size == 1 && order != '|') || (size != 1 && order != '<' && order != '>' && order != '='))
         throw std::invalid_argument("invalid arraycodec numpy byte order");
     const bool swap = size > 1 && order != '=' &&
                       ((order == '<') != (std::endian::native == std::endian::little));
@@ -114,7 +119,7 @@ std::size_t element_count(const DLTensor& view) {
 
 Bytes pack_tensor(const Tensor& tensor) {
     const auto cpu = tensor.to_cpu();
-    const auto& view = cpu.view();
+    const auto& view = cpu->view();
     const auto item = element_size(view.dtype);
     const auto count = element_count(view);
     if (count > std::numeric_limits<std::size_t>::max() / item)
@@ -173,7 +178,7 @@ Bytes serialize(const Tensor& tensor) {
     return payload;
 }
 
-Tensor deserialize(const Bytes& payload) {
+std::shared_ptr<const Tensor> deserialize(const Bytes& payload) {
     Json record;
     try {
         record = jsoncons::msgpack::decode_msgpack<Json>(payload);
@@ -207,7 +212,7 @@ Tensor deserialize(const Bytes& payload) {
     if (parsed.swap_bytes)
         for (std::size_t offset = 0; offset < data.size(); offset += item)
             std::reverse(data.begin() + offset, data.begin() + offset + item);
-    return Tensor(Buffer::from_vector(std::move(data)), parsed.dtype, std::move(shape));
+    return Tensor::from_buffer(Buffer::from_vector(std::move(data)), parsed.dtype, std::move(shape));
 }
 
 } // namespace
@@ -222,15 +227,15 @@ void ArrayCodecEncoder::configure() {
 void ArrayCodecEncoder::encode(DataSample frame) {
     if (state_ != CodecState::Configured)
         throw std::logic_error("arraycodec encoder is not configured");
-    const auto* tensor = std::get_if<Tensor>(&frame.value);
-    if (!tensor)
+    const auto* tensor = std::get_if<std::shared_ptr<const Tensor>>(&frame.value);
+    if (!tensor || !*tensor)
         throw std::invalid_argument("arraycodec encoder expects a Tensor");
-    auto payload = serialize(*tensor);
+    auto payload = serialize(**tensor);
     EncodedDataSample sample;
     if (emit_config_)
         sample.config = DataConfig{.codec_uri = std::string(CodecUri)};
-    sample.packet = Packet{.data = std::move(payload),
-                           .timestamp = frame.timestamp, .duration = frame.duration};
+    sample.packet = Packet{
+        .data = std::move(payload), .timestamp = frame.timestamp, .duration = frame.duration};
     output_.push_back(std::move(sample));
     emit_config_ = false;
 }
@@ -278,7 +283,8 @@ void ArrayCodecDecoder::decode(EncodedDataSample sample) {
         throw std::logic_error("arraycodec decoder requires a configuration");
     auto& packet = *sample.packet;
     output_.push_back({.value = Value{deserialize(packet.data)},
-                       .timestamp = packet.timestamp, .duration = packet.duration});
+                       .timestamp = packet.timestamp,
+                       .duration = packet.duration});
 }
 
 std::optional<DataSample> ArrayCodecDecoder::try_receive() {
@@ -305,6 +311,35 @@ void ArrayCodecDecoder::reset() {
 void ArrayCodecDecoder::close() noexcept {
     output_.clear();
     state_ = CodecState::Closed;
+}
+
+void register_data_arraycodec(DatasetCodecRegistry& registry) {
+    registry.register_encoder(
+        "arraycodec",
+        EncoderRegistration{
+            .codecs = {std::string(CodecUri)},
+            .factory =
+                [](std::string_view, const ColumnCreateOptions& options) {
+                    if (!options.encoder_options.empty() || options.device)
+                        throw std::invalid_argument(
+                            "arraycodec encoder does not support options or device selection");
+                    return std::make_unique<codecs::ArrayCodecEncoder>();
+                },
+        });
+    registry.register_decoder(
+        "arraycodec",
+        DecoderRegistration{
+            .codecs = {std::string(CodecUri)},
+            .factory =
+                [](std::string_view, const ColumnOpenOptions& options) {
+                    if (!options.decoder_options.empty() || options.device)
+                        throw std::invalid_argument(
+                            "arraycodec decoder does not support options or device selection");
+                    return std::make_unique<codecs::ArrayCodecDecoder>();
+                },
+        });
+    registry.register_default_encoder(DataType::Tensor, "arraycodec");
+    registry.register_default_decoder(DataType::Tensor, "arraycodec");
 }
 
 } // namespace mpds::codecs

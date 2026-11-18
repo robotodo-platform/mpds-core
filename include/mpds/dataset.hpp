@@ -2,7 +2,7 @@
 
 #include "mpds/codecs/common.hpp"
 #include "mpds/datatypes/image.hpp"
-#include "mpds/datatypes/value.hpp"
+#include "mpds/datatypes/common.hpp"
 #include "mpds/datatypes/tensor.hpp"
 #include "mpds/dataset/spec.hpp"
 #include "mpds/device.hpp"
@@ -19,7 +19,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -47,7 +46,7 @@ using Row = std::unordered_map<std::string, Value>;
 // One stored sample from one Dataset column.
 struct DatasetSample {
     Timestamp timestamp;
-    std::string column;
+    std::string key;
     Value value;
 };
 
@@ -56,7 +55,7 @@ struct DatasetSample {
 enum class ReadMode { Exact, Previous };
 
 struct ColumnCreateOptions {
-    std::string encoder;
+    std::optional<std::string> encoder;
     // Backend-specific textual options. GStreamer reserves "pixel_format" for
     // its encoder output format; other keys are plugin properties. WebCodecs
     // currently recognizes "key_frame_interval".
@@ -72,7 +71,7 @@ struct CreateOptions {
 };
 
 struct ColumnOpenOptions {
-    std::string decoder;
+    std::optional<std::string> decoder;
     // Backend-specific textual decoder options; WebCodecs currently accepts none.
     std::map<std::string, std::string> decoder_options;
     std::optional<Device> device;
@@ -99,9 +98,20 @@ class Dataset {
 
     const DatasetSpec& spec() const noexcept;
     utils::Task<void> write(Timestamp timestamp, Row values);
+    // Deferred operations own their input collections.
     utils::Task<Row> read(Timestamp timestamp,
-                          std::optional<std::span<const std::string>> columns = std::nullopt,
+                          std::optional<std::vector<std::string>> columns = std::nullopt,
                           ReadMode mode = ReadMode::Exact);
+
+    // Metadata-only queries over stored coordinates, per selected column.
+    std::map<std::string, std::size_t>
+    count(std::optional<Timestamp> begin = {}, std::optional<Timestamp> end = {},
+          bool include_begin = true, bool include_end = true,
+          std::optional<std::vector<std::string>> columns = std::nullopt);
+    std::map<std::string, std::pair<Timestamp, Timestamp>>
+    get_coord_range(std::optional<Timestamp> begin = {}, std::optional<Timestamp> end = {},
+                    bool include_begin = true, bool include_end = true,
+                    std::optional<std::vector<std::string>> columns = std::nullopt);
 
     class AsyncIterator {
       public:
@@ -121,21 +131,20 @@ class Dataset {
             std::size_t count;
         };
 
-        AsyncIterator(Dataset* owner, std::vector<TrackCursor> tracks,
-                      std::optional<Timestamp> end);
+        AsyncIterator(Dataset* owner, std::vector<TrackCursor> tracks);
         Dataset* owner_;
         std::vector<TrackCursor> tracks_;
-        std::optional<Timestamp> end_;
         std::shared_ptr<NextState> next_state_ = std::make_shared<NextState>();
     };
 
     // Lazily traverses actual samples in [begin, end). Samples from different
     // columns are returned independently; no timestamps or rows are synthesized.
     AsyncIterator read_range(std::optional<Timestamp> begin = {}, std::optional<Timestamp> end = {},
-                             std::optional<std::span<const std::string>> columns = std::nullopt);
+                             std::optional<std::vector<std::string>> columns = std::nullopt,
+                             bool include_begin = true, bool include_end = false);
     utils::Task<std::vector<Row>>
-    read_batch(std::span<const Timestamp> timestamps,
-               std::optional<std::span<const std::string>> columns = std::nullopt,
+    read_batch(std::vector<Timestamp> timestamps,
+               std::optional<std::vector<std::string>> columns = std::nullopt,
                ReadMode mode = ReadMode::Exact);
     utils::Task<void> close();
 
@@ -152,13 +161,12 @@ class Dataset {
                   std::shared_ptr<const DatasetCodecRegistry> registry);
     void set_schema(DatasetSpec spec);
     Dataset();
-    utils::Task<Row> read_row(Timestamp timestamp, std::optional<std::vector<std::string>> columns,
-                              ReadMode mode);
     utils::Task<Row> read_impl(Timestamp timestamp, std::optional<std::vector<std::string>> columns,
                                ReadMode mode);
-    utils::Task<std::vector<Row>> read_batch_impl(std::vector<Timestamp> timestamps,
-                                                  std::optional<std::vector<std::string>> columns,
-                                                  ReadMode mode);
+    std::map<std::string, std::pair<std::size_t, std::size_t>>
+    index_bounds(std::optional<Timestamp> begin, std::optional<Timestamp> end,
+                 bool include_begin, bool include_end,
+                 std::optional<std::vector<std::string>> columns);
     void begin_operation();
     void finish_operation();
     void abandon_close();

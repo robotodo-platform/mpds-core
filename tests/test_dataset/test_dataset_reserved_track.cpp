@@ -30,7 +30,7 @@ void test_main(int, char**) {
 
     // Validate the complete row before either column's encoder receives input.
     std::shared_ptr<const Image> wrong = std::make_shared<TensorImage>(
-        32, 32, PixelFormat::L, Buffer::from_vector(Bytes(32 * 32, 128)));
+        32, 32, ImageFormat::L, Buffer::from_vector(Bytes(32 * 32, 128)));
     rejects([&] {
         writer->write(Timestamp(1, 25), {{"video", video_frame(32)}, {"rear", std::move(wrong)}})
             .get();

@@ -77,17 +77,17 @@ class CodecCollector {
 
   public:
     CodecCollector(DecoderFactory factory, bool images = false,
-                   PixelFormat output_pixel_format = PixelFormat::RGB)
+                   ImageFormat output_format = ImageFormat::RGB)
         : decoder_factory_(std::move(factory)), images_(images),
-          output_pixel_format_(output_pixel_format) {
+          output_format_(output_format) {
         initialize();
     }
 
     CodecCollector(EncoderFactory factory, codecs::VideoConfig config,
-                   PixelFormat input_pixel_format = PixelFormat::RGB)
+                   ImageFormat input_format = ImageFormat::RGB)
         : encoder_factory_(std::move(factory)), config_(std::move(config)),
-          input_pixel_format_(input_pixel_format) {
-        config_.input_pixel_format = input_pixel_format_;
+          input_format_(input_format) {
+        config_.input_format = input_format_;
         initialize();
     }
 
@@ -127,7 +127,7 @@ class CodecCollector {
         const auto size = static_cast<std::size_t>(config_.width) * config_.height;
         if (pixels.size() < size)
             throw std::invalid_argument("invalid video fixture bytes");
-        const auto rgb = input_pixel_format_ == PixelFormat::RGB;
+        const auto rgb = input_format_ == ImageFormat::RGB;
         mpds::Bytes expanded(size * (rgb ? 3u : 1u));
         for (std::size_t i = 0; i < size; ++i) {
             if (rgb)
@@ -135,7 +135,7 @@ class CodecCollector {
             else
                 expanded[i] = pixels[i];
         }
-        return std::make_shared<TensorImage>(config_.width, config_.height, input_pixel_format_,
+        return std::make_shared<TensorImage>(config_.width, config_.height, input_format_,
                                              Buffer::from_vector(std::move(expanded)));
     }
 
@@ -246,8 +246,8 @@ class CodecCollector {
         return config_;
     }
 
-    PixelFormat input_pixel_format() const noexcept {
-        return input_pixel_format_;
+    ImageFormat input_format() const noexcept {
+        return input_format_;
     }
 
     const std::string& dataset_selector() const noexcept {
@@ -343,7 +343,7 @@ class CodecCollector {
         state_ = std::make_shared<State>();
         if (decoder_factory_) {
             decoder_ = decoder_factory_(codec_schedule());
-            decoder_->set_output_pixel_format(output_pixel_format_);
+            decoder_->set_output_format(output_format_);
         }
     }
 
@@ -359,9 +359,9 @@ class CodecCollector {
     codecs::VideoConfig config_;
     std::string dataset_selector_;
     std::map<std::string, std::string> dataset_properties_;
-    PixelFormat input_pixel_format_ = PixelFormat::RGB;
+    ImageFormat input_format_ = ImageFormat::RGB;
     bool images_ = false;
-    PixelFormat output_pixel_format_ = PixelFormat::RGB;
+    ImageFormat output_format_ = ImageFormat::RGB;
     std::shared_ptr<State> state_;
     std::optional<codecs::VideoConfig> input_;
     bool pending_config_ = false;
@@ -384,7 +384,7 @@ inline std::unique_ptr<CodecCollector> make_gstreamer_codec(Pipeline pipeline) {
             [pipeline](utils::Schedule init) {
                 return codecs::detail::make_gstreamer_decoder(pipeline, std::move(init));
             },
-            images, gray ? PixelFormat::L : PixelFormat::RGB);
+            images, gray ? ImageFormat::L : ImageFormat::RGB);
         for (const auto& element : pipeline.elements)
             if (element.factory.starts_with("avdec_") || element.factory.ends_with("dec") ||
                 element.factory == "nvv4l2decoder") {
@@ -399,15 +399,15 @@ inline std::unique_ptr<CodecCollector> make_gstreamer_codec(Pipeline pipeline) {
         if (key == "height")
             config.height = value;
     }
-    PixelFormat input_pixel_format = PixelFormat::RGB;
+    ImageFormat input_format = ImageFormat::RGB;
     for (const auto& [key, value] : pipeline.input_caps.strings)
         if (key == "format" && value == "GRAY8")
-            input_pixel_format = PixelFormat::L;
+            input_format = ImageFormat::L;
     auto codec = std::make_unique<CodecCollector>(
         [pipeline](codecs::VideoConfig, utils::Schedule init) {
             return codecs::detail::make_gstreamer_encoder(pipeline, std::move(init));
         },
-        config, input_pixel_format);
+        config, input_format);
     for (const auto& element : pipeline.elements)
         if (element.factory.ends_with("enc")) {
             codec->set_dataset_selection("gstreamer:" + element.factory, element.properties);

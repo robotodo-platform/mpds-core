@@ -1,6 +1,6 @@
 #include "mpds/dataset.hpp"
 #include "mpds/datatypes/image.hpp"
-#include "mpds/datatypes/object.hpp"
+#include "mpds/datatypes/common.hpp"
 
 #include <jsoncons/json.hpp>
 #include <algorithm>
@@ -67,7 +67,7 @@ int main(int argc, char** argv) {
                 for (std::size_t channel = 0; channel < 3; ++channel)
                     pixels[(y * width + x) * 3 + channel] = marker;
         auto image = std::make_shared<mpds::TensorImage>(
-            width, height, mpds::PixelFormat::RGB24,
+            width, height, mpds::ImageFormat::RGB24,
             mpds::Buffer::from_vector(std::move(pixels)));
         samples.push_back({.time = timestamp(entry), .column = "sample_video",
                            .value = std::shared_ptr<const mpds::Image>(std::move(image))});
@@ -82,12 +82,11 @@ int main(int argc, char** argv) {
     });
 
     mpds::CreateOptions options;
-    options.spec.v2().columns.emplace("sample_data", mpds::ScalarSpec{
-        mpds::CommonDataSpec{.type = mpds::DataType::Object}});
+    options.spec.v2().columns.emplace("sample_data", mpds::ScalarSpec{mpds::DataType::Object});
     options.spec.v2().columns.emplace(
         "sample_video",
         mpds::ImageSpec{.shape = std::vector<std::size_t>{height, width, 3},
-                        .pixel_format = mpds::PixelFormat::RGB24});
+                        .format = mpds::ImageFormat::RGB24});
     options.column_options["sample_video"] = {
         .encoder = "gstreamer:x264enc",
         .encoder_options = {

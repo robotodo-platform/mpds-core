@@ -1,8 +1,8 @@
 #include "mpds/dataset.hpp"
 #include "container/mp4_track_decoder.hpp"
 #include "container/mp4_track_encoder.hpp"
-#include "mpds/dataset/codec_registry.hpp"
 #include "mpds/container/mp4.hpp"
+#include "mpds/dataset/codec_registry.hpp"
 #include "mpds/errors.hpp"
 #include "utils/async_event.hpp"
 #include "utils/scope_exit.hpp"
@@ -38,10 +38,10 @@ void validate_value(const DataSpec& spec, const Value& value) {
                 if (dtype.type != DataType::Object && !std::holds_alternative<Scalar>(value))
                     throw std::invalid_argument("Dataset scalar column requires a scalar value");
             } else {
-                const auto* tensor = std::get_if<Tensor>(&value);
-                if (!tensor)
+                const auto* tensor = std::get_if<std::shared_ptr<const Tensor>>(&value);
+                if (!tensor || !*tensor)
                     throw std::invalid_argument("Dataset tensor column requires a tensor value");
-                dtype.validate(*tensor);
+                dtype.validate(**tensor);
             }
         },
         spec);
@@ -148,21 +148,20 @@ void Dataset::open_column(const std::string& name, const DataSpec& dtype, std::s
                           std::shared_ptr<const DatasetCodecRegistry> registry,
                           std::optional<codecs::CodecConfig> config_override) {
     ColumnOpenOptions setting{};
-    if (const auto found = options.column_options.find(name);
-        found != options.column_options.end())
+    if (const auto found = options.column_options.find(name); found != options.column_options.end())
         setting = found->second;
 
-    std::optional<PixelFormat> pixel_format;
+    std::optional<ImageFormat> format;
     if (const auto* image = std::get_if<ImageSpec>(&dtype))
-        pixel_format = image->pixel_format;
-    auto make_decoder =
-        [setting, dtype, pixel_format, registry](const codecs::CodecConfig& config) {
-            auto decoder = registry->make_decoder(dtype, config, setting);
-            if (pixel_format)
-                if (auto* video = std::get_if<std::unique_ptr<codecs::VideoDecoder>>(&decoder))
-                    (*video)->set_output_pixel_format(*pixel_format);
-            return decoder;
-        };
+        format = image->format;
+    auto make_decoder = [setting, dtype, format,
+                         registry](const codecs::CodecConfig& config) {
+        auto decoder = registry->make_decoder(dtype, config, setting);
+        if (format)
+            if (auto* video = std::get_if<std::unique_ptr<codecs::VideoDecoder>>(&decoder))
+                (*video)->set_output_format(*format);
+        return decoder;
+    };
     this->readers_.emplace(
         name, std::make_unique<container::MP4TrackDecoder>(
                   *this->storage_, track, std::move(make_decoder), std::move(config_override)));
@@ -232,9 +231,10 @@ utils::Task<std::unique_ptr<Dataset>> Dataset::create(std::shared_ptr<utils::Fil
     }
     auto spec = std::move(options.spec);
     auto dataset = std::unique_ptr<Dataset>(new Dataset());
-    dataset->storage_ =
-        std::make_unique<container::MP4Container>(std::move(file), container::MP4Container::Mode::Write);
-    const auto registry = options.codec_registry ? options.codec_registry : DatasetCodecRegistry::defaults();
+    dataset->storage_ = std::make_unique<container::MP4Container>(
+        std::move(file), container::MP4Container::Mode::Write);
+    const auto registry =
+        options.codec_registry ? options.codec_registry : DatasetCodecRegistry::defaults();
     dataset->initialize(std::move(spec), options.column_options, *registry);
     co_return dataset;
 }
@@ -251,14 +251,15 @@ utils::Task<std::unique_ptr<Dataset>> Dataset::open(std::shared_ptr<utils::FileI
         throw std::invalid_argument("Dataset requires a non-null FileIO");
 
     auto dataset = std::unique_ptr<Dataset>(new Dataset());
-    dataset->storage_ =
-        std::make_unique<container::MP4Container>(std::move(file), container::MP4Container::Mode::Read);
+    dataset->storage_ = std::make_unique<container::MP4Container>(
+        std::move(file), container::MP4Container::Mode::Read);
     auto raw = dataset->storage_->metadata("mpds_metadata");
     if (!raw)
         throw std::invalid_argument("file is not an MPDS dataset");
     auto spec = DatasetSpec::parse(*raw);
     dataset->set_schema(std::move(spec));
-    const auto registry = options.codec_registry ? options.codec_registry : DatasetCodecRegistry::defaults();
+    const auto registry =
+        options.codec_registry ? options.codec_registry : DatasetCodecRegistry::defaults();
     switch (dataset->spec_.version.major) {
     case 1:
         dataset->_open_v1(std::get<DatasetSpecV1>(dataset->spec_.data), options, registry);
@@ -282,7 +283,7 @@ utils::Task<void> Dataset::write(Timestamp timestamp, Row values) {
         this->storage_->mode() != container::MP4Container::Mode::Write)
         throw std::logic_error("dataset is not writable");
     // Preflight the complete row before any codec or storage side effect.
-    for (const auto& [name, value] : values) {
+    for (auto& [name, value] : values) {
         const auto writer = this->writers_.find(name);
         if (writer == this->writers_.end())
             throw std::out_of_range("unknown column: " + name);
@@ -291,6 +292,8 @@ utils::Task<void> Dataset::write(Timestamp timestamp, Row values) {
             throw std::logic_error("Dataset runtime column has no schema");
         const auto& [column_name, type] = *entry;
         const auto& [writer_name, track_writer] = *writer;
+        const auto logical_type = std::visit([](const auto& spec) { return spec.type; }, type);
+        value = cast_value(logical_type, std::move(value));
         validate_value(type, value);
         track_writer->validate_timestamp(timestamp);
     }
@@ -308,17 +311,8 @@ utils::Task<void> Dataset::write(Timestamp timestamp, Row values) {
     }
 }
 
-utils::Task<Row> Dataset::read(Timestamp timestamp,
-                               std::optional<std::span<const std::string>> columns, ReadMode mode) {
-    std::optional<std::vector<std::string>> selected;
-    if (columns)
-        selected.emplace(columns->begin(), columns->end());
-    return this->read_row(timestamp, std::move(selected), mode);
-}
-
-utils::Task<Row> Dataset::read_row(Timestamp timestamp,
-                                         std::optional<std::vector<std::string>> columns,
-                                         ReadMode mode) {
+utils::Task<Row> Dataset::read(Timestamp timestamp, std::optional<std::vector<std::string>> columns,
+                               ReadMode mode) {
     this->begin_operation();
     utils::ScopeExit operation([this] { this->finish_operation(); });
     co_return co_await this->read_impl(timestamp, std::move(columns), mode);
@@ -347,9 +341,89 @@ utils::Task<Row> Dataset::read_impl(Timestamp timestamp,
     co_return result;
 }
 
-Dataset::AsyncIterator::AsyncIterator(Dataset* owner, std::vector<TrackCursor> tracks,
-                                      std::optional<Timestamp> end)
-    : owner_(owner), tracks_(std::move(tracks)), end_(end) {}
+std::map<std::string, std::pair<std::size_t, std::size_t>>
+Dataset::index_bounds(std::optional<Timestamp> begin, std::optional<Timestamp> end,
+                      bool include_begin, bool include_end,
+                      std::optional<std::vector<std::string>> columns) {
+    if (this->closed_ || this->storage_->mode() != container::MP4Container::Mode::Read)
+        throw std::logic_error("dataset is not readable");
+
+    std::map<std::string, std::pair<std::size_t, std::size_t>> result;
+    auto select = [&](const std::string& name) {
+        const auto it = this->readers_.find(name);
+        if (it == this->readers_.end())
+            throw std::out_of_range("unknown column: " + name);
+        if (result.contains(name))
+            return;
+        const auto track = it->second->track_index();
+        const auto count = this->storage_->count_samples(track);
+        std::size_t first = 0;
+        std::size_t last = count;
+        const bool empty = begin && end &&
+                           (*end < *begin || (*begin == *end && (!include_begin || !include_end)));
+        if (empty) {
+            last = 0;
+        } else {
+            if (begin) {
+                first = this->storage_->lower_bound_presentation_index(track, *begin);
+                if (!include_begin)
+                    while (first < count &&
+                           this->storage_->presentation_time_at(track, first) == *begin)
+                        ++first;
+            }
+            if (end) {
+                last = this->storage_->lower_bound_presentation_index(track, *end);
+                if (include_end)
+                    while (last < count &&
+                           this->storage_->presentation_time_at(track, last) == *end)
+                        ++last;
+            }
+        }
+        result.emplace(name, std::pair{first, std::max(first, last)});
+    };
+    if (columns)
+        for (const auto& name : *columns)
+            select(name);
+    else
+        for (const auto& [name, dtype] : this->columns_)
+            select(name);
+    return result;
+}
+
+std::map<std::string, std::size_t>
+Dataset::count(std::optional<Timestamp> begin, std::optional<Timestamp> end,
+               bool include_begin, bool include_end,
+               std::optional<std::vector<std::string>> columns) {
+    this->begin_operation();
+    utils::ScopeExit operation([this] { this->finish_operation(); });
+    std::map<std::string, std::size_t> result;
+    for (const auto& [name, bounds] :
+         this->index_bounds(begin, end, include_begin, include_end, std::move(columns)))
+        result.emplace(name, bounds.second - bounds.first);
+    return result;
+}
+
+std::map<std::string, std::pair<Timestamp, Timestamp>>
+Dataset::get_coord_range(std::optional<Timestamp> begin, std::optional<Timestamp> end,
+                         bool include_begin, bool include_end,
+                         std::optional<std::vector<std::string>> columns) {
+    this->begin_operation();
+    utils::ScopeExit operation([this] { this->finish_operation(); });
+    std::map<std::string, std::pair<Timestamp, Timestamp>> result;
+    for (const auto& [name, bounds] :
+         this->index_bounds(begin, end, include_begin, include_end, std::move(columns))) {
+        if (bounds.first == bounds.second)
+            continue;
+        const auto track = this->readers_.at(name)->track_index();
+        result.emplace(
+            name, std::pair{this->storage_->presentation_time_at(track, bounds.first),
+                            this->storage_->presentation_time_at(track, bounds.second - 1)});
+    }
+    return result;
+}
+
+Dataset::AsyncIterator::AsyncIterator(Dataset* owner, std::vector<TrackCursor> tracks)
+    : owner_(owner), tracks_(std::move(tracks)) {}
 
 utils::Task<std::optional<DatasetSample>> Dataset::AsyncIterator::next() {
     const auto next_state = this->next_state_;
@@ -361,7 +435,8 @@ utils::Task<std::optional<DatasetSample>> Dataset::AsyncIterator::next() {
 
     this->owner_->begin_operation();
     utils::ScopeExit operation([this] { this->owner_->finish_operation(); });
-    if (this->owner_->closed_ || this->owner_->storage_->mode() != container::MP4Container::Mode::Read)
+    if (this->owner_->closed_ ||
+        this->owner_->storage_->mode() != container::MP4Container::Mode::Read)
         throw std::logic_error("dataset is not readable");
 
     std::optional<std::size_t> selected;
@@ -372,10 +447,6 @@ utils::Task<std::optional<DatasetSample>> Dataset::AsyncIterator::next() {
             continue;
         const auto timestamp =
             this->owner_->storage_->presentation_time_at(cursor.track, cursor.next);
-        if (this->end_ && timestamp >= *this->end_) {
-            cursor.next = cursor.count;
-            continue;
-        }
         if (!earliest || timestamp < *earliest) {
             earliest = timestamp;
             selected = i;
@@ -398,57 +469,34 @@ utils::Task<std::optional<DatasetSample>> Dataset::AsyncIterator::next() {
     ++cursor.next;
     co_return DatasetSample{
         .timestamp = *earliest,
-        .column = column,
+        .key = column,
         .value = std::move(sample_value),
     };
 }
 
 Dataset::AsyncIterator Dataset::read_range(std::optional<Timestamp> begin,
                                            std::optional<Timestamp> end,
-                                           std::optional<std::span<const std::string>> columns) {
+                                           std::optional<std::vector<std::string>> columns,
+                                           bool include_begin, bool include_end) {
     this->begin_operation();
     utils::ScopeExit operation([this] { this->finish_operation(); });
-    if (this->closed_ || this->storage_->mode() != container::MP4Container::Mode::Read)
-        throw std::logic_error("dataset is not readable");
     std::vector<AsyncIterator::TrackCursor> tracks;
-    auto append_track = [&](const std::string& name) {
-        auto it = this->readers_.find(name);
-        if (it == this->readers_.end())
-            throw std::out_of_range("unknown column: " + name);
-        const auto& [column_name, reader] = *it;
-        const auto track = reader->track_index();
-        const auto count = this->storage_->count_samples(track);
-        const auto first =
-            begin ? this->storage_->lower_bound_presentation_index(track, *begin) : 0;
-        if (first < count)
+    for (const auto& [name, bounds] :
+         this->index_bounds(begin, end, include_begin, include_end, std::move(columns))) {
+        if (bounds.first < bounds.second)
             tracks.push_back({
-                .track = track,
+                .track = this->readers_.at(name)->track_index(),
                 .column = name,
-                .next = first,
-                .count = count,
+                .next = bounds.first,
+                .count = bounds.second,
             });
-    };
-    if (columns)
-        for (const auto& name : *columns)
-            append_track(name);
-    else
-        for (const auto& [name, dtype] : this->columns_)
-            append_track(name);
-    return AsyncIterator(this, std::move(tracks), end);
+    }
+    return AsyncIterator(this, std::move(tracks));
 }
 
-utils::Task<std::vector<Row>>
-Dataset::read_batch(std::span<const Timestamp> timestamps,
-                    std::optional<std::span<const std::string>> columns, ReadMode mode) {
-    std::optional<std::vector<std::string>> selected;
-    if (columns)
-        selected.emplace(columns->begin(), columns->end());
-    return this->read_batch_impl({timestamps.begin(), timestamps.end()}, std::move(selected), mode);
-}
-
-utils::Task<std::vector<Row>>
-Dataset::read_batch_impl(std::vector<Timestamp> timestamps,
-                         std::optional<std::vector<std::string>> columns, ReadMode mode) {
+utils::Task<std::vector<Row>> Dataset::read_batch(std::vector<Timestamp> timestamps,
+                                                  std::optional<std::vector<std::string>> columns,
+                                                  ReadMode mode) {
     this->begin_operation();
     utils::ScopeExit operation([this] { this->finish_operation(); });
     if (this->closed_ || this->storage_->mode() != container::MP4Container::Mode::Read)
@@ -506,9 +554,8 @@ void Dataset::initialize(DatasetSpec spec,
                 .kind = kind,
                 .timescale = setting.timescale.value_or(container::MP4Container::DefaultTimescale),
             });
-            this->writers_.emplace(
-                name, std::make_unique<container::MP4TrackEncoder>(*this->storage_, track,
-                                                            std::move(encoder)));
+            this->writers_.emplace(name, std::make_unique<container::MP4TrackEncoder>(
+                                             *this->storage_, track, std::move(encoder)));
         }
         this->storage_->set_metadata("mpds_metadata", this->spec_.serialize());
     } catch (...) {
@@ -537,7 +584,6 @@ utils::Task<void> Dataset::close() {
             leader = true;
         }
     }
-
 
     if (!leader) {
         for (;;) {

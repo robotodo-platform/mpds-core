@@ -10,15 +10,23 @@ WebCodecs for browser WebAssembly builds.
 
 ## Capabilities
 
-- Read and write MP4-backed MPDS **video** datasets with V2 schema declarations.
+- Read and write MP4-backed MPDS image, JSON Object and tensor datasets with V2 schema declarations; import V1 files read-only.
 - Exact rational timestamps, sparse video samples, independent track seeking,
   batch access, and asynchronous iteration.
-- Native GStreamer and browser WebCodecs video encode/decode. Dataset rejects
-  nonvideo columns; JSON, NPY and ArrayCodec encoding remain deferred.
+- Native GStreamer and browser WebCodecs video encode/decode, native JSON and
+  ArrayCodec data codecs, and caller-owned plugin registries.
 - Independent readers sharing immutable MP4 indexes.
 
-The C++ Dataset API is still under development. Typed nonvideo codecs remain
-deferred; the native Python Dataset/Image proof of concept is available.
+The C++ Dataset API and its thin `mpds-python` binding are under development.
+Python plugin codecs may register their own serializers and defaults.
+
+Empty GStreamer encoder/decoder selectors use GStreamer's registry ranks and
+compatible caps, including frame dimensions and requested device constraints.
+MPDS does not assign default codec factories or an implicit H.264 encoding
+format. If the encoding format is unspecified, the selected factory determines
+it within the formats supported by the MP4 container. Explicit factory selectors
+remain authoritative. GStreamer's rank settings control automatic preference;
+rank-zero factories are available only through explicit selectors.
 
 ## Develop and run the notebooks
 
@@ -39,8 +47,8 @@ and contents are entirely up to the user; Git does not track them.
 
 The first example calls `Dataset::create(path, CreateOptions{.spec = schema})`
 and `Dataset::open(path)` to write and read an MPDS video dataset backed by MP4.
-Dataset owns its video codec backend and container and, for
-native builds, a serial executor. Custom storage can be supplied through
+Dataset coordinates its codec sessions and owns its container. Each backend
+owns execution; Dataset has no executor. Custom storage can be supplied through
 the MPDS `FileIO` interface instead of a filesystem path.
 
 Local C++ and Python samples live under the gitignored `workspaces/` directory;

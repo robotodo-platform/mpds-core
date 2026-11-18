@@ -1,15 +1,17 @@
 #pragma once
 
 #include "mpds/datatypes/image.hpp"
+#include "mpds/datatypes/scalar.hpp"
 #include "mpds/datatypes/tensor.hpp"
-#include <jsoncons/json.hpp>
 #include <compare>
 #include <cstddef>
+#include <jsoncons/json.hpp>
 #include <map>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <variant>
+#include <vector>
 
 namespace mpds {
 
@@ -43,7 +45,7 @@ struct DatasetSpecV1 {
 
 // Canonical V2 column descriptions. Runtime codec configuration is separate.
 struct DatasetSpecV2 {
-    ScalarSpec index{};
+    ScalarSpec index{DataType::Fraction};
     std::map<std::string, DataSpec> columns;
     std::optional<jsoncons::ojson> user_data;
 
@@ -59,6 +61,7 @@ struct DatasetSpec {
     void validate() const;
     std::string serialize() const;
     static DatasetSpec parse(std::string_view);
+    DatasetSpec normalize_v2() const;
 };
 
 } // namespace mpds

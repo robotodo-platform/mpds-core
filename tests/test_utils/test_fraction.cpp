@@ -110,8 +110,8 @@ void test_main(int, char**) {
                     32);
         auto timeline = reader->read_range();
         auto first = timeline.next().get(), second = timeline.next().get();
-        assert(first && first->timestamp == Fraction(1001, 30000) && first->column == "frames");
-        assert(second && second->timestamp == Fraction(2002, 30000) && second->column == "frames");
+        assert(first && first->timestamp == Fraction(1001, 30000) && first->key == "frames");
+        assert(second && second->timestamp == Fraction(2002, 30000) && second->key == "frames");
         assert(!timeline.next().get());
         reader->close().get();
     }
@@ -192,7 +192,7 @@ void test_main(int, char**) {
         auto iterator = reader->read_range();
         for (const auto& [timestamp, column] : expected) {
             auto item = iterator.next().get();
-            assert(item && item->timestamp == timestamp && item->column == column);
+            assert(item && item->timestamp == timestamp && item->key == column);
         }
         assert(!iterator.next().get());
         reader->close().get();

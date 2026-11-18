@@ -1,0 +1,43 @@
+#include "mpds/datatypes/common.hpp"
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+
+namespace mpds {
+
+std::vector<std::size_t> parse_shape(const jsoncons::ojson& value) {
+    if (!value.is_array())
+        throw std::invalid_argument("MPDS shape must be an array");
+    std::vector<std::size_t> shape;
+    for (const auto& dimension : value.array_range()) {
+        if (!dimension.is_int64() && !dimension.is_uint64())
+            throw std::invalid_argument("MPDS shape dimensions must be integers");
+        if (dimension.is_int64() && dimension.as<std::int64_t>() < 0)
+            throw std::invalid_argument("MPDS shape dimensions must be nonnegative");
+        const auto number = dimension.as<std::uint64_t>();
+        if (number > std::numeric_limits<std::size_t>::max())
+            throw std::invalid_argument("MPDS shape dimension exceeds size_t");
+        shape.push_back(static_cast<std::size_t>(number));
+    }
+    return shape;
+}
+
+jsoncons::ojson serialize_shape(const std::vector<std::size_t>& shape) {
+    auto result = jsoncons::ojson::array();
+    for (const auto dimension : shape)
+        result.push_back(static_cast<std::uint64_t>(dimension));
+    return result;
+}
+
+Value cast_value(DataType type, Value value) {
+    if (type == DataType::Image) {
+        if (const auto* tensor = std::get_if<std::shared_ptr<const Tensor>>(&value))
+            return Image::cast(*tensor);
+    } else if (type == DataType::Tensor) {
+        if (const auto* image = std::get_if<std::shared_ptr<const Image>>(&value))
+            return Tensor::cast(*image);
+    }
+    return value;
+}
+
+} // namespace mpds

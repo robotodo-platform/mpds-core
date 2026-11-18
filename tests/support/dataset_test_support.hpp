@@ -18,7 +18,7 @@ inline constexpr std::uint32_t video_height = 64;
 
 inline std::shared_ptr<const Image> video_frame(std::uint8_t luma) {
     return std::make_shared<TensorImage>(
-        video_width, video_height, PixelFormat::L,
+        video_width, video_height, ImageFormat::L,
         Buffer::from_vector(Bytes(video_width * video_height, luma)));
 }
 
@@ -32,7 +32,7 @@ inline std::uint8_t pixel(const Value& value) {
 
 inline ImageSpec video_image_spec() {
     return ImageSpec{.shape = std::vector<std::size_t>{video_height, video_width},
-                     .pixel_format = PixelFormat::L};
+                     .format = ImageFormat::L};
 }
 
 inline DatasetSpec video_schema(std::initializer_list<std::string> columns) {

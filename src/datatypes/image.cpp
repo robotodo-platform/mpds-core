@@ -1,4 +1,6 @@
 #include "mpds/datatypes/image.hpp"
+#include "mpds/datatypes/common.hpp"
+#include "mpds/datatypes/tensor.hpp"
 #include <array>
 #include <limits>
 #include <stdexcept>
@@ -7,34 +9,40 @@
 namespace mpds {
 
 namespace {
-constexpr std::array pixel_formats{
-    std::pair{PixelFormat::GRAY8, "gray"},
-    std::pair{PixelFormat::RGB24, "rgb24"},
-    std::pair{PixelFormat::YUV420P, "yuv420p"},
-    std::pair{PixelFormat::NV12, "nv12"},
+constexpr std::array formats{
+    std::pair{ImageFormat::GRAY8, "gray"},
+    std::pair{ImageFormat::RGB24, "rgb24"},
+    std::pair{ImageFormat::YUV420P, "yuv420p"},
+    std::pair{ImageFormat::NV12, "nv12"},
 };
 } // namespace
 
 ImageSpec ImageSpec::parse(const jsoncons::ojson& value) {
+    if (!value.is_object() || !value.contains("type") || !value.at("type").is_string() ||
+        parse_data_type(value.at("type").as<std::string>()) != DataType::Image)
+        throw std::invalid_argument("invalid MPDS image specification");
     ImageSpec spec;
-    static_cast<CommonDataSpec&>(spec) = CommonDataSpec::parse(value);
+    if (value.contains("user_data"))
+        spec.user_data = value.at("user_data");
+    if (value.contains("pixel_format"))
+        throw std::invalid_argument("invalid MPDS image field: pixel_format");
     if (value.contains("shape"))
         spec.shape = parse_shape(value.at("shape"));
-    if (value.contains("pixel_format")) {
-        const auto& format = value.at("pixel_format");
+    if (value.contains("format")) {
+        const auto& format = value.at("format");
         if (!format.is_string())
-            throw std::invalid_argument("invalid MPDS pixel format");
+            throw std::invalid_argument("invalid MPDS image format");
         const auto name = format.as<std::string>();
         bool matched = false;
-        for (const auto& [item, text] : pixel_formats) {
+        for (const auto& [item, text] : formats) {
             if (name == text) {
-                spec.pixel_format = item;
+                spec.format = item;
                 matched = true;
                 break;
             }
         }
         if (!matched)
-            throw std::invalid_argument("unknown MPDS pixel format: " + name);
+            throw std::invalid_argument("unknown MPDS image format: " + name);
     }
     spec.validate();
     return spec;
@@ -42,13 +50,16 @@ ImageSpec ImageSpec::parse(const jsoncons::ojson& value) {
 
 jsoncons::ojson ImageSpec::serialize() const {
     validate();
-    auto result = CommonDataSpec::serialize();
+    jsoncons::ojson result = jsoncons::ojson::object();
+    result["type"] = "image";
+    if (user_data)
+        result["user_data"] = *user_data;
     if (shape)
         result["shape"] = serialize_shape(*shape);
-    if (pixel_format) {
-        for (const auto& [item, name] : pixel_formats) {
-            if (*pixel_format == item) {
-                result["pixel_format"] = name;
+    if (format) {
+        for (const auto& [item, name] : formats) {
+            if (*format == item) {
+                result["format"] = name;
                 break;
             }
         }
@@ -57,47 +68,61 @@ jsoncons::ojson ImageSpec::serialize() const {
 }
 
 void ImageSpec::validate() const {
-    CommonDataSpec::validate();
-    if (type != DataType::Image)
-        throw std::invalid_argument("image specification requires the image datatype");
-    if (pixel_format && *pixel_format != PixelFormat::RGB24 &&
-        *pixel_format != PixelFormat::GRAY8 && *pixel_format != PixelFormat::YUV420P &&
-        *pixel_format != PixelFormat::NV12)
-        throw std::invalid_argument("unsupported image pixel format");
+    if (format && *format != ImageFormat::RGB24 && *format != ImageFormat::GRAY8 &&
+        *format != ImageFormat::YUV420P && *format != ImageFormat::NV12)
+        throw std::invalid_argument("unsupported image format");
 
     if (!shape)
         return;
 
     const auto& dimensions = *shape;
-    const bool rgb = pixel_format == PixelFormat::RGB24;
+    const bool rgb = format == ImageFormat::RGB24;
     if ((dimensions.size() != 2 && dimensions.size() != 3) ||
-        (pixel_format && dimensions.size() != (rgb ? 3u : 2u)) || !dimensions[0] ||
-        !dimensions[1] || dimensions[0] > std::numeric_limits<std::uint32_t>::max() ||
+        (format && dimensions.size() != (rgb ? 3u : 2u)) || !dimensions[0] || !dimensions[1] ||
+        dimensions[0] > std::numeric_limits<std::uint32_t>::max() ||
         dimensions[1] > std::numeric_limits<std::uint32_t>::max() ||
         (dimensions.size() == 3 && dimensions[2] != 3) ||
-        (pixel_format && (*pixel_format == PixelFormat::YUV420P ||
-                          *pixel_format == PixelFormat::NV12) &&
+        (format && (*format == ImageFormat::YUV420P || *format == ImageFormat::NV12) &&
          (dimensions[0] % 2 || dimensions[1] % 2)))
-        throw std::invalid_argument("invalid image shape or pixel-format combination");
+        throw std::invalid_argument("invalid image shape or format combination");
 }
 
 void ImageSpec::validate(const Image& image) const {
     validate();
-    if ((pixel_format && image.pixel_format() != *pixel_format) ||
+    if ((format && image.format() != *format) ||
         (shape && (image.height() != (*shape)[0] || image.width() != (*shape)[1] ||
-                   (shape->size() == 3 && image.pixel_format() != PixelFormat::RGB24))))
+                   (shape->size() == 3 && image.format() != ImageFormat::RGB24))))
         throw std::invalid_argument("image does not match ImageSpec");
 }
 
-TensorImage::TensorImage(std::uint32_t width, std::uint32_t height, PixelFormat format,
-                         Buffer data, std::size_t row_stride)
-    : data_(std::move(data)), width_(width), height_(height), format_(format),
-      stride_(row_stride) {
+std::shared_ptr<const Image> Image::cast(std::shared_ptr<const Image> image) {
+    if (!image)
+        throw std::invalid_argument("cannot cast null image");
+    return image;
+}
+
+const Image& Image::cast(const Image& image) noexcept {
+    return image;
+}
+
+std::shared_ptr<const Image> Image::cast(const Tensor& tensor) {
+    return std::make_shared<TensorImage>(tensor);
+}
+
+std::shared_ptr<const Image> Image::cast(std::shared_ptr<const Tensor> tensor) {
+    if (!tensor)
+        throw std::invalid_argument("cannot cast null tensor to image");
+    return std::make_shared<TensorImage>(std::move(tensor));
+}
+
+TensorImage::TensorImage(std::uint32_t width, std::uint32_t height, ImageFormat format, Buffer data,
+                         std::size_t row_stride)
+    : data_(std::move(data)), width_(width), height_(height), format_(format), stride_(row_stride) {
     if (!width_ || !height_)
         throw std::invalid_argument("Image dimensions must be positive");
 
-    const bool rgb = format_ == PixelFormat::RGB24;
-    if (!rgb && format_ != PixelFormat::GRAY8)
+    const bool rgb = format_ == ImageFormat::RGB24;
+    if (!rgb && format_ != ImageFormat::GRAY8)
         throw std::invalid_argument("TensorImage requires RGB24 or GRAY8");
 
     const auto row_bytes = static_cast<std::size_t>(width_) * (rgb ? 3u : 1u);
@@ -116,29 +141,47 @@ TensorImage::TensorImage(std::uint32_t width, std::uint32_t height, PixelFormat 
         throw std::invalid_argument("Image storage is smaller than its dimensions");
 }
 
-TensorImage::TensorImage(const Tensor& tensor, PixelFormat format)
-    : width_(0), height_(0), format_(format), stride_(0) {
+TensorImage::TensorImage(const Tensor& tensor, std::optional<ImageFormat> format)
+    : width_(0), height_(0), format_(ImageFormat::GRAY8), stride_(0) {
+    init_from_tensor(tensor, format);
+}
+
+TensorImage::TensorImage(std::shared_ptr<const Tensor> tensor, std::optional<ImageFormat> format)
+    : source_tensor_(std::move(tensor)), width_(0), height_(0), format_(ImageFormat::GRAY8),
+      stride_(0) {
+    if (!source_tensor_)
+        throw std::invalid_argument("cannot construct image from null tensor");
+    init_from_tensor(*source_tensor_, format);
+}
+
+void TensorImage::init_from_tensor(const Tensor& tensor, std::optional<ImageFormat> format) {
     const auto& view = tensor.view();
+    if (!format) {
+        if (view.ndim == 2)
+            format = ImageFormat::GRAY8;
+        else if (view.ndim == 3 && view.shape[2] == 3)
+            format = ImageFormat::RGB24;
+        else
+            throw std::invalid_argument("cannot infer image pixel format from tensor shape");
+    }
+    format_ = *format;
     if (view.device.device_type != kDLCPU && view.device.device_type != kDLCUDA)
         throw std::invalid_argument("TensorImage requires CPU or CUDA storage");
     if (view.dtype.code != kDLUInt || view.dtype.bits != 8 || view.dtype.lanes != 1)
         throw std::invalid_argument("TensorImage requires uint8 pixels");
-    const bool rgb = format == PixelFormat::RGB24;
-    if (format != PixelFormat::GRAY8 && !rgb)
+    const bool rgb = format_ == ImageFormat::RGB24;
+    if (format_ != ImageFormat::GRAY8 && !rgb)
         throw std::invalid_argument("TensorImage requires RGB24 or GRAY8");
     if (view.ndim != (rgb ? 3 : 2) || view.shape[0] <= 0 || view.shape[1] <= 0 ||
-        view.shape[0] > UINT32_MAX || view.shape[1] > UINT32_MAX ||
-        (rgb && view.shape[2] != 3))
+        view.shape[0] > UINT32_MAX || view.shape[1] > UINT32_MAX || (rgb && view.shape[2] != 3))
         throw std::invalid_argument("tensor shape does not match image format");
     const auto width = static_cast<std::uint32_t>(view.shape[1]);
     const auto height = static_cast<std::uint32_t>(view.shape[0]);
     const auto row_bytes = static_cast<std::size_t>(width) * (rgb ? 3 : 1);
     auto row_stride = row_bytes;
     if (view.strides) {
-        if (view.strides[view.ndim - 1] != 1 ||
-            (rgb && view.strides[1] != 3) ||
-            view.strides[0] < 0 ||
-            view.strides[0] > std::numeric_limits<int>::max() ||
+        if (view.strides[view.ndim - 1] != 1 || (rgb && view.strides[1] != 3) ||
+            view.strides[0] < 0 || view.strides[0] > std::numeric_limits<int>::max() ||
             static_cast<std::uint64_t>(view.strides[0]) < row_bytes)
             throw std::invalid_argument("tensor image layout requires packed pixels and rows");
         row_stride = static_cast<std::size_t>(view.strides[0]);
@@ -146,12 +189,16 @@ TensorImage::TensorImage(const Tensor& tensor, PixelFormat format)
     if (row_stride > std::numeric_limits<int>::max())
         throw std::invalid_argument("tensor image row stride exceeds supported range");
 
-    const auto handle = std::shared_ptr<DLManagedTensorVersioned>(
-        tensor.to_dlpack(), [](DLManagedTensorVersioned* p) { p->deleter(p); });
+    // Shared input retains its Tensor directly. A borrowed Tensor reference
+    // needs an independent DLPack owner so the resulting Image can outlive it.
+    std::shared_ptr<const void> owner = source_tensor_;
+    if (!owner)
+        owner = std::shared_ptr<DLManagedTensorVersioned>(
+            tensor.to_dlpack(), [](DLManagedTensorVersioned* p) { p->deleter(p); });
     const auto* first = reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(view.data) +
                                                       view.byte_offset);
     const auto size = (static_cast<std::size_t>(height) - 1) * row_stride + row_bytes;
-    data_ = Buffer::wrap(handle, first, size,
+    data_ = Buffer::wrap(std::move(owner), first, size,
                          {view.device.device_type == kDLCUDA ? DeviceType::CUDA : DeviceType::CPU,
                           view.device.device_id},
                          tensor.stream());
@@ -160,12 +207,15 @@ TensorImage::TensorImage(const Tensor& tensor, PixelFormat format)
     stride_ = row_stride;
 }
 
-Tensor TensorImage::tensor() const {
-    if (format_ == PixelFormat::RGB24)
-        return Tensor(data_, {kDLUInt, 8, 1}, {height_, width_, 3},
-                      {static_cast<std::int64_t>(stride_), 3, 1});
-    return Tensor(data_, {kDLUInt, 8, 1}, {height_, width_},
-                  {static_cast<std::int64_t>(stride_), 1});
+std::shared_ptr<const Tensor> TensorImage::tensor() const {
+    if (source_tensor_)
+        return source_tensor_;
+    if (format_ == ImageFormat::RGB24)
+        return Tensor::from_buffer(
+            data_, {kDLUInt, 8, 1}, {height_, width_, 3},
+            std::vector<std::int64_t>{static_cast<std::int64_t>(stride_), 3, 1});
+    return Tensor::from_buffer(data_, {kDLUInt, 8, 1}, {height_, width_},
+                               std::vector<std::int64_t>{static_cast<std::int64_t>(stride_), 1});
 }
 
 } // namespace mpds

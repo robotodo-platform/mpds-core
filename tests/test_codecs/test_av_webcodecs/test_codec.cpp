@@ -207,7 +207,7 @@ EMSCRIPTEN_KEEPALIVE int mpds_wasm_drain() {
             if (frame->image) {
                 if (frame->image->width() != expected_width ||
                     frame->image->height() != expected_height ||
-                    frame->image->pixel_format() != mpds::PixelFormat::RGB || !frame->data.empty())
+                    frame->image->format() != mpds::ImageFormat::RGB || !frame->data.empty())
                     throw std::runtime_error("typed decoded output is not an RGB Image");
             }
             if (pixels.size() != static_cast<std::size_t>(expected_width) * expected_height * 3)
@@ -463,7 +463,7 @@ EMSCRIPTEN_KEEPALIVE int mpds_wasm_encoder_reconfigure() {
         encoder->reconfigure_encoder({
             .width = 64,
             .height = 64,
-            .input_pixel_format = mpds::PixelFormat::RGB24,
+            .input_format = mpds::ImageFormat::RGB24,
         });
         return 0;
     } catch (const std::exception& e) {

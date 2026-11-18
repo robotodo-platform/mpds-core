@@ -55,7 +55,10 @@ else()
   pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET
     gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 gstreamer-pbutils-1.0)
   target_compile_definitions(mpds_core PRIVATE MPDS_WITH_GSTREAMER=1)
-  target_link_libraries(mpds_core PRIVATE PkgConfig::GSTREAMER)
+  pkg_check_modules(GSTREAMER_CODEC_PARSERS REQUIRED IMPORTED_TARGET
+    gstreamer-codecparsers-1.0>=1.22)
+  target_compile_definitions(mpds_core PRIVATE GST_USE_UNSTABLE_API=1)
+  target_link_libraries(mpds_core PRIVATE PkgConfig::GSTREAMER PkgConfig::GSTREAMER_CODEC_PARSERS)
 
   find_package(Threads REQUIRED)
   find_library(ZLIB_STATIC_LIBRARY NAMES libz.a REQUIRED)

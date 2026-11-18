@@ -8,6 +8,25 @@ not the V1 storage implementation or handler architecture. The V2
 `DatasetSpec` remains the only native metadata contract. JS/WASM delivery,
 general performance tuning and unrelated enhancements follow this work.
 
+**Current API boundary — 17 November 2026:** Core now owns runtime Value
+read selection/modes, batch and range primitives; codec plugins retain their own
+serialization/default policy. Registrations live with codec modules. Detailed
+working notes are maintained outside the repository in the shared workspace
+devdocs. The archived `todos/packages/mpds` facade is reference material, not
+current API parity.
+
+**v1.0.0a0 scope correction — 17 November 2026:** The intended user-facing
+Python interface is `class Dataset(BaseDataset)`. Its only required native
+implementation is the small BaseDataset protocol, forwarded to mpds-core;
+BaseDataset owns user-facing mixins (selection, views, iteration, conversion,
+display). The current mpds-python modules are internal binding/codec
+surfaces, not additional frozen public APIs. The contract is in
+`packages/mpds_generic/dataset/protocol.py` (`DatasetLike` and the V2
+`DatasetSpecV2` TypedDict); the archived `todos/` code is reference material.
+The public `Dataset(BaseDataset)` facade is not yet implemented. No independent `ProtoDataset` layer is
+required. Stateful data decoder seek/replay is deferred: the alpha supports
+currently used independently decodable data codecs only.
+
 **Status — 11 November 2026:** M0 API consolidation and the MP4 video/data
 sample contracts are in place. The native x86 build passed **24/24 configured
 CTest cases**, including Python Dataset and JSON Dataset tests; this build does
@@ -27,13 +46,13 @@ pixel formats, but must preserve zero-copy for compatible layouts. See
 
 ## Immediate priorities — Python parity and hardware validation
 
-1. **P0 — Python functionality parity (M3b + M5).** Compare the exported
-   `mpds-python` `MPDataset` behavior against the native core and thin binding.
-   Close missing data-format and Dataset API gaps, retaining existing Python
-   convenience operations in Python rather than duplicating them in C++.
-   Compare Python-owned API behavior against the existing implementation;
-   native correctness remains tested in core. V1 compatibility belongs in
-   core: do not add a Python V1 parser or carry over the PyAV/handler pipeline.
+1. **P0 — Python public facade (M3b + M5).** Implement
+   `Dataset(BaseDataset)` with BaseDataset protocol methods backed directly
+   by the native Dataset binding. BaseDataset supplies the user-visible mixins;
+   test their behavior through the facade, not internal modules. No
+   independent `ProtoDataset` implementation or broad legacy `MPDataset`
+   port. Native correctness and V1 compatibility belong in core; do not
+   carry over the PyAV/handler pipeline.
 2. **P0 — CUDA and Jetson validation (M0.5 + M1).** Exercise *current-tree*
    C++ and Python Dataset create/write/close/reopen/read, exact timestamps,
    random seeks and supported CPU/GPU Image ownership on available RTX CUDA
@@ -50,11 +69,11 @@ pixel formats, but must preserve zero-copy for compatible layouts. See
 | Behavior | Current mpds-core / proof-of-concept | Next work |
 | --- | --- | --- |
 | Video/Image + JSON Object read/write | Native and Python PoC round-trips | Python API equivalence and hardware validation |
-| Tensor/NumPy and ArrayCodec data tracks | DLPack interop exists; Dataset data codecs absent | Implement standards-aligned nonvideo Dataset storage/round-trips |
+| Tensor/NumPy and ArrayCodec data tracks | Native ArrayCodec plus Python NPY plugin; CPU DLPack binding | Validate remaining facade and platform requirements |
 | Schema/metadata and per-column configuration | V2 `DatasetSpec`, runtime backend options | Expose consistent Python schema and device/codec choices |
 | Explicit timestamps and optional implicit `append` time | Explicit timestamp `write` only | Keep exact timestamp writes; decide implicit per-column timestamp progression separately. Deprecated interval-based `append` is not supported |
 | `get`, selection, views, sparse column access | Native `read` exact/previous; thin Python PoC | Complete Python facade and matching missing-value errors |
-| `traverse`, iteration, count, timeline, time bases | Native batch/range primitives; Python PoC lacks facade | Expose count/coordinate queries and Python iteration/views |
+| `traverse`, iteration, count, timeline, time bases | Native batch/range primitives exposed through Python | Count/coordinate queries and convenience views remain separate facade work |
 | Interpolation, NumPy/pandas conversions, display | Python-side functionality in existing implementation | Reuse/adapt Python-level conveniences; no C++ equivalents |
 | Path and file-like resource handling | Native path/FileIO; Python PoC path only | Validate required file-like I/O and lifetime behavior |
 
@@ -72,7 +91,7 @@ remaining performance parity/tuning (M2) and non-blocking enhancements.
 | Priority / milestone | Scope | Exit criterion |
 | --- | --- | --- |
 | **M0 — mostly complete** | Core API/architecture | One Dataset engine and codec/container contract; native tests |
-| **P0 — M3b, active** | Bridge existing mpds-python API | Existing public Dataset operations and Python value semantics work via core |
+| **P0 — M3b, active** | Public `Dataset(BaseDataset)` facade | BaseDataset protocol delegated to core; user-facing mixin behaviors validated |
 | **P0 — M5, partial** | Fill nonvideo functionality gap | Tensor/array data formats and corresponding Python round-trips |
 | **P0 — M0.5 + M1, active** | Current-tree CUDA and Jetson validation | Device-specific end-to-end correctness and ownership matrix |
 | **M3a — PoC passed** | Minimal Python Dataset binding | Image and JSON Object native round-trips |

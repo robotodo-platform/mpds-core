@@ -185,7 +185,7 @@ void test_main(int, char**) {
     for (const auto& expected : expected_samples) {
         const auto sample = range.next().get();
         require(sample.has_value(), "Dataset range ended before the last frame");
-        require(sample->timestamp == expected.timestamp && sample->column == expected.column,
+        require(sample->timestamp == expected.timestamp && sample->key == expected.column,
                 "Dataset range returned a misplaced frame");
         check_frame(sample->value, expected.value);
     }

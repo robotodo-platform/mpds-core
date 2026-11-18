@@ -55,11 +55,11 @@ class DatasetFixture {
         const auto& config = codec->config();
         if (!config.width || !config.height)
             throw std::invalid_argument("fixture encoder requires known frame dimensions");
-        const auto mode = codec->input_pixel_format();
+        const auto mode = codec->input_format();
         auto shape = std::vector<std::size_t>{config.height, config.width};
-        if (mode == PixelFormat::RGB)
+        if (mode == ImageFormat::RGB)
             shape.push_back(3);
-        spec.v2().columns.emplace(name, ImageSpec{.shape = std::move(shape), .pixel_format = mode});
+        spec.v2().columns.emplace(name, ImageSpec{.shape = std::move(shape), .format = mode});
         schema_ = std::move(spec);
         auto& column = options_.column_options[name];
         column.timescale = info.timescale;
@@ -93,7 +93,7 @@ class DatasetFixture {
                 throw std::invalid_argument("source video track has no dimensions");
             spec.v2().columns.emplace(
                 name, ImageSpec{.shape = std::vector<std::size_t>{video.height, video.width, 3},
-                                .pixel_format = PixelFormat::RGB});
+                                .format = ImageFormat::RGB});
         } else {
             const auto expected = spec.v2().columns.find(name);
             if (expected == spec.v2().columns.end())
@@ -119,15 +119,15 @@ class DatasetFixture {
     // Raw I420/NV12 bytes are accepted only by this test helper, never by Dataset.
 
     utils::Task<Row> read(Timestamp timestamp,
-                          std::optional<std::span<const std::string>> columns = std::nullopt,
+                          std::optional<std::vector<std::string>> columns = std::nullopt,
                           ReadMode mode = ReadMode::Exact) {
         co_await open_reader();
         co_return co_await dataset_->read(timestamp, columns, mode);
     }
 
     utils::Task<std::vector<Row>>
-    read_batch(std::span<const Timestamp> timestamps,
-               std::optional<std::span<const std::string>> columns = std::nullopt,
+    read_batch(std::vector<Timestamp> timestamps,
+               std::optional<std::vector<std::string>> columns = std::nullopt,
                ReadMode mode = ReadMode::Exact) {
         co_await open_reader();
         co_return co_await dataset_->read_batch(timestamps, columns, mode);
@@ -142,7 +142,7 @@ class DatasetFixture {
 
     utils::Task<Dataset::AsyncIterator>
     read_range(std::optional<Timestamp> begin = {}, std::optional<Timestamp> end = {},
-               std::optional<std::span<const std::string>> columns = std::nullopt) {
+               std::optional<std::vector<std::string>> columns = std::nullopt) {
         co_await open_reader();
         co_return dataset_->read_range(begin, end, columns);
     }
@@ -181,7 +181,7 @@ class DatasetFixture {
             if (!codec)
                 continue;
             auto& column = options.column_options[name];
-            if (column.encoder.empty())
+            if (!column.encoder)
                 column.encoder = codec->dataset_selector();
             if (column.encoder_options.empty())
                 column.encoder_options = codec_options(*codec);

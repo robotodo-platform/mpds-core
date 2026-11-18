@@ -46,6 +46,16 @@ void test_main(int, char**) {
 
     auto reader = open_dataset(file);
     assert(reader->spec().v2().columns.size() == 2);
+    assert(reader->count().at("a") == 3 && reader->count().at("b") == 2);
+    assert(reader->count(Timestamp(1, 25), Timestamp(2, 25), false, true).at("a") == 0);
+    assert(reader->count(Timestamp(1, 25), Timestamp(2, 25), false, true).at("b") == 1);
+    assert(reader->count(Timestamp(1, 25), Timestamp(2, 25), true, false).at("a") == 1);
+    const auto extents = reader->get_coord_range();
+    assert(extents.at("a").first == Timestamp(0, 25) &&
+           extents.at("a").second == Timestamp(3, 25));
+    assert(extents.at("b").first == Timestamp(1, 25) &&
+           extents.at("b").second == Timestamp(2, 25));
+    assert(reader->get_coord_range(Timestamp(1, 25), Timestamp(1, 25), false, false).empty());
     auto at_zero = reader->read(Timestamp(0, 25)).get();
     assert(at_zero.size() == 1 && at_zero.contains("a"));
     check_pixel(at_zero.at("a"), 16);
@@ -60,19 +70,28 @@ void test_main(int, char**) {
     check_pixel(previous.at("a"), 48);
     check_pixel(previous.at("b"), 112);
 
-    const std::array<std::string, 1> only_a{"a"};
+    const std::vector<std::string> only_a{"a"};
     auto selected =
-        reader->read(Timestamp(5, 50), std::span<const std::string>(only_a), ReadMode::Previous)
+        reader->read(Timestamp(5, 50), only_a, ReadMode::Previous)
             .get();
     assert(selected.size() == 1 && selected.contains("a"));
+    // Deferred reads retain their input selection after the caller releases it.
+    auto deferred = [&] {
+        std::vector<std::string> columns{"a"};
+        return reader->read(Timestamp(1, 25), columns);
+    }();
+    auto retained_selection = deferred.get();
+    assert(retained_selection.size() == 1 && retained_selection.contains("a"));
+    check_pixel(retained_selection.at("a"), 48);
 
-    const std::array<Timestamp, 4> times{Timestamp(3, 25), Timestamp(1, 25), Timestamp(3, 25),
+
+    const std::vector<Timestamp> times{Timestamp(3, 25), Timestamp(1, 25), Timestamp(3, 25),
                                          Timestamp(0, 25)};
     auto batch = reader->read_batch(times).get();
     assert(batch[0].size() == batch[2].size() && batch[3].size() == 1);
     for (const auto& [name, value] : batch[0])
         assert(image_bytes(value) == image_bytes(batch[2].at(name)));
-    auto selected_batch = reader->read_batch(times, std::span<const std::string>(only_a)).get();
+    auto selected_batch = reader->read_batch(times, only_a).get();
     assert(selected_batch[0].size() == 1 && selected_batch[0].contains("a"));
 
     auto range = reader->read_range();
@@ -80,35 +99,40 @@ void test_main(int, char**) {
     while (auto sample = range.next().get())
         seen.push_back(std::move(*sample));
     assert(seen.size() == 5);
-    assert(seen[0].timestamp == Timestamp(0, 25) && seen[0].column == "a");
-    assert(seen[1].timestamp == Timestamp(1, 25) && seen[1].column == "a");
-    assert(seen[2].timestamp == Timestamp(1, 25) && seen[2].column == "b");
-    assert(seen[3].timestamp == Timestamp(2, 25) && seen[3].column == "b");
-    assert(seen[4].timestamp == Timestamp(3, 25) && seen[4].column == "a");
+    assert(seen[0].timestamp == Timestamp(0, 25) && seen[0].key == "a");
+    assert(seen[1].timestamp == Timestamp(1, 25) && seen[1].key == "a");
+    assert(seen[2].timestamp == Timestamp(1, 25) && seen[2].key == "b");
+    assert(seen[3].timestamp == Timestamp(2, 25) && seen[3].key == "b");
+    assert(seen[4].timestamp == Timestamp(3, 25) && seen[4].key == "a");
     check_pixel(seen[0].value, 16);
     check_pixel(seen[1].value, 48);
     check_pixel(seen[2].value, 80);
     check_pixel(seen[3].value, 112);
     check_pixel(seen[4].value, 144);
 
-    std::array<std::string, 0> none;
-    assert(reader->read(Timestamp(1, 25), std::span<const std::string>(none)).get().empty());
+    std::vector<std::string> none;
+    assert(reader->read(Timestamp(1, 25), none).get().empty());
     auto bounded = reader->read_range(Timestamp(1, 25), Timestamp(3, 25));
     auto first_bounded = bounded.next().get();
     auto second_bounded = bounded.next().get();
     auto third_bounded = bounded.next().get();
     assert(first_bounded && first_bounded->timestamp == Timestamp(1, 25) &&
-           first_bounded->column == "a");
+           first_bounded->key == "a");
     assert(second_bounded && second_bounded->timestamp == Timestamp(1, 25) &&
-           second_bounded->column == "b");
+           second_bounded->key == "b");
     assert(third_bounded && third_bounded->timestamp == Timestamp(2, 25) &&
-           third_bounded->column == "b");
+           third_bounded->key == "b");
     assert(!bounded.next().get());
-    auto selected_range = reader->read_range({}, {}, std::span<const std::string>(only_a));
+    auto closed = reader->read_range(Timestamp(1, 25), Timestamp(3, 25),
+                                     std::nullopt, false, true);
+    assert(closed.next().get()->timestamp == Timestamp(2, 25));
+    assert(closed.next().get()->timestamp == Timestamp(3, 25));
+    assert(!closed.next().get());
+    auto selected_range = reader->read_range({}, {}, only_a);
     auto selected_sample = selected_range.next().get();
-    assert(selected_sample && selected_sample->column == "a" &&
+    assert(selected_sample && selected_sample->key == "a" &&
            selected_sample->timestamp == Timestamp(0, 25));
-    auto empty_columns = reader->read_range({}, {}, std::span<const std::string>(none));
+    auto empty_columns = reader->read_range({}, {}, none);
     assert(!empty_columns.next().get());
 
     reader->close().get();

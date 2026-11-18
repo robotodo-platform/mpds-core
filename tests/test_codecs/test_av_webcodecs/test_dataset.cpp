@@ -71,7 +71,7 @@ EMSCRIPTEN_KEEPALIVE int mpds_dataset_begin(const std::uint8_t* config, int conf
                 {"video", mpds::ImageSpec{
                               .shape = std::vector<std::size_t>{static_cast<std::size_t>(height),
                                                                 static_cast<std::size_t>(width), 3},
-                              .pixel_format = mpds::PixelFormat::RGB}}}}};
+                              .format = mpds::ImageFormat::RGB}}}}};
         writer->set_metadata("mpds_metadata", spec.serialize());
         return 0;
     } catch (const std::exception& error) {

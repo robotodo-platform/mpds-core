@@ -1,119 +1,23 @@
 #include "mpds/datatypes/tensor.hpp"
+#include "mpds/datatypes/common.hpp"
+#include "mpds/datatypes/image.hpp"
 #ifdef MPDS_HAS_GSTREAMER_CUDA
 #include "../utils/cuda_sync.hpp"
 #endif
 #include <algorithm>
-#include <array>
 #include <limits>
 #include <stdexcept>
-#include <string>
 #include <utility>
 
 namespace mpds {
 
-namespace {
-constexpr std::array type_names{
-    std::pair{DataType::Bool, "bool"},       std::pair{DataType::Int8, "int8"},
-    std::pair{DataType::Int16, "int16"},     std::pair{DataType::Int32, "int32"},
-    std::pair{DataType::Int64, "int64"},     std::pair{DataType::UInt8, "uint8"},
-    std::pair{DataType::UInt16, "uint16"},   std::pair{DataType::UInt32, "uint32"},
-    std::pair{DataType::UInt64, "uint64"},   std::pair{DataType::Float32, "float32"},
-    std::pair{DataType::Float64, "float64"}, std::pair{DataType::Fraction, "fraction"},
-    std::pair{DataType::String, "string"},   std::pair{DataType::Bytes, "bytes"},
-    std::pair{DataType::Object, "object"},   std::pair{DataType::Tensor, "tensor"},
-    std::pair{DataType::Image, "image"},
-};
-} // namespace
-
-DataType parse_data_type(std::string_view name) {
-    for (const auto& [type, text] : type_names)
-        if (name == text)
-            return type;
-    throw std::invalid_argument("unknown MPDS datatype: " + std::string(name));
-}
-
-std::string_view data_type_name(DataType type) {
-    for (const auto& [item, name] : type_names)
-        if (type == item)
-            return name;
-    throw std::invalid_argument("unknown MPDS datatype");
-}
-
-std::vector<std::size_t> parse_shape(const jsoncons::ojson& value) {
-    if (!value.is_array())
-        throw std::invalid_argument("MPDS shape must be an array");
-    std::vector<std::size_t> shape;
-    for (const auto& dimension : value.array_range()) {
-        if (!dimension.is_int64() && !dimension.is_uint64())
-            throw std::invalid_argument("MPDS shape dimensions must be integers");
-        if (dimension.is_int64() && dimension.as<std::int64_t>() <= 0)
-            throw std::invalid_argument("MPDS shape dimensions must be positive");
-        const auto number = dimension.as<std::uint64_t>();
-        if (!number || number > std::numeric_limits<std::size_t>::max())
-            throw std::invalid_argument("MPDS shape dimensions must be positive and bounded");
-        shape.push_back(static_cast<std::size_t>(number));
-    }
-    if (shape.empty())
-        throw std::invalid_argument("MPDS shape must not be empty");
-    return shape;
-}
-
-jsoncons::ojson serialize_shape(const std::vector<std::size_t>& shape) {
-    if (shape.empty())
-        throw std::invalid_argument("MPDS shape must not be empty");
-    auto result = jsoncons::ojson::array();
-    for (const auto dimension : shape) {
-        if (!dimension)
-            throw std::invalid_argument("MPDS shape dimensions must be positive");
-        result.push_back(static_cast<std::uint64_t>(dimension));
-    }
-    return result;
-}
-
-CommonDataSpec CommonDataSpec::parse(const jsoncons::ojson& value) {
-    if (!value.is_object() || !value.contains("type") || !value.at("type").is_string())
-        throw std::invalid_argument("invalid MPDS datatype specification");
-    CommonDataSpec spec;
-    spec.type = parse_data_type(value.at("type").as<std::string>());
+TensorSpec TensorSpec::parse(const jsoncons::ojson& value) {
+    if (!value.is_object() || !value.contains("type") || !value.at("type").is_string() ||
+        parse_data_type(value.at("type").as<std::string>()) != DataType::Tensor)
+        throw std::invalid_argument("invalid MPDS tensor specification");
+    TensorSpec spec;
     if (value.contains("user_data"))
         spec.user_data = value.at("user_data");
-    return spec;
-}
-
-jsoncons::ojson CommonDataSpec::serialize() const {
-    validate();
-    jsoncons::ojson result = jsoncons::ojson::object();
-    result["type"] = std::string(data_type_name(type));
-    if (user_data)
-        result["user_data"] = *user_data;
-    return result;
-}
-
-void CommonDataSpec::validate() const {
-    (void)data_type_name(type);
-}
-
-ScalarSpec ScalarSpec::parse(const jsoncons::ojson& value) {
-    ScalarSpec spec;
-    static_cast<CommonDataSpec&>(spec) = CommonDataSpec::parse(value);
-    spec.validate();
-    return spec;
-}
-
-jsoncons::ojson ScalarSpec::serialize() const {
-    validate();
-    return CommonDataSpec::serialize();
-}
-
-void ScalarSpec::validate() const {
-    CommonDataSpec::validate();
-    if (type == DataType::Tensor || type == DataType::Image)
-        throw std::invalid_argument("scalar specification requires a scalar datatype");
-}
-
-TensorSpec TensorSpec::parse(const jsoncons::ojson& value) {
-    TensorSpec spec;
-    static_cast<CommonDataSpec&>(spec) = CommonDataSpec::parse(value);
     if (value.contains("shape"))
         spec.shape = parse_shape(value.at("shape"));
     if (value.contains("dtype")) {
@@ -127,21 +31,20 @@ TensorSpec TensorSpec::parse(const jsoncons::ojson& value) {
 
 jsoncons::ojson TensorSpec::serialize() const {
     validate();
-    auto result = CommonDataSpec::serialize();
-    if (!shape.empty())
-        result["shape"] = serialize_shape(shape);
+    jsoncons::ojson result = jsoncons::ojson::object();
+    result["type"] = "tensor";
+    if (user_data)
+        result["user_data"] = *user_data;
+    if (shape)
+        result["shape"] = serialize_shape(*shape);
     if (dtype)
         result["dtype"] = std::string(data_type_name(*dtype));
     return result;
 }
 
 void TensorSpec::validate() const {
-    CommonDataSpec::validate();
-    if (type != DataType::Tensor ||
-        (!shape.empty() &&
-         std::any_of(shape.begin(), shape.end(), [](std::size_t dimension) { return !dimension; })) ||
-        (dtype && (*dtype == DataType::Object || *dtype == DataType::Tensor ||
-                   *dtype == DataType::Image)))
+    if (dtype &&
+        (*dtype == DataType::Object || *dtype == DataType::Tensor || *dtype == DataType::Image))
         throw std::invalid_argument("invalid MPDS tensor specification");
     if (dtype)
         (void)data_type_name(*dtype);
@@ -150,11 +53,11 @@ void TensorSpec::validate() const {
 void TensorSpec::validate(const Tensor& tensor) const {
     validate();
     const auto& view = tensor.view();
-    if (!shape.empty()) {
-        if (view.ndim != static_cast<std::int32_t>(shape.size()))
+    if (shape) {
+        if (view.ndim != static_cast<std::int32_t>(shape->size()))
             throw std::invalid_argument("tensor rank does not match TensorSpec");
-        for (std::size_t i = 0; i < shape.size(); ++i)
-            if (view.shape[i] != static_cast<std::int64_t>(shape[i]))
+        for (std::size_t i = 0; i < shape->size(); ++i)
+            if (view.shape[i] != static_cast<std::int64_t>((*shape)[i]))
                 throw std::invalid_argument("tensor shape does not match TensorSpec");
     }
     if (!dtype)
@@ -162,18 +65,41 @@ void TensorSpec::validate(const Tensor& tensor) const {
 
     DLDataType expected{};
     switch (*dtype) {
-    case DataType::Bool: expected = {kDLBool, 8, 1}; break;
-    case DataType::Int8: expected = {kDLInt, 8, 1}; break;
-    case DataType::Int16: expected = {kDLInt, 16, 1}; break;
-    case DataType::Int32: expected = {kDLInt, 32, 1}; break;
-    case DataType::Int64: expected = {kDLInt, 64, 1}; break;
-    case DataType::UInt8: expected = {kDLUInt, 8, 1}; break;
-    case DataType::UInt16: expected = {kDLUInt, 16, 1}; break;
-    case DataType::UInt32: expected = {kDLUInt, 32, 1}; break;
-    case DataType::UInt64: expected = {kDLUInt, 64, 1}; break;
-    case DataType::Float32: expected = {kDLFloat, 32, 1}; break;
-    case DataType::Float64: expected = {kDLFloat, 64, 1}; break;
-    default: throw std::invalid_argument("tensor dtype is not representable in DLPack");
+    case DataType::Bool:
+        expected = {kDLBool, 8, 1};
+        break;
+    case DataType::Int8:
+        expected = {kDLInt, 8, 1};
+        break;
+    case DataType::Int16:
+        expected = {kDLInt, 16, 1};
+        break;
+    case DataType::Int32:
+        expected = {kDLInt, 32, 1};
+        break;
+    case DataType::Int64:
+        expected = {kDLInt, 64, 1};
+        break;
+    case DataType::UInt8:
+        expected = {kDLUInt, 8, 1};
+        break;
+    case DataType::UInt16:
+        expected = {kDLUInt, 16, 1};
+        break;
+    case DataType::UInt32:
+        expected = {kDLUInt, 32, 1};
+        break;
+    case DataType::UInt64:
+        expected = {kDLUInt, 64, 1};
+        break;
+    case DataType::Float32:
+        expected = {kDLFloat, 32, 1};
+        break;
+    case DataType::Float64:
+        expected = {kDLFloat, 64, 1};
+        break;
+    default:
+        throw std::invalid_argument("tensor dtype is not representable in DLPack");
     }
     if (view.dtype.code != expected.code || view.dtype.bits != expected.bits ||
         view.dtype.lanes != expected.lanes)
@@ -237,13 +163,65 @@ std::shared_ptr<DLManagedTensorVersioned> adopt(DLManagedTensorVersioned* ptr) {
 
 } // namespace
 
-Tensor::Tensor(std::shared_ptr<DLManagedTensorVersioned> managed, std::optional<CudaStream> stream)
+class DLPackTensor final : public Tensor {
+  public:
+    DLPackTensor(std::shared_ptr<DLManagedTensorVersioned> managed,
+                 std::optional<CudaStream> stream);
+    DLPackTensor(Buffer buffer, DLDataType dtype, std::vector<std::int64_t> shape,
+                 std::optional<std::vector<std::int64_t>> strides, std::size_t offset);
+
+    std::span<const std::int64_t> shape() const noexcept override {
+        const auto& tensor = view();
+        return {tensor.shape, static_cast<std::size_t>(tensor.ndim)};
+    }
+
+    DLDataType dtype() const noexcept override {
+        return view().dtype;
+    }
+
+    const DLTensor& view() const noexcept override {
+        return managed_->dl_tensor;
+    }
+
+    const std::optional<CudaStream>& stream() const noexcept override {
+        return stream_;
+    }
+
+    DLManagedTensorVersioned* to_dlpack() const override;
+
+  private:
+    std::shared_ptr<DLManagedTensorVersioned> managed_;
+    std::optional<CudaStream> stream_;
+};
+
+std::shared_ptr<const Tensor> Tensor::cast(std::shared_ptr<const Tensor> tensor) {
+    if (!tensor)
+        throw std::invalid_argument("cannot cast null tensor");
+    return tensor;
+}
+
+const Tensor& Tensor::cast(const Tensor& tensor) noexcept {
+    return tensor;
+}
+
+std::shared_ptr<const Tensor> Tensor::cast(const Image& image) {
+    return image.tensor();
+}
+
+std::shared_ptr<const Tensor> Tensor::cast(std::shared_ptr<const Image> image) {
+    if (!image)
+        throw std::invalid_argument("cannot cast null image to tensor");
+    return cast(*image);
+}
+
+DLPackTensor::DLPackTensor(std::shared_ptr<DLManagedTensorVersioned> managed,
+                           std::optional<CudaStream> stream)
     : managed_(std::move(managed)), stream_(std::move(stream)) {
     validate(view());
 }
 
-Tensor::Tensor(Buffer buffer, DLDataType dtype, std::vector<std::int64_t> shape,
-               std::vector<std::int64_t> strides, std::size_t offset) {
+DLPackTensor::DLPackTensor(Buffer buffer, DLDataType dtype, std::vector<std::int64_t> shape,
+                           std::optional<std::vector<std::int64_t>> strides, std::size_t offset) {
     auto owned = std::make_unique<Owned>();
     owned->buffer = std::move(buffer);
     stream_ = owned->buffer.stream();
@@ -256,17 +234,17 @@ Tensor::Tensor(Buffer buffer, DLDataType dtype, std::vector<std::int64_t> shape,
     if (owned->shape.size() > INT32_MAX)
         throw std::overflow_error("DLPack tensor rank overflow");
 
-    if (strides.empty() && !owned->shape.empty()) {
-        strides.resize(owned->shape.size());
+    if (!strides) {
+        strides.emplace(owned->shape.size());
         std::int64_t stride = 1;
         for (std::size_t i = owned->shape.size(); i-- > 0;) {
-            strides[i] = stride;
+            (*strides)[i] = stride;
             if (owned->shape[i] < 0 || (owned->shape[i] && stride > INT64_MAX / owned->shape[i]))
                 throw std::overflow_error("DLPack tensor stride overflow");
             stride *= owned->shape[i];
         }
     }
-    owned->strides = std::move(strides);
+    owned->strides = std::move(*strides);
     if (owned->strides.size() != owned->shape.size())
         throw std::invalid_argument("DLPack shape/stride rank mismatch");
     auto& handle = owned->handle;
@@ -298,16 +276,25 @@ Tensor::Tensor(Buffer buffer, DLDataType dtype, std::vector<std::int64_t> shape,
     managed_ = adopt(&owned.release()->handle);
 }
 
-Tensor Tensor::from_dlpack(DLManagedTensorVersioned* handle, std::optional<CudaStream> stream) {
+std::shared_ptr<const Tensor> Tensor::from_buffer(Buffer buffer, DLDataType dtype,
+                                                  std::vector<std::int64_t> shape,
+                                                  std::optional<std::vector<std::int64_t>> strides,
+                                                  std::size_t offset) {
+    return std::make_shared<DLPackTensor>(std::move(buffer), dtype, std::move(shape),
+                                          std::move(strides), offset);
+}
+
+std::shared_ptr<const Tensor> Tensor::from_dlpack(DLManagedTensorVersioned* handle,
+                                                  std::optional<CudaStream> stream) {
     if (!handle)
         throw std::invalid_argument("null DLPack managed tensor");
     auto owner = adopt(handle);
     if (handle->version.major != DLPACK_MAJOR_VERSION)
         throw std::invalid_argument("incompatible DLPack major version");
-    return Tensor(std::move(owner), std::move(stream));
+    return std::make_shared<DLPackTensor>(std::move(owner), std::move(stream));
 }
 
-DLManagedTensorVersioned* Tensor::to_dlpack() const {
+DLManagedTensorVersioned* DLPackTensor::to_dlpack() const {
     auto out = std::make_unique<Export>();
     out->source = managed_;
     const auto& src = view();
@@ -326,10 +313,12 @@ DLManagedTensorVersioned* Tensor::to_dlpack() const {
     return &out.release()->handle;
 }
 
-Tensor Tensor::to_cpu() const {
+std::shared_ptr<const Tensor> Tensor::to_cpu() const {
     const auto& src = view();
     if (src.device.device_type == kDLCPU)
-        return *this;
+        // This API returns an owning handle, unlike the borrowed identity cast.
+        // Exporting a view preserves the allocation without copying its data.
+        return from_dlpack(to_dlpack(), stream());
     if (src.device.device_type != kDLCUDA)
         throw std::invalid_argument("unsupported tensor device");
 
@@ -352,7 +341,7 @@ Tensor Tensor::to_cpu() const {
     if (!bytes.empty()) {
         utils::check_cuda(cuInit(0));
         auto address = reinterpret_cast<CUdeviceptr>(src.data) + src.byte_offset;
-        CUcontext context = stream_ ? reinterpret_cast<CUcontext>(stream_->context) : nullptr;
+        CUcontext context = stream() ? reinterpret_cast<CUcontext>(stream()->context) : nullptr;
         if (!context)
             utils::check_cuda(
                 cuPointerGetAttribute(&context, CU_POINTER_ATTRIBUTE_CONTEXT, address));
@@ -363,8 +352,9 @@ Tensor Tensor::to_cpu() const {
         utils::check_cuda(cuCtxGetCurrent(&previous));
         utils::check_cuda(cuCtxSetCurrent(context));
         try {
-            if (stream_)
-                utils::check_cuda(cuStreamSynchronize(reinterpret_cast<CUstream>(stream_->handle)));
+            if (stream())
+                utils::check_cuda(
+                    cuStreamSynchronize(reinterpret_cast<CUstream>(stream()->handle)));
             utils::check_cuda(cuMemcpyDtoH(bytes.data(), address, bytes.size()));
         } catch (...) {
             cuCtxSetCurrent(previous);
@@ -379,8 +369,8 @@ Tensor Tensor::to_cpu() const {
     std::vector<std::int64_t> strides;
     if (src.strides)
         strides.assign(src.strides, src.strides + src.ndim);
-    return Tensor(Buffer::from_vector(std::move(bytes)), src.dtype, std::move(shape),
-                  std::move(strides));
+    return from_buffer(Buffer::from_vector(std::move(bytes)), src.dtype, std::move(shape),
+                       std::move(strides));
 #endif
 }
 

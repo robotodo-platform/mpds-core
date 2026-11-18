@@ -12,27 +12,42 @@ void test_main(int, char**) {
     // A registered user-selected codec must round-trip through the public
     // Dataset API. Selection is verified by its observable result, not by
     // inspecting factories, their invocation counts, or constructed types.
-    auto registry = std::make_shared<DatasetCodecRegistry>();
+    auto registry = std::make_shared<DatasetCodecRegistry>(false);
+    codecs::register_data_json(*registry);
     registry->register_encoder(
-        "example:", DataEncoderRegistration{
+        "example:", EncoderRegistration{
             .codecs = {"urn:ietf:rfc:8259"},
             .factory = [](std::string_view, const ColumnCreateOptions&) {
                 return std::make_unique<codecs::JsonEncoder>();
             },
         });
     registry->register_decoder(
-        "example:", DataDecoderRegistration{
+        "example:", DecoderRegistration{
             .codecs = {"urn:ietf:rfc:8259"},
             .factory = [](std::string_view, const ColumnOpenOptions&) {
                 return std::make_unique<codecs::JsonDecoder>();
             },
         });
 
+    // Empty is a valid explicit selector, not a request for the default.
+    registry->register_encoder("", EncoderRegistration{
+        .codecs = {"urn:ietf:rfc:8259"},
+        .factory = [](std::string_view, const ColumnCreateOptions&) {
+            return std::make_unique<codecs::JsonEncoder>();
+        },
+    });
+    registry->register_decoder("", DecoderRegistration{
+        .codecs = {"urn:ietf:rfc:8259"},
+        .factory = [](std::string_view, const ColumnOpenOptions&) {
+            return std::make_unique<codecs::JsonDecoder>();
+        },
+    });
+
     auto file = std::make_shared<utils::MemoryFile>();
     const Object source = Object::parse(R"({"label":"café","items":[true,null,12]})");
     CreateOptions create;
     create.spec.v2().columns.emplace(
-        "annotations", ScalarSpec{CommonDataSpec{.type = DataType::Object}});
+        "annotations", ScalarSpec{DataType::Object});
     create.codec_registry = registry;
     create.column_options["annotations"].encoder = "example:json";
     {
@@ -55,4 +70,24 @@ void test_main(int, char**) {
     auto reader = Dataset::open(file).get();
     assert(std::get<Object>(reader->read(Timestamp(0, 1)).get().at("annotations")) == source);
     reader->close().get();
+
+    // A specified empty selector must not fall back to the default backend.
+    registry->register_default_encoder(DataType::Object, "not-registered");
+    auto empty_selector_file = std::make_shared<utils::MemoryFile>();
+    CreateOptions selected;
+    selected.spec.v2().columns.emplace(
+        "annotations", ScalarSpec{DataType::Object});
+    selected.codec_registry = registry;
+    selected.column_options["annotations"].encoder = "";
+    {
+        auto writer = Dataset::create(empty_selector_file, std::move(selected)).get();
+        writer->write(Timestamp(0, 1), {{"annotations", source}}).get();
+        writer->close().get();
+    }
+    OpenOptions selected_open;
+    selected_open.codec_registry = registry;
+    selected_open.column_options["annotations"].decoder = "";
+    auto selected_reader = Dataset::open(empty_selector_file, std::move(selected_open)).get();
+    assert(std::get<Object>(selected_reader->read(Timestamp(0, 1)).get().at("annotations")) == source);
+    selected_reader->close().get();
 }

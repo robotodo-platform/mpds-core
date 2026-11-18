@@ -1,3 +1,5 @@
+#include "mpds/dataset.hpp"
+#include "mpds/dataset/codec_registry.hpp"
 #include "../../utils/async_event.hpp"
 #include "mpds/codecs/av_webcodecs.hpp"
 #include "mpds/errors.hpp"
@@ -24,23 +26,23 @@
 namespace mpds::codecs {
 using detail::WebCodecsImage;
 
-Tensor detail::WebCodecsImage::tensor() const {
+std::shared_ptr<const Tensor> detail::WebCodecsImage::tensor() const {
     const auto count = static_cast<std::size_t>(width_) * height_;
-    if (format_ == PixelFormat::RGB24) {
+    if (format_ == ImageFormat::RGB24) {
         Bytes rgb(count * 3);
         for (std::size_t i = 0; i < count; ++i)
             std::copy_n(pixels_->data() + i * 4, 3, rgb.data() + i * 3);
-        return Tensor(Buffer::from_vector(std::move(rgb)), {kDLUInt, 8, 1},
+        return Tensor::from_buffer(Buffer::from_vector(std::move(rgb)), {kDLUInt, 8, 1},
                       {height_, width_, 3});
     }
-    if (format_ == PixelFormat::GRAY8) {
+    if (format_ == ImageFormat::GRAY8) {
         Bytes gray(count);
         for (std::size_t i = 0; i < count; ++i) {
             const auto* pixel = pixels_->data() + i * 4;
             gray[i] = static_cast<std::uint8_t>(
                 (54u * pixel[0] + 183u * pixel[1] + 19u * pixel[2] + 128u) >> 8);
         }
-        return Tensor(Buffer::from_vector(std::move(gray)), {kDLUInt, 8, 1},
+        return Tensor::from_buffer(Buffer::from_vector(std::move(gray)), {kDLUInt, 8, 1},
                       {height_, width_});
     }
     throw std::logic_error("tensor() supports RGB24 and GRAY8 only");
@@ -327,7 +329,7 @@ EM_JS(int, wc_encoder_submit, (unsigned id, const void* data, int size, double t
 
 class WebCodecsDecoderState {
   public:
-    PixelFormat output_pixel_format = PixelFormat::RGB;
+    ImageFormat output_format = ImageFormat::RGB;
     unsigned id = 0;
     std::unordered_map<std::int64_t, utils::Fraction> submitted;
     std::function<void(CodecOutput<VideoFrame>)> emit;
@@ -439,7 +441,7 @@ EMSCRIPTEN_KEEPALIVE void mpds_wc_decoded(unsigned id, const std::uint8_t* bytes
         if (state->emit) {
             auto owned = std::make_shared<Bytes>(bytes, bytes + size);
             state->emit(VideoFrame{.image = std::make_shared<WebCodecsImage>(
-                                       std::move(owned), width, height, state->output_pixel_format),
+                                       std::move(owned), width, height, state->output_format),
                                    .timestamp = pts,
                                    .duration = {}});
         }
@@ -543,9 +545,9 @@ EMSCRIPTEN_KEEPALIVE void mpds_wc_encoder_flushed(unsigned id) {
 }
 
 static std::shared_ptr<WebCodecsCodecBackend<Packet, VideoFrame>>
-make_webcodecs_decoder_session(PixelFormat mode) {
+make_webcodecs_decoder_session(ImageFormat mode) {
     auto state = std::make_shared<WebCodecsDecoderState>();
-    state->output_pixel_format = mode;
+    state->output_format = mode;
     state->id = next_id.fetch_add(1);
     if (!wc_create(state->id))
         throw UnsupportedError(
@@ -608,7 +610,7 @@ make_webcodecs_encoder_session(WebCodecsEncoderConfig config) {
         if (!input.frame.image || input.frame.image->width() != width ||
             input.frame.image->height() != height)
             throw std::invalid_argument("raw frame dimensions do not match encoder");
-        const bool rgb = input.frame.image->pixel_format() == PixelFormat::RGB;
+        const bool rgb = input.frame.image->format() == ImageFormat::RGB;
         Bytes packed;
         std::span<const std::uint8_t> rgba;
         if (const auto* native = dynamic_cast<const WebCodecsImage*>(input.frame.image.get());
@@ -696,8 +698,8 @@ WebCodecsEncoderOptions parse_encoder_options(std::map<std::string, std::string>
 
 WebCodecsEncoderConfig webcodecs_config(const VideoConfig& config,
                                         WebCodecsEncoderOptions options) {
-    if (config.input_pixel_format != PixelFormat::RGB24 &&
-        config.input_pixel_format != PixelFormat::GRAY8)
+    if (config.input_format != ImageFormat::RGB24 &&
+        config.input_format != ImageFormat::GRAY8)
         throw std::invalid_argument("WebCodecs encoder only accepts RGB24 or GRAY8 images");
     if (config.codec_id.empty())
         throw std::invalid_argument("WebCodecs encoder requires a codec identifier");
@@ -734,12 +736,20 @@ utils::Task<void> wait_ticket(std::shared_ptr<FlushTicket> ticket, utils::Schedu
         std::rethrow_exception(ticket->error);
 }
 
+std::exception_ptr aborted() noexcept {
+    try {
+        throw std::runtime_error("codec operation aborted");
+    } catch (...) {
+        return std::current_exception();
+    }
+}
+
 // The browser owns decoding and callback scheduling. Submissions are placed
 // on the supplied serial dispatcher (not another codec worker) so native
 // errors surface asynchronously and configure/packet/flush stay ordered.
 class DecoderState {
   public:
-    PixelFormat output_pixel_format = PixelFormat::RGB;
+    ImageFormat output_format = ImageFormat::RGB;
     std::shared_ptr<DecoderSession> session;
     std::shared_ptr<utils::AsyncEvent> changed = std::make_shared<utils::AsyncEvent>();
     std::exception_ptr error;
@@ -753,8 +763,12 @@ class DecoderState {
     void fail(std::exception_ptr reason) {
         error = reason;
         state = CodecState::Closed;
-        if (session)
+        queued = 0;
+        idle = false;
+        if (session) {
             session->interrupt();
+            session.reset();
+        }
         changed->signal();
     }
 };
@@ -789,11 +803,12 @@ class WebCodecsVideoDecoder final : public VideoDecoder {
             if (!this->codec_.empty() && this->codec_ != sample.config->codec_id)
                 throw std::invalid_argument("WebCodecs sample codec differs from requested codec");
             if (!s->session) {
-                s->session = make_webcodecs_decoder_session(s->output_pixel_format);
+                s->session = make_webcodecs_decoder_session(s->output_format);
                 s->session->set_activity(s->changed);
             }
             s->state = CodecState::Configured;
             s->needs_key = true;
+            s->idle = false;
         }
         if (sample.packet) {
             if (s->state != CodecState::Configured)
@@ -837,9 +852,15 @@ class WebCodecsVideoDecoder final : public VideoDecoder {
             throw std::logic_error("decoder is closed");
         if (!s->session)
             return {};
-        while (auto output = s->session->drain())
-            if (!s->threshold || output->buffer.timestamp >= *s->threshold)
-                return std::move(output->buffer);
+        try {
+            while (auto output = s->session->drain())
+                if (!s->threshold || output->buffer.timestamp >= *s->threshold)
+                    return std::move(output->buffer);
+        } catch (...) {
+            auto failure = std::current_exception();
+            s->fail(failure);
+            std::rethrow_exception(failure);
+        }
         return {};
     }
 
@@ -849,15 +870,28 @@ class WebCodecsVideoDecoder final : public VideoDecoder {
             std::rethrow_exception(s->error);
         if (!s->session)
             throw std::logic_error("decoder is not configured");
-        const auto observed = s->changed->version();
-        if (s->session->has_output())
-            co_return;
-        if (s->idle)
-            co_await utils::schedule_on(schedule_);
-        else
-            co_await s->changed->wait(observed, schedule_);
-        if (s->error)
-            std::rethrow_exception(s->error);
+        const auto generation = s->generation;
+        try {
+            const auto observed = s->changed->version();
+            if (s->session->has_output())
+                co_return;
+            if (s->idle)
+                co_await utils::schedule_on(schedule_);
+            else
+                co_await s->changed->wait(observed, schedule_);
+            if (s->generation != generation)
+                throw std::runtime_error("codec operation aborted");
+            if (s->error)
+                std::rethrow_exception(s->error);
+            if (s->state != CodecState::Configured)
+                throw std::logic_error("decoder is not configured");
+            (void)s->session->has_output();
+        } catch (...) {
+            auto failure = std::current_exception();
+            if (s->generation == generation && s->state == CodecState::Configured && !s->error)
+                s->fail(failure);
+            std::rethrow_exception(failure);
+        }
     }
 
     utils::Task<void> flush() override {
@@ -867,6 +901,7 @@ class WebCodecsVideoDecoder final : public VideoDecoder {
         if (!s->session)
             throw std::logic_error("decoder is not configured");
         s->needs_key = true;
+        s->idle = false;
         auto session = s->session;
         const auto generation = s->generation;
         auto schedule = schedule_;
@@ -909,11 +944,7 @@ class WebCodecsVideoDecoder final : public VideoDecoder {
         if (s->state == CodecState::Closed)
             return;
         ++s->generation;
-        if (s->session)
-            s->session->interrupt();
-        s->session.reset();
-        s->state = CodecState::Closed;
-        s->changed->signal();
+        s->fail(aborted());
     }
 
     void set_output_timestamp_threshold(std::optional<utils::Fraction> value) override {
@@ -922,30 +953,37 @@ class WebCodecsVideoDecoder final : public VideoDecoder {
         state_->threshold = value;
     }
 
-    void set_output_pixel_format(PixelFormat mode) override {
+    void set_output_format(ImageFormat mode) override {
         if (state_->state != CodecState::Unconfigured)
             throw std::logic_error("decoder output pixel format must be selected before configure");
-        if (mode != PixelFormat::RGB24 && mode != PixelFormat::GRAY8)
+        if (mode != ImageFormat::RGB24 && mode != ImageFormat::GRAY8)
             throw std::invalid_argument("WebCodecs decoder only supports RGB24 or GRAY8 output");
-        state_->output_pixel_format = mode;
+        state_->output_format = mode;
     }
 
   private:
     static utils::Task<void> finish_session(std::shared_ptr<DecoderState> s,
                                             std::shared_ptr<DecoderSession> session,
                                             utils::Schedule schedule, std::uint64_t generation) {
-        while (s->generation == generation && !s->error && !session->finished()) {
-            auto observed = session->activity_version();
-            if (!session->finished())
-                co_await session->wait_for_activity(observed, schedule);
+        try {
+            while (s->generation == generation && !s->error && !session->finished()) {
+                auto observed = session->activity_version();
+                if (!session->finished())
+                    co_await session->wait_for_activity(observed, schedule);
+            }
+            if (s->error)
+                std::rethrow_exception(s->error);
+            if (s->generation != generation)
+                throw std::runtime_error("codec operation aborted");
+            session->resume();
+            s->idle = true;
+            s->changed->signal();
+        } catch (...) {
+            auto failure = std::current_exception();
+            if (s->generation == generation && s->state == CodecState::Configured && !s->error)
+                s->fail(failure);
+            std::rethrow_exception(failure);
         }
-        if (s->error)
-            std::rethrow_exception(s->error);
-        if (s->generation != generation)
-            throw std::runtime_error("codec operation aborted");
-        session->resume();
-        s->idle = true;
-        s->changed->signal();
     }
 
     utils::Schedule schedule_;
@@ -1006,6 +1044,8 @@ class EncoderState {
                 (*ticket)->complete(reason);
         commands.clear();
         outputs.clear();
+        queued = 0;
+        idle = false;
         outputs_changed->signal();
         activity->signal();
     }
@@ -1020,16 +1060,16 @@ utils::Task<void> run_encoder(std::shared_ptr<EncoderState> s) {
                 if (s->session->finished()) {
                     s->drain();
                     if (s->change) {
-                        auto next =
-                            make_webcodecs_encoder_session(webcodecs_config(*s->change, s->options));
+                        auto next = make_webcodecs_encoder_session(
+                            webcodecs_config(*s->change, s->options));
                         next->set_activity(s->activity);
                         s->session = std::move(next);
                         s->new_epoch = true;
                         s->change.reset();
                     } else {
                         s->session->resume();
-                        s->idle = true;
                     }
+                    s->idle = s->commands.empty();
                     s->barrier->complete();
                     s->barrier.reset();
                     s->outputs_changed->signal();
@@ -1097,6 +1137,7 @@ class WebCodecsVideoEncoder final : public VideoEncoder {
             worker_->start();
         } else {
             s.commands.emplace_back(config);
+            s.idle = false;
             s.activity->signal();
         }
         s.accepted = std::move(config);
@@ -1110,7 +1151,7 @@ class WebCodecsVideoEncoder final : public VideoEncoder {
             throw std::logic_error("encoder is not configured");
         if (!frame.image || frame.image->width() != s.accepted.width ||
             frame.image->height() != s.accepted.height ||
-            frame.image->pixel_format() != s.accepted.input_pixel_format)
+            frame.image->format() != s.accepted.input_format)
             throw std::invalid_argument("frame dimensions do not match encoder configuration");
         if (frame.duration && *frame.duration < utils::Fraction{})
             throw std::invalid_argument("negative frame duration");
@@ -1158,6 +1199,7 @@ class WebCodecsVideoEncoder final : public VideoEncoder {
             throw std::logic_error("encoder is not configured");
         auto ticket = std::make_shared<FlushTicket>();
         s->commands.emplace_back(ticket);
+        s->idle = false;
         s->activity->signal();
         return wait_ticket(ticket, s->schedule);
     }
@@ -1166,7 +1208,7 @@ class WebCodecsVideoEncoder final : public VideoEncoder {
         if (state_->state == CodecState::Closed)
             throw std::logic_error("encoder is closed");
         worker_.reset();
-        state_->abort(std::make_exception_ptr(std::runtime_error("codec operation aborted")));
+        state_->abort(aborted());
         state_ = std::make_shared<EncoderState>();
         state_->schedule = schedule_;
         state_->options = options_;
@@ -1176,7 +1218,7 @@ class WebCodecsVideoEncoder final : public VideoEncoder {
         if (state_->state == CodecState::Closed)
             return;
         worker_.reset();
-        state_->abort(std::make_exception_ptr(std::runtime_error("codec operation aborted")));
+        state_->abort(aborted());
     }
 
   private:
@@ -1203,6 +1245,35 @@ std::unique_ptr<VideoEncoder> make_webcodecs_encoder(std::string_view codec,
                                                      utils::Schedule schedule) {
     return std::make_unique<WebCodecsVideoEncoder>(std::string(codec), std::move(schedule),
                                                  parse_encoder_options(std::move(options)));
+}
+
+void register_av_webcodecs(DatasetCodecRegistry& registry) {
+    registry.register_default_encoder(DataType::Image, "webcodecs:");
+    registry.register_default_decoder(DataType::Image, "webcodecs:");
+    registry.register_encoder(
+        "webcodecs:", EncoderRegistration{
+                          .codecs = {"avc1", "avc3", "hvc1", "hev1", "av01"},
+                          .factory =
+                              [](std::string_view codec, const ColumnCreateOptions& options) {
+                                  if (options.device)
+                                      throw UnsupportedError(
+                                          "WebCodecs does not support explicit device selection");
+                                  return codecs::make_webcodecs_encoder(codec,
+                                                                        options.encoder_options);
+                              },
+                      });
+    registry.register_decoder(
+        "webcodecs:", DecoderRegistration{
+                          .codecs = {"avc1", "avc3", "hvc1", "hev1", "av01"},
+                          .factory =
+                              [](std::string_view codec, const ColumnOpenOptions& options) {
+                                  if (options.device)
+                                      throw UnsupportedError(
+                                          "WebCodecs does not support explicit device selection");
+                                  return codecs::make_webcodecs_decoder(codec,
+                                                                        options.decoder_options);
+                              },
+                      });
 }
 
 } // namespace mpds::codecs

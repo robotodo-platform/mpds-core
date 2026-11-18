@@ -20,7 +20,7 @@ using TrackIndex = std::size_t;
 enum class TrackKind { Video, Data, Other };
 
 struct TrackInfo {
-    std::string title;
+    std::optional<std::string> title;
     TrackKind kind = TrackKind::Other;
     std::uint32_t timescale = 1'000'000;
 };

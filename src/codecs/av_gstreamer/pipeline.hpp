@@ -13,6 +13,7 @@ struct GStreamerCaps {
     std::string media_type{};
     std::vector<std::pair<std::string, std::string>> strings{};
     std::vector<std::pair<std::string, int>> integers{};
+    std::vector<std::pair<std::string, bool>> booleans{};
     std::optional<std::pair<int, int>> framerate{};
     std::optional<std::string> memory_feature{};
 };

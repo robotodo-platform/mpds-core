@@ -326,6 +326,21 @@ void test_main(int, char**) {
         }
     }
 
+    // No title metadata and an explicit empty title remain distinct.
+    {
+        auto titles = std::make_shared<utils::MemoryFile>();
+        MP4Container writer(titles, MP4Container::Mode::Write);
+        const auto unnamed = writer.add_track({.kind = TrackKind::Data, .timescale = 1000});
+        const auto empty = add_data_track(writer, 1000, "");
+        writer.write(unnamed, {.config = first, .packet = packet(0, {1})});
+        writer.write(empty, {.config = first, .packet = packet(0, {2})});
+        writer.finalize();
+        MP4Container check(titles);
+        assert(!check.tracks()[unnamed].title);
+        assert(check.tracks()[empty].title == "");
+        assert(check.find_track_by_title("") == empty);
+    }
+
     // Names are track metadata; they must remain unique for title lookup.
     {
         auto duplicate = std::make_shared<utils::MemoryFile>();

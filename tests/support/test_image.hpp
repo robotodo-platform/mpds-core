@@ -19,11 +19,11 @@ namespace mpds::test {
 // samples, not their codec-specific chroma storage.
 inline std::shared_ptr<const Image> image_from_luma(std::uint32_t width, std::uint32_t height,
                                                     Bytes bytes,
-                                                    PixelFormat mode = PixelFormat::RGB) {
+                                                    ImageFormat mode = ImageFormat::RGB) {
     const auto count = static_cast<std::size_t>(width) * height;
     if (bytes.size() < count)
         throw std::invalid_argument("test image lacks luma pixels");
-    if (mode == PixelFormat::L) {
+    if (mode == ImageFormat::L) {
         bytes.resize(count);
         return std::make_shared<TensorImage>(width, height, mode,
                                              Buffer::from_vector(std::move(bytes)));
@@ -37,21 +37,21 @@ inline std::shared_ptr<const Image> image_from_luma(std::uint32_t width, std::ui
 #if defined(MPDS_TEST_GSTREAMER_IMAGE) && !defined(__EMSCRIPTEN__)
 // Native planar fixtures belong to GStreamer rather than TensorImage.
 inline std::shared_ptr<const Image> native_planar_image(std::uint32_t width, std::uint32_t height,
-                                                        PixelFormat format, Bytes pixels) {
-    if ((format != PixelFormat::YUV420P && format != PixelFormat::NV12) || (width % 2) ||
+                                                        ImageFormat format, Bytes pixels) {
+    if ((format != ImageFormat::YUV420P && format != ImageFormat::NV12) || (width % 2) ||
         (height % 2) || pixels.size() != static_cast<std::size_t>(width) * height * 3 / 2)
         throw std::invalid_argument("invalid native planar image fixture");
 
     GstVideoInfo info{};
     const auto gst_format =
-        format == PixelFormat::YUV420P ? GST_VIDEO_FORMAT_I420 : GST_VIDEO_FORMAT_NV12;
+        format == ImageFormat::YUV420P ? GST_VIDEO_FORMAT_I420 : GST_VIDEO_FORMAT_NV12;
     if (!gst_video_info_set_format(&info, gst_format, width, height))
         throw std::invalid_argument("invalid native image dimensions");
     const auto y_size = static_cast<std::size_t>(width) * height;
     info.stride[0] = static_cast<gint>(width);
     info.offset[1] = y_size;
-    info.stride[1] = format == PixelFormat::YUV420P ? width / 2 : width;
-    if (format == PixelFormat::YUV420P) {
+    info.stride[1] = format == ImageFormat::YUV420P ? width / 2 : width;
+    if (format == ImageFormat::YUV420P) {
         info.offset[2] = y_size + y_size / 4;
         info.stride[2] = width / 2;
     }
@@ -83,12 +83,12 @@ inline std::shared_ptr<const Image> native_planar_image(std::uint32_t width, std
 inline Bytes image_bytes(const Image& image) {
     const auto width = static_cast<std::size_t>(image.width());
     const auto height = static_cast<std::size_t>(image.height());
-    const auto format = image.pixel_format();
-    const bool planar = format == PixelFormat::YUV420P || format == PixelFormat::NV12;
-    const auto channels = format == PixelFormat::RGB24 ? 3u : 1u;
+    const auto format = image.format();
+    const bool planar = format == ImageFormat::YUV420P || format == ImageFormat::NV12;
+    const auto channels = format == ImageFormat::RGB24 ? 3u : 1u;
     if (!planar) {
         const auto tensor = image.tensor();
-        const auto& view = tensor.view();
+        const auto& view = tensor->view();
         if (view.device.device_type != kDLCPU || view.dtype.code != kDLUInt ||
             view.dtype.bits != 8 || view.dtype.lanes != 1)
             throw std::runtime_error("test image requires CPU uint8 tensor");
@@ -106,7 +106,7 @@ inline Bytes image_bytes(const Image& image) {
         auto* buffer = gst_sample_get_buffer(native);
         GstVideoInfo info{};
         const auto gst_format =
-            format == PixelFormat::YUV420P ? GST_VIDEO_FORMAT_I420 : GST_VIDEO_FORMAT_NV12;
+            format == ImageFormat::YUV420P ? GST_VIDEO_FORMAT_I420 : GST_VIDEO_FORMAT_NV12;
         if (!gst_video_info_set_format(&info, gst_format, width, height))
             throw std::runtime_error("test cannot construct native video format");
         GstVideoFrame frame{};
@@ -116,11 +116,11 @@ inline Bytes image_bytes(const Image& image) {
         std::unique_ptr<GstVideoFrame, decltype(unmap)> mapped(&frame, unmap);
         Bytes packed(width * height * 3 / 2);
         std::size_t offset = 0;
-        const int planes = format == PixelFormat::YUV420P ? 3 : 2;
+        const int planes = format == ImageFormat::YUV420P ? 3 : 2;
         for (int plane = 0; plane < planes; ++plane) {
             const auto rows = plane == 0 ? height : height / 2;
             const auto row_bytes = plane == 0                       ? width
-                                   : format == PixelFormat::YUV420P ? width / 2
+                                   : format == ImageFormat::YUV420P ? width / 2
                                                                     : width;
             for (std::size_t row = 0; row < rows; ++row)
                 std::memcpy(packed.data() + offset + row * row_bytes,

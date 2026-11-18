@@ -6,9 +6,16 @@
 #include <string>
 #include <string_view>
 
+namespace mpds {
+class DatasetCodecRegistry;
+}
+
 namespace mpds::codecs {
 
 #ifdef __EMSCRIPTEN__
+
+// Register this module's implementations and datatype defaults.
+void register_av_webcodecs(DatasetCodecRegistry& registry);
 // Install src/codecs/av_webcodecs/webcodecs.mjs on the Module first.
 // These factories return unconfigured codecs backed by real browser APIs.
 // Encoder options currently accepts "key_frame_interval"; decoder options are empty.

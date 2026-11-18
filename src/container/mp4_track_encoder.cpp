@@ -89,7 +89,7 @@ void MP4TrackEncoder::configure_locked(const Value& value) {
             (*encoder)->configure(VideoConfig{
                 .width = (*image)->width(),
                 .height = (*image)->height(),
-                .input_pixel_format = (*image)->pixel_format(),
+                .input_format = (*image)->format(),
             });
     }
 }

@@ -77,8 +77,8 @@ class PausingInvalidImage final : public Image {
   public:
     explicit PausingInvalidImage(Pause& pause) : pause_(pause) {}
 
-    PixelFormat pixel_format() const noexcept override {
-        return PixelFormat::GRAY8;
+    ImageFormat format() const noexcept override {
+        return ImageFormat::GRAY8;
     }
 
     std::uint32_t width() const noexcept override {
@@ -90,7 +90,7 @@ class PausingInvalidImage final : public Image {
         return video_height;
     }
 
-    Tensor tensor() const override {
+    std::shared_ptr<const Tensor> tensor() const override {
         throw std::logic_error("invalid test image must never reach a codec");
     }
 
@@ -206,7 +206,7 @@ void test_main(int, char**) {
     range_thread.join();
     const auto first_sample = first_next.get();
     assert(first_sample && first_sample->timestamp == Timestamp(0, 25) &&
-           first_sample->column == "front");
+           first_sample->key == "front");
 
     // Parallel reads on independent decoder contexts and the same MP4 index.
     std::vector<utils::Task<Row>> reads;

@@ -1,4 +1,6 @@
 #include "mpds/codecs/data_json.hpp"
+#include "mpds/dataset.hpp"
+#include "mpds/dataset/codec_registry.hpp"
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -115,6 +117,33 @@ void JsonDecoder::reset() {
 void JsonDecoder::close() noexcept {
     this->output_.clear();
     this->state_ = CodecState::Closed;
+}
+
+void register_data_json(DatasetCodecRegistry& registry) {
+    registry.register_encoder(
+        "json", EncoderRegistration{
+                    .codecs = {std::string(JsonCodecUri)},
+                    .factory =
+                        [](std::string_view, const ColumnCreateOptions& options) {
+                            if (!options.encoder_options.empty() || options.device)
+                                throw std::invalid_argument(
+                                    "JSON encoder does not support options or device selection");
+                            return std::make_unique<codecs::JsonEncoder>();
+                        },
+                });
+    registry.register_decoder(
+        "json", DecoderRegistration{
+                    .codecs = {std::string(JsonCodecUri)},
+                    .factory =
+                        [](std::string_view, const ColumnOpenOptions& options) {
+                            if (!options.decoder_options.empty() || options.device)
+                                throw std::invalid_argument(
+                                    "JSON decoder does not support options or device selection");
+                            return std::make_unique<codecs::JsonDecoder>();
+                        },
+                });
+    registry.register_default_encoder(DataType::Object, "json");
+    registry.register_default_decoder(DataType::Object, "json");
 }
 
 } // namespace mpds::codecs

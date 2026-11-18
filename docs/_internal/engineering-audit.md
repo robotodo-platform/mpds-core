@@ -89,6 +89,16 @@ The [test ownership boundary](testing-boundary.md) governs tests across
     `docs/_internal/reports/`.
 11. **Do not commit without explicit instruction.** Preserve the
     existing working tree and avoid unrelated edits.
+12. **Concise errors, one failure path.** Include the invalid input in errors
+    (e.g. `invalid MPDS dataset version: 1.x.0`). Do not add redundant
+    explanations, repeated throw sites, or dedicated error helpers when one
+    simple validation and exception suffice.
+13. **Empty is not missing.** Never use `.empty()` (or an equivalent length
+    check) to represent null, absence, or unspecified input. Use `std::optional`
+    or an explicit presence indicator when both empty and missing are possible.
+    An empty value may be rejected only when the actual format or API contract
+    requires a nonempty value. Ordinary empty-queue, empty-buffer, and
+    zero-length I/O checks are not absence checks.
 
 ## Established conventions
 
@@ -97,8 +107,8 @@ The [test ownership boundary](testing-boundary.md) governs tests across
   `container` owns MP4 samples, track IDs, timing/indexes and seeks;
   `datatypes` owns Buffer/Image/Tensor memory; `DatasetSpec` owns the
   declarative V2 schema; `Dataset` coordinates schema-based async column
-  operations. V2 is the only supported Dataset format. No V1 parser,
-  compatibility path or implicit migration. No GPAC/GStreamer details in
+  operations. V2 is the Dataset creation format; V1 supports explicit read-only import.
+  No Python V1 parser or implicit migration belongs in the binding. No GPAC/GStreamer details in
   Dataset.
 - **Organization:** Keep backend code in `src/codecs/av_gstreamer/` and
   `av_webcodecs/`. Codec lifecycle now belongs to each backend; `av_common`
@@ -154,7 +164,8 @@ The [test ownership boundary](testing-boundary.md) governs tests across
   The container treats JSON and future ArrayCodec sample payloads as opaque
   `Bytes`; codec implementations own serialization and codec URI selection.
 - **Public codec headers:** `include/mpds/codecs/` contains only
-  `common.hpp`, `av_gstreamer.hpp`, `av_webcodecs.hpp` and `data_json.hpp`.
+  `common.hpp`, `av_gstreamer.hpp`, `av_webcodecs.hpp`, `data_json.hpp`
+  and `data_arraycodec.hpp`.
   `common.hpp` contains generic video/data encoder and decoder contracts,
   frames, codec configurations and shared sample/state types. Backend-specific
   factories, GStreamer device/context options, and concrete JSON declarations
@@ -187,8 +198,7 @@ The [test ownership boundary](testing-boundary.md) governs tests across
 - **Data model:** Dataset is an MP4-backed **MPDS** dataset; generic
   MP4 inspection belongs to the container. V2 `DatasetSpec` column names
   resolve through native MP4 track titles. Physical track indexes and IDs
-  are container details, not schema identities. V1 is unsupported; do not
-  add a parser, compatibility branch or implicit migration. Dataset
+  are container details, not schema identities. V1 import is read-only and owned by core; do not duplicate it in Python. Dataset
   timestamps are exact `utils::Fraction` values.
 - **Configuration:** Logical types belong in `DatasetSpec`; per-column MP4
   timescale overrides belong in `CreateOptions`. Hardware/software
@@ -213,150 +223,15 @@ The [test ownership boundary](testing-boundary.md) governs tests across
   reordering, independent seeking and full read/write round-trips.
   Treat provider/device/BSP support as tested-configuration-specific.
 
-## Latest audit — 3 November 2026, post-conversion cleanup
+## Latest audit — 17 November 2026, core/Python API boundary
 
-**Scope:** Image, native GStreamer, WebCodecs/Python byte export, MP4 codec
-identity and tests. The original inspection was followed by a scoped
-conversion-path cleanup. Codec lifecycle and direct/queued transport remain
-unchanged.
+Core owns logical Value conversion, write preflight and deferred read input ownership. Python exposes native
+CreateOptions/OpenOptions, per-column options, device identity, read modes,
+batch reads and native range iteration. General Python/DLPack/Row interop lives
+outside `codecs/data_python`, whose responsibility is codec adaptation only.
+Encoder/decoder registrations and defaults belong to each codec module.
+Python plugin serializers/defaults remain supported policy.
 
-**Confirmed simplification:** `PixelFormat` is the only image format enum;
-`RGB`/`L` are aliases. `ImageSpec::shape` and `pixel_format` are
-independently optional. `VideoFrame` is an aggregate containing a
-`shared_ptr<const BaseImage>`; Dataset uses one V2 create/open path for
-Image and JSON Object columns. The generic codec factories construct existing
-interfaces without a forwarding hierarchy or V1 compatibility path. Native
-GStreamer and WebCodecs retain separate backend-owned lifecycles. The
-private GStreamer pipeline factory is used by codec integration tests and
-benchmark fixtures, not a second public codec API.
-
-**Conversion cleanup:** Removed `BaseImage::tensor()` and the
-`Image(Tensor,...)` constructor. CPU `Image` owns `Buffer` storage;
-`to_bytes()` explicitly packs/copies pixels. Native `GStreamerImage` keeps
-a `GstSample`; passing it to a native encoder shallow-copies only its
-GstBuffer header, retaining shared pixel storage without an intermediate
-Tensor. `gst_codec_utils_caps_get_mime_codec()` replaces the manual
-AVC/HEVC/AV1 codec profile formatter. Sample-entry distinctions and JPEG's
-`mp4v.6C` identity remain explicit. Negotiated configuration is parsed
-only on caps changes; default encoder selection no longer fabricates
-profiles/levels. Native input GstCaps are built once per session and reused.
-Packed byte export now uses `gst_video_frame_copy()` instead of custom
-per-plane row loops, and CPU images use `gst_buffer_new_wrapped_full()`
-instead of separately allocating GstMemory and appending it. A small
-`GstVideoInfo` layout override remains necessary because GStreamer's
-default row alignment differs from MPDS's packed byte contract.
-
-**Deliberately retained:** The private `GStreamerCaps` descriptor is a
-*one-way* typed pipeline construction format, not an actual
-`GstCaps -> GStreamerCaps -> GstCaps` conversion loop. Replacing it in this
-pass would move lifetime/setter bookkeeping into tests without reducing
-the data-path transformations. Reassess it during graph/lifecycle cleanup.
-
-### Findings by priority
-
-1. **P0 — GStreamer backend/session layering: resolved 6 November 2026.**
-   Removed `av_gstreamer/backend.hpp` and `session.cpp` and their CMake entry.
-   The templated `Backend<Encoding>`, generic `Driver`, separate `Core` and
-   `Session` alias are gone. `codec.cpp` now owns the concrete GStreamer
-   `Pipeline` and one shared `Codec` lifecycle implementation. The latter
-   owns command ordering, flush/reconfigure barriers, coroutine scheduling,
-   output delivery, reset and cancellation; the pipeline owns the Gst graph,
-   caps, timestamps and native resource lifetime. No public codec contract or
-   runtime behavior was changed in this consolidation.
-
-   **Remaining review item:** `codec.cpp` still combines graph construction,
-   encoder/decoder pipeline behavior and shared lifecycle code, with direction-specific
-   behavior selected by `if constexpr`. Do not split it into more files or
-   add another abstraction by default. Only separate direction-specific code
-   if a concrete reduction in complexity is demonstrated. Preserve exact
-   PTS/DTS, seek/rewind, B-frame, cancellation, error propagation and CUDA
-   ownership behavior.
-
-   The 6 November appsrc-only experiment (see
-   [random-seek profile](reports/video-random-seek-profile.md)) found that
-   **unbounded appsrc overfeeds compressed packets during random seeks**.
-   Removing MPDS's decoder command pump does not change the latency; native
-   appsrc backpressure eliminates most of the excess decoder work. Bounded
-   appsrc retains a smaller 6–24% random-read gap and about 11–12
-   context switches/read versus nearly zero for direct input. `perf`
-   attributes producer stalls to `gst_app_src_push_internal → g_cond_wait`.
-   **Resolution — single transport:** Both codec directions now use
-   `identity` + `gst_pad_push()`. Only the encoder inserts GStreamer's native
-   `queue` to preserve parallel execution; decoding uses synchronous
-   downstream backpressure. `appsrc`, input-mode flags and duplicated
-   queued/direct test variants have been removed. The remaining MPDS codec
-   command pump handles encoder submissions and codec flush/reconfigure barriers,
-   not a second GStreamer input mechanism.
-
-2. **P0 — Hardware frames still cross a CPU boundary.**
-   `src/codecs/av_gstreamer/codec.cpp`:
-   `decoder_pipeline()` explicitly inserts `nvvidconv` to host I420 or
-   `cudadownload` followed by `videoconvert`. A decoded GstSample can
-   now pass into a native encoder without converting to Tensor, but the
-   hardware output still explicitly crosses into system memory.
-   Device-native GPU-frame export is a separate codec/backend issue,
-   not a Dataset or DLPack requirement.
-
-3. **P0 correctness risk — Path creation truncates before preflight.**
-   `src/dataset.cpp` constructs `DiskFile(path, Create)` before
-   `create(FileIO,...)` validates the schema and codec options. Invalid
-   input can therefore overwrite an existing file. Fixing atomicity and
-   failure persistence needs an explicit I/O policy decision, not an
-   unreviewed Dataset workaround.
-
-4. **P1 — Reconfiguration machinery remains in the native codec lifecycle.**
-   `src/codecs/av_gstreamer/codec.cpp` implements ordered `Change`
-   commands, drain/reconfigure barriers and generation tracking;
-   `av_webcodecs/codec.cpp` independently supports runtime reconfiguration.
-   GStreamer and browser tests exercise it. Ordinary Dataset writes
-   configure once per column. Reassess whether externally exposed codec
-   reconfiguration is justified before removing this nontrivial machinery;
-   do not silently break existing tests or sample-description changes.
-
-5. **P1 portability — PixelFormat support is backend-dependent.**
-   GStreamer accepts I420/NV12 and packs planes on explicit `to_bytes()`.
-   WebCodecs currently rejects I420/NV12 encoder inputs and decoder
-   output requests (`av_webcodecs/codec.cpp`), using an RGBA browser
-   transport instead. Thus a native Dataset with a constrained planar
-   `ImageSpec` is not assured to decode in a browser. No real browser
-   verification was run in this audit.
-
-6. **P1 performance evidence — Public Dataset API only.** The former
-   `dataset_bench.cpp` and `nvidia_dataset_bench.cpp` used private codec graphs
-   through test fixtures and have been removed. Keep core benchmarks limited
-   to public `Dataset::create/open/read/write` behavior; historical low-level
-   performance comparisons remain dated evidence, not active benchmarks.
-
-7. **P2 cleanup — Some reports describe retired interfaces.**
-   `docs/_internal/reports/public-header-audit.md` still lists deleted
-   `codecs/utils.hpp` and describes old image ownership. Historical
-   reports need clear dating, or cleanup where they claim to be current.
-   Codec-ID/profile restrictions already have a separate proposal at
-   `docs/_internal/todos/codec-configuration-simplification.md`; avoid a
-   second overlapping TODO.
-
-**Additional audit:** Integer-width and duplicated validation sites are
-classified in [numeric validation audit](reports/numeric-validation-audit.md).
-It identifies impossible checks, a check performed after narrowing, and a
-potential `uint64_t` bitrate-rounding overflow; the real GPAC/GStreamer/JS
-ABI boundaries must still be enforced.
-
-**Explicitly deferred:** Empty video track persistence remains the
-codec/container issue tracked at
-`docs/_internal/todos/empty-video-track-persistence.md`. DLPack, generic
-data codecs and compressed still-image passthrough remain out of scope.
-
-**Validation:** Fresh native CMake build passed and CTest passed **20/20**,
-including GStreamer, Dataset schema, seeking, Python proof of concept and
-benchmark smoke. `git diff --check` passed. On this host GStreamer CUDA,
-NVIDIA and Jetson tests are disabled; Emscripten is unavailable. No
-real-browser, Jetson, ASAN rerun or comparative throughput benchmark was
-performed for this audit. Existing uncommitted work was preserved.
-
-**Next decision:** Decide whether externally exposed midstream GStreamer
-reconfiguration remains necessary. Then review the remaining
-`Pipeline<Encoding>` direction sharing and encoder command-pump lifecycle;
-remove an indirection only when its ordering/cancellation boundary is established.
-Do not recreate the removed backend/session layers under new names.
-Separately prioritize backend-native memory, non-destructive file creation,
-browser/Jetson validation and representative Dataset-level benchmarks.
+Detailed cross-repository working notes are maintained outside this repository
+in the shared workspace devdocs. Prior reports remain dated evidence. Existing
+uncommitted work is preserved; no commit was made.

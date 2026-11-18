@@ -3,7 +3,14 @@
 #include "mpds/codecs/common.hpp"
 #include <deque>
 
+namespace mpds {
+class DatasetCodecRegistry;
+}
+
 namespace mpds::codecs {
+
+// Register this module's implementations and datatype defaults.
+void register_data_json(DatasetCodecRegistry& registry);
 
 // Native JSON is serialized directly from jsoncons::ojson; no Python or
 // JavaScript text bridge is involved. Output is available synchronously.
@@ -12,7 +19,7 @@ class JsonEncoder final : public DataEncoder {
     JsonEncoder() = default;
 
     CodecState state() const noexcept override {
-        return this->state_;
+        return state_;
     }
 
     void configure() override;
@@ -33,7 +40,7 @@ class JsonDecoder final : public DataDecoder {
     JsonDecoder() = default;
 
     CodecState state() const noexcept override {
-        return this->state_;
+        return state_;
     }
 
     void decode(EncodedDataSample sample) override;

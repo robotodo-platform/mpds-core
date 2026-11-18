@@ -37,9 +37,9 @@ Json read_manifest() {
 void check_video(const Value& value, int marker) {
     const auto& image = std::get<std::shared_ptr<const Image>>(value);
     assert(image && image->width() == 96 && image->height() == 64);
-    assert(image->pixel_format() == PixelFormat::RGB24);
+    assert(image->format() == ImageFormat::RGB24);
     const auto tensor = image->tensor();
-    const auto& view = tensor.view();
+    const auto& view = tensor->view();
     assert(view.device.device_type == kDLCPU);
     assert(view.ndim == 3 && view.shape[0] == 64 && view.shape[1] == 96 &&
            view.shape[2] == 3);
@@ -70,23 +70,23 @@ void check_version(const std::string& version, const Json& oracle) {
                             : reader->spec().v2().columns;
     assert(schema.size() == 2);
     assert(schema.contains("sample_video") && schema.contains("sample_data"));
-    assert(schema.at("sample_data") == DataSpec{ScalarSpec{CommonDataSpec{.type = DataType::Object}}});
+    assert(schema.at("sample_data") == DataSpec{ScalarSpec{DataType::Object}});
     const auto& video_spec = std::get<ImageSpec>(schema.at("sample_video"));
-    assert(video_spec.pixel_format == PixelFormat::RGB24);
+    assert(video_spec.format == ImageFormat::RGB24);
 
     std::size_t count = 0;
     for (const auto& sample : oracle.at("sample_data").at("samples").array_range()) {
         const auto t = timestamp(sample);
-        const std::array<std::string, 1> names{"sample_data"};
-        auto row = reader->read(t, std::span<const std::string>(names)).get();
+        const std::vector<std::string> names{"sample_data"};
+        auto row = reader->read(t, names).get();
         assert(row.size() == 1 && row.contains("sample_data"));
         assert(std::get<Object>(row.at("sample_data")) == sample.at("json"));
         ++count;
     }
     for (const auto& sample : oracle.at("sample_video").at("samples").array_range()) {
         const auto t = timestamp(sample);
-        const std::array<std::string, 1> names{"sample_video"};
-        auto row = reader->read(t, std::span<const std::string>(names)).get();
+        const std::vector<std::string> names{"sample_video"};
+        auto row = reader->read(t, names).get();
         assert(row.size() == 1 && row.contains("sample_video"));
         check_video(row.at("sample_video"), sample.at("marker").as<int>());
         ++count;
@@ -98,13 +98,13 @@ void check_version(const std::string& version, const Json& oracle) {
     assert(reader->read(Timestamp(1, 1000)).get().empty());
     assert(reader->read(Timestamp(31, 1000), {}, ReadMode::Previous).get().size() == 2);
 
-    const std::array<Timestamp, 3> queries{
+    const std::vector<Timestamp> queries{
         timestamp(oracle.at("sample_video").at("samples").at(12)),
         at_start,
         timestamp(oracle.at("sample_video").at("samples").at(12)),
     };
-    const std::array<std::string, 1> video_only{"sample_video"};
-    const auto batch = reader->read_batch(queries, std::span<const std::string>(video_only)).get();
+    const std::vector<std::string> video_only{"sample_video"};
+    const auto batch = reader->read_batch(queries, video_only).get();
     assert(batch.size() == 3);
     const auto& video_samples = oracle.at("sample_video").at("samples");
     check_video(batch[0].at("sample_video"), video_samples.at(12).at("marker").as<int>());
@@ -116,8 +116,8 @@ void check_version(const std::string& version, const Json& oracle) {
     std::map<std::string, std::vector<Timestamp>> observed;
     auto range = reader->read_range();
     while (auto sample = range.next().get()) {
-        assert(sample->column == "sample_video" || sample->column == "sample_data");
-        observed[sample->column].push_back(sample->timestamp);
+        assert(sample->key == "sample_video" || sample->key == "sample_data");
+        observed[sample->key].push_back(sample->timestamp);
     }
     std::size_t traversed = 0;
     for (const auto& name : {"sample_video", "sample_data"}) {

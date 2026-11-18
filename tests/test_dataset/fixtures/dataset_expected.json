@@ -6,7 +6,7 @@
       96,
       3
     ],
-    "pixel_format": "rgb24",
+    "format": "rgb24",
     "time_base": "1/1000",
     "source": "lcg32-msb-rgb24; state = (state * 1664525 + 1013904223) modulo 2^32; sequential across frames; patch [12:28,12:28,:] overwritten with marker",
     "samples": [
