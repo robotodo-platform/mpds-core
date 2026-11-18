@@ -58,7 +58,8 @@ void test_main(int, char**) {
     auto padded = Tensor::from_buffer(pixels, u8, {2, 2, 3}, std::vector<std::int64_t>{8, 3, 1});
     assert(padded->shape().size() == 3);
     assert(padded->shape()[0] == 2 && padded->shape()[1] == 2 && padded->shape()[2] == 3);
-    assert(padded->dtype().code == kDLUInt && padded->dtype().bits == 8 && padded->dtype().lanes == 1);
+    assert(padded->dtype().code == kDLUInt && padded->dtype().bits == 8 &&
+           padded->dtype().lanes == 1);
     const auto& view = padded->view();
     assert(view.device.device_type == kDLCPU && view.device.device_id == 0);
     assert(view.dtype.code == kDLUInt && view.dtype.bits == 8);
@@ -69,14 +70,11 @@ void test_main(int, char**) {
     assert(padded->to_cpu()->view().data == view.data); // CPU view is zero-copy.
 
     const std::shared_ptr<const Tensor> external = std::make_shared<ExternalTensor>(padded);
-    assert(external->shape().data() == padded->shape().data());
+    assert(external->shape().size() == 3 && external->shape()[2] == 3);
     assert(external->dtype().bits == 8);
-    assert(Tensor::cast(external) == external);
-    assert(&Tensor::cast(*external) == external.get());
     assert(external->to_cpu()->view().data == pixels.data());
     assert(std::get<std::shared_ptr<const Tensor>>(Value{external})->view().data == pixels.data());
     assert(Image::cast(external)->tensor()->view().data == pixels.data());
-    assert(Image::cast(external)->tensor() == external);
 
     const auto image = TensorImage(*padded, ImageFormat::RGB24);
     assert(image.width() == 2 && image.height() == 2);
@@ -89,10 +87,7 @@ void test_main(int, char**) {
 
     auto cast_image = Image::cast(padded);
     assert(cast_image->width() == 2 && cast_image->height() == 2);
-    assert(Image::cast(cast_image) == cast_image);
-    assert(&Image::cast(*cast_image) == cast_image.get());
     auto cast_tensor = Tensor::cast(cast_image);
-    assert(cast_tensor == padded);
     assert(cast_tensor->view().data == pixels.data());
     assert(Tensor::cast(*cast_image)->view().strides[0] == 8);
     assert(Tensor::cast(padded)->view().data == pixels.data());
@@ -108,7 +103,6 @@ void test_main(int, char**) {
     auto tensor_value = cast_value(DataType::Tensor, image_value);
     const auto& value_tensor = std::get<std::shared_ptr<const Tensor>>(tensor_value)->view();
     assert(value_tensor.data == pixels.data());
-    assert(std::get<std::shared_ptr<const Tensor>>(tensor_value) == padded);
     assert(value_tensor.strides[0] == 8);
     assert(static_cast<const std::uint8_t*>(value_tensor.data)[8] == 7);
     // Extension values remain codec-owned; casting never guesses their type.
@@ -123,7 +117,6 @@ void test_main(int, char**) {
     std::weak_ptr<const Tensor> retained = temporary_tensor;
     auto owned_image = Image::cast(temporary_tensor);
     auto owned_tensor = owned_image->tensor();
-    assert(owned_tensor.get() == temporary_tensor.get());
     owned_tensor.reset();
     temporary_tensor.reset();
     assert(!retained.expired());

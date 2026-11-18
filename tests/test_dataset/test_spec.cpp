@@ -20,67 +20,77 @@ template <class F> void rejects(F&& fn) {
 void test_main(int, char**) {
     using namespace mpds;
 
-    DatasetSpec spec{.data = DatasetSpecV2{
-        .index = ScalarSpec{DataType::Fraction},
-        .columns =
-            {
-                {"", ScalarSpec{DataType::Object}},
-                {"camera", ImageSpec{.shape = std::vector<std::size_t>{224, 224, 3},
-                                     .format = ImageFormat::RGB}},
-                {"camera_yuv420p", ImageSpec{.shape = std::vector<std::size_t>{224, 224},
-                                             .format = ImageFormat::YUV420P}},
-                {"camera_nv12", ImageSpec{.shape = std::vector<std::size_t>{224, 224},
-                                          .format = ImageFormat::NV12}},
-                {"imu", TensorSpec{.shape = std::vector<std::size_t>{3}, .dtype = DataType::Float32}},
-                {"any_tensor", TensorSpec{}},
-                {"temperature", ScalarSpec{DataType::Float32}},
-                {"frame_id", ScalarSpec{DataType::Int64}},
-                {"label", ScalarSpec{DataType::String}},
-                {"blob", ScalarSpec{DataType::Bytes}},
-            },
-    }};
+    DatasetSpec spec{
+        .data = DatasetSpecV2{
+            .index = ScalarSpec{DataType::Fraction},
+            .columns =
+                {
+                    {"", ScalarSpec{DataType::Object}},
+                    {"camera", ImageSpec{.shape = std::vector<std::size_t>{224, 224, 3},
+                                         .format = ImageFormat::RGB}},
+                    {"camera_yuv420p", ImageSpec{.shape = std::vector<std::size_t>{224, 224},
+                                                 .format = ImageFormat::YUV420P}},
+                    {"camera_nv12", ImageSpec{.shape = std::vector<std::size_t>{224, 224},
+                                              .format = ImageFormat::NV12}},
+                    {"imu",
+                     TensorSpec{.shape = std::vector<std::size_t>{3}, .dtype = DataType::Float32}},
+                    {"any_tensor", TensorSpec{}},
+                    {"temperature", ScalarSpec{DataType::Float32}},
+                    {"frame_id", ScalarSpec{DataType::Int64}},
+                    {"label", ScalarSpec{DataType::String}},
+                    {"blob", ScalarSpec{DataType::Bytes}},
+                },
+        }};
     const auto json = spec.serialize();
-    assert(json.find("\"version\":\"2.0.0\"") != std::string::npos);
-    assert(json.find("\"format\":\"rgb24\"") != std::string::npos);
-    assert(json.find("\"format\":\"yuv420p\"") != std::string::npos);
-    assert(json.find("\"format\":\"nv12\"") != std::string::npos);
-    assert(json.find("\"index\":{\"type\":\"fraction\"}") != std::string::npos);
-    assert(json.find("\"temperature\":{\"type\":\"float32\"}") != std::string::npos);
-    assert(json.find("\"imu\":{\"type\":\"tensor\",\"shape\":[3],\"dtype\":\"float32\"}") !=
-           std::string::npos);
-    assert(json.find("\"any_tensor\":{\"type\":\"tensor\"}") != std::string::npos);
+    const auto document = jsoncons::json::parse(json);
+    assert(document.at("version") == "2.0.0");
+    assert(document.at("index").at("type") == "fraction");
+    const auto& columns = document.at("columns");
+    assert(columns.at("camera").at("format") == "rgb24");
+    assert(columns.at("camera_yuv420p").at("format") == "yuv420p");
+    assert(columns.at("camera_nv12").at("format") == "nv12");
+    assert(columns.at("temperature").at("type") == "float32");
+    assert(columns.at("imu").at("type") == "tensor");
+    assert(columns.at("imu").at("shape").as<std::vector<int>>() == std::vector<int>{3});
+    assert(columns.at("imu").at("dtype") == "float32");
+    assert(!columns.at("any_tensor").contains("shape"));
+    assert(!columns.at("any_tensor").contains("dtype"));
     const auto parsed = DatasetSpec::parse(json);
     assert(parsed.v2().index.type == DataType::Fraction);
     assert(parsed.v2().columns == spec.v2().columns);
-    assert(parsed.serialize() == json);
     assert(parsed.version == DatasetVersion::parse("2.0.0"));
     assert(parsed.version.to_string() == "2.0.0");
-    assert(DatasetSpec::parse(R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"shape_only":{"type":"tensor","shape":[3]},"dtype_only":{"type":"tensor","dtype":"float32"}}})")
-               .v2().columns.size() == 2);
+    assert(
+        DatasetSpec::parse(
+            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"shape_only":{"type":"tensor","shape":[3]},"dtype_only":{"type":"tensor","dtype":"float32"}}})")
+            .v2()
+            .columns.size() == 2);
 
     // Image schema fields are independently optional, with no inferred defaults.
-    DatasetSpec partial{.data = DatasetSpecV2{
-        .columns =
-            {
-                {"none", ImageSpec{}},
-                {"shape_only", ImageSpec{.shape = std::vector<std::size_t>{32, 48, 3}}},
-                {"format_only", ImageSpec{.format = ImageFormat::L}},
-            },
-    }};
+    DatasetSpec partial{
+        .data = DatasetSpecV2{
+            .columns =
+                {
+                    {"none", ImageSpec{}},
+                    {"shape_only", ImageSpec{.shape = std::vector<std::size_t>{32, 48, 3}}},
+                    {"format_only", ImageSpec{.format = ImageFormat::L}},
+                },
+        }};
     const auto partial_json = partial.serialize();
-    assert(partial_json.find(R"("none":{"type":"image"})") != std::string::npos);
-    assert(partial_json.find(R"("shape_only":{"type":"image","shape":[32,48,3]})") !=
-           std::string::npos);
-    assert(partial_json.find(R"("format_only":{"type":"image","format":"gray"})") !=
-           std::string::npos);
+    const auto partial_columns = jsoncons::json::parse(partial_json).at("columns");
+    assert(!partial_columns.at("none").contains("shape"));
+    assert(!partial_columns.at("none").contains("format"));
+    assert(partial_columns.at("shape_only").at("shape").as<std::vector<int>>() ==
+           (std::vector<int>{32, 48, 3}));
+    assert(!partial_columns.at("shape_only").contains("format"));
+    assert(partial_columns.at("format_only").at("format") == "gray");
+    assert(!partial_columns.at("format_only").contains("shape"));
     assert(DatasetSpec::parse(partial_json).v2().columns == partial.v2().columns);
-    assert(DatasetSpec::parse(partial_json).serialize() == partial_json);
     assert(ImageFormat::RGB == ImageFormat::RGB24);
     assert(ImageFormat::L == ImageFormat::GRAY8);
     ImageSpec{}.validate();
     ImageSpec{.shape = std::vector<std::size_t>{32, 48, 3}}.validate();
-    ImageSpec{.shape = std::vector<std::size_t>{32, 48}, .format = ImageFormat::YUV420P}
-        .validate();
+    ImageSpec{.shape = std::vector<std::size_t>{32, 48}, .format = ImageFormat::YUV420P}.validate();
     rejects([] { ImageSpec{.shape = std::vector<std::size_t>{32}}.validate(); });
     rejects([] { ImageSpec{.shape = std::vector<std::size_t>{32, 48, 4}}.validate(); });
     rejects([] {
@@ -93,23 +103,22 @@ void test_main(int, char**) {
     });
     rejects([] { ImageSpec{.format = static_cast<ImageFormat>(255)}.validate(); });
     rejects([] {
-        DatasetSpec{.data = DatasetSpecV2{
-            .columns = {{"invalid", ImageSpec{.shape = std::vector<std::size_t>{8}}}}}}
+        DatasetSpec{
+            .data = DatasetSpecV2{.columns = {{"invalid",
+                                               ImageSpec{.shape = std::vector<std::size_t>{8}}}}}}
             .serialize();
     });
 
     TensorImage rgb(48, 32, ImageFormat::RGB24, Buffer::from_vector(Bytes(48 * 32 * 3)));
-    ImageSpec{.shape = std::vector<std::size_t>{32, 48, 3}, .format = ImageFormat::RGB24}
-        .validate(rgb);
+    ImageSpec{.shape = std::vector<std::size_t>{32, 48, 3}, .format = ImageFormat::RGB24}.validate(
+        rgb);
     rejects([&] { ImageSpec{.shape = std::vector<std::size_t>{31, 48, 3}}.validate(rgb); });
     rejects([&] { ImageSpec{.format = ImageFormat::GRAY8}.validate(rgb); });
 
     auto native_tensor = Tensor::from_buffer(Buffer::from_vector(Bytes(8)), {kDLInt, 32, 1}, {2});
-    TensorSpec{.shape = std::vector<std::size_t>{2}, .dtype = DataType::Int32}
-        .validate(*native_tensor);
-    rejects([&] {
-        TensorSpec{.shape = std::vector<std::size_t>{3}}.validate(*native_tensor);
-    });
+    TensorSpec{.shape = std::vector<std::size_t>{2}, .dtype = DataType::Int32}.validate(
+        *native_tensor);
+    rejects([&] { TensorSpec{.shape = std::vector<std::size_t>{3}}.validate(*native_tensor); });
     auto scalar = Tensor::from_buffer(Buffer::from_vector(Bytes{42}), {kDLUInt, 8, 1}, {});
     TensorSpec{.shape = std::vector<std::size_t>{}}.validate(*scalar);
     rejects([&] { TensorSpec{.shape = std::vector<std::size_t>{}}.validate(*native_tensor); });
@@ -139,8 +148,8 @@ void test_main(int, char**) {
     assert(example.v2().columns.size() == 2);
     const auto& camera_type = example.v2().columns.at("some_camera");
     const auto& state_type = example.v2().columns.at("some_state");
-    const DataSpec expected_camera = ImageSpec{.shape = std::vector<std::size_t>{480, 640, 3},
-                                            .format = ImageFormat::RGB24};
+    const DataSpec expected_camera =
+        ImageSpec{.shape = std::vector<std::size_t>{480, 640, 3}, .format = ImageFormat::RGB24};
     assert(camera_type == expected_camera);
     assert(state_type == DataSpec{ScalarSpec{DataType::Object}});
     assert(DatasetSpec::parse(example.serialize()).v2().columns == example.v2().columns);
@@ -159,13 +168,12 @@ void test_main(int, char**) {
     assert(user_data_roundtrip.at("index").at("user_data").at("unit") == "seconds");
     assert(user_data_roundtrip.at("columns").at("state").at("user_data").at("description") ==
            "opaque payload");
-    assert(user_data_roundtrip.at("columns").at("image").at("user_data").at("position") ==
-           "front");
-    assert(user_data_roundtrip.at("columns").at("tensor").at("user_data").at("units").size() ==
-           2);
+    assert(user_data_roundtrip.at("columns").at("image").at("user_data").at("position") == "front");
+    assert(user_data_roundtrip.at("columns").at("tensor").at("user_data").at("units").size() == 2);
     assert(user_data_roundtrip.at("user_data").at("source") == "test");
     assert(user_data_roundtrip.at("user_data").at("tags").size() == 3);
-    assert(DatasetSpec::parse(with_user_data.serialize()).serialize() == with_user_data.serialize());
+    assert(DatasetSpec::parse(with_user_data.serialize()).serialize() ==
+           with_user_data.serialize());
 
     // V1 is parsed as V1, then explicitly normalized; its track binding is separate.
     const auto imported = DatasetSpec::parse(R"({
@@ -178,7 +186,6 @@ void test_main(int, char**) {
         }
     })");
     assert((imported.version == DatasetVersion{1, 1, 0}));
-    assert(std::holds_alternative<DatasetSpecV1>(imported.data));
     const auto& legacy = std::get<DatasetSpecV1>(imported.data);
     const auto converted = legacy.to_v2();
     assert(converted.columns.size() == 4);
@@ -193,19 +200,15 @@ void test_main(int, char**) {
     assert(bindings.at("array").codec_uri == "urn:mpds:arraycodec");
     assert(bindings.at("numpy").track_index == 4);
     assert(bindings.at("numpy").codec_uri == "urn:mpds:npy:v1");
-    assert(imported.serialize().find("\"version\":\"1.1.0\"") != std::string::npos);
+    assert(jsoncons::json::parse(imported.serialize()).at("version") == "1.1.0");
 
-    const auto unnamed = DatasetSpec::parse(R"({"version":"1.1.0","features":{"":{"type":"application/json","index":0}}})");
+    const auto unnamed = DatasetSpec::parse(
+        R"({"version":"1.1.0","features":{"":{"type":"application/json","index":0}}})");
     const auto& unnamed_v1 = std::get<DatasetSpecV1>(unnamed.data);
     assert(unnamed_v1.to_v2().columns.contains(""));
     assert(unnamed_v1.resolve_legacy_column_options().contains(""));
 
-    try {
-        (void)DatasetVersion::parse("1.x.0");
-        assert(false);
-    } catch (const std::invalid_argument& e) {
-        assert(std::string_view(e.what()) == "invalid MPDS dataset version: 1.x.0");
-    }
+    rejects([] { (void)DatasetVersion::parse("1.x.0"); });
     rejects([] { (void)DatasetVersion::parse("2.0.0-extra"); });
     rejects([] { (void)DatasetVersion::parse("1.0"); });
     rejects([] { (void)DatasetVersion::parse("1.0.0.0"); });

@@ -123,6 +123,11 @@ foreach(source IN LISTS MPDS_TEST_SOURCES)
   endif()
 endforeach()
 
+add_test(NAME mpds_av1_cpu_timing_tests
+  COMMAND mpds_test_dataset_test_dataset_video_timing --cpu)
+set_tests_properties(mpds_av1_cpu_timing_tests PROPERTIES
+  LABELS integration SKIP_RETURN_CODE 77 TIMEOUT 30)
+
 # A single GStreamer executable retains additional hardware modes. These are
 # CLI modes, not independently discoverable C++ files.
   set(codec_test mpds_test_codecs_test_av_gstreamer_test_codec)
@@ -131,6 +136,10 @@ endforeach()
   set_tests_properties(mpds_gstreamer_native_image_tests PROPERTIES
     LABELS integration SKIP_RETURN_CODE 77)
   if(MPDS_TEST_NVIDIA)
+    add_test(NAME mpds_av1_nvidia_timing_tests
+      COMMAND mpds_test_dataset_test_dataset_video_timing --cuda)
+    set_tests_properties(mpds_av1_nvidia_timing_tests PROPERTIES
+      LABELS hardware TIMEOUT 30 SKIP_RETURN_CODE 77)
     add_test(NAME mpds_nvenc_rgb_gray_tests COMMAND ${codec_test} --nvenc-rgb-gray)
     add_test(NAME mpds_nvidia_codec_tests COMMAND ${codec_test} --nvidia)
     if(MPDS_WITH_GSTREAMER_CUDA)

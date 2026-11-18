@@ -4,13 +4,18 @@
 #include <memory>
 #include <string>
 
-void test_main(int, char**) {
+void test_main(int argc, char** argv) {
     using namespace mpds;
-    const std::array<Timestamp, 6> expected{
-        Timestamp{0, 1}, Timestamp{3, 40}, Timestamp{1, 10},
-        Timestamp{7, 40}, Timestamp{1, 5}, Timestamp{11, 40}};
-    auto reader = Dataset::open(
-        std::string(MPDS_DATASET_FIXTURE_DIR) + "/dataset_av1_vfr.mpds.mp4").get();
+    const std::array<Timestamp, 6> expected{Timestamp{0, 1},  Timestamp{3, 40}, Timestamp{1, 10},
+                                            Timestamp{7, 40}, Timestamp{1, 5},  Timestamp{11, 40}};
+    OpenOptions options;
+    if (argc == 2 && std::string_view(argv[1]) == "--cpu")
+        options.column_options["camera"].device = Device{.type = DeviceType::CPU};
+    if (argc == 2 && std::string_view(argv[1]) == "--cuda")
+        options.column_options["camera"].device = Device{.type = DeviceType::CUDA};
+    auto reader = Dataset::open(std::string(MPDS_DATASET_FIXTURE_DIR) + "/dataset_av1_vfr.mpds.mp4",
+                                std::move(options))
+                      .get();
     auto samples = reader->read_range();
     std::size_t index = 0;
     while (auto sample = samples.next().get()) {

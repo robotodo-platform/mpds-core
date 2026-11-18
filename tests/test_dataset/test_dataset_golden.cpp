@@ -24,13 +24,11 @@ using Json = jsoncons::ojson;
 Timestamp timestamp(const Json& item) {
     const auto text = item.at("time").as<std::string>();
     const auto slash = text.find('/');
-    assert(slash != std::string::npos);
     return {std::stoll(text.substr(0, slash)), std::stoll(text.substr(slash + 1))};
 }
 
 Json read_manifest() {
     std::ifstream file(std::string(MPDS_DATASET_FIXTURE_DIR) + "/dataset_expected.json");
-    assert(file.good());
     return Json::parse(std::string(std::istreambuf_iterator<char>{file}, {}));
 }
 

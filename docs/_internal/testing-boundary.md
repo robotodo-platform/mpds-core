@@ -11,6 +11,9 @@ owns. Do not assert factory invocation counts, selected implementation
 classes, private state, private timestamp/index algorithms, pipeline layout,
 cached object identity, or codec IDs as proof of an encode/decode roundtrip.
 Do not introduce test-only imitations of production functionality.
+Do not assert fixture setup facts or cache/I/O implementation counters.
+Compare API results with inputs or the owning compatibility oracle. JSON
+serialization tests compare fields and values rather than formatting.
 
 Codec protocol tests are standalone **encode -> decode -> compare** checks:
 values, dtype/shape, timestamps and other user-visible data. Neither inline

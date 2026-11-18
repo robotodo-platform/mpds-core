@@ -122,7 +122,7 @@ void test_main(int, char**) {
         std::array<std::uint8_t, 4> unknown{};
         for (auto& c : unknown)
             c = static_cast<std::uint8_t>(letter(rng));
-        assert(unknown != urim && unknown != (std::array<std::uint8_t, 4>{'g','p','m','d'}));
+        assert(unknown != urim && unknown != (std::array<std::uint8_t, 4>{'g', 'p', 'm', 'd'}));
         const auto entry = std::search(bytes.begin(), bytes.end(), urim.begin(), urim.end());
         assert(entry != bytes.end());
         mixed->write_at(static_cast<std::size_t>(entry - bytes.begin()), unknown);
@@ -230,13 +230,11 @@ void test_main(int, char**) {
 
     // Known video formats can be remuxed using the very same add_track/write
     // interface, without configuring MP4 sample entries separately.
-    std::ifstream fixture(std::string(MPDS_CONTAINER_FIXTURE_DIR) + "/multi_codec.mp4", std::ios::binary);
-    assert(fixture.good());
+    std::ifstream fixture(std::string(MPDS_CONTAINER_FIXTURE_DIR) + "/multi_codec.mp4",
+                          std::ios::binary);
     auto source_file = std::make_shared<utils::MemoryFile>();
     source_file->write_at(0, Bytes(std::istreambuf_iterator<char>{fixture}, {}));
     MP4Container source(source_file);
-    assert(source.tracks().size() >= 4);
-    assert(source.tracks()[1].kind == TrackKind::Video);
     const auto video = source.read(1, 0);
     assert(video.config && video.packet);
     const auto& video_config = std::get<codecs::VideoConfig>(*video.config);

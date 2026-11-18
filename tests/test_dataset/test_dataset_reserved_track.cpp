@@ -42,15 +42,9 @@ void test_main(int, char**) {
     writer->write(Timestamp(2, 25), {{"rear", video_frame(128)}}).get();
     writer->close().get();
 
-    container::MP4Container stored(file);
-    const auto video_track = *stored.find_track_by_title("video");
-    const auto rear_track = *stored.find_track_by_title("rear");
-    assert(video_track != rear_track);
-    assert(stored.track_kind(video_track) == container::MP4Container::TrackKind::Video);
-    assert(stored.track_kind(rear_track) == container::MP4Container::TrackKind::Video);
-    assert(stored.count_samples(video_track) == 1 && stored.count_samples(rear_track) == 2);
-
     auto reader = open_dataset(file);
+    assert(reader->count() == (std::map<std::string, std::size_t>{{"rear", 2}, {"video", 1}}));
+    check_pixel(reader->read(Timestamp(0, 25)).get().at("rear"), 64);
     check_pixel(reader->read(Timestamp(1, 25)).get().at("video"), 96);
     check_pixel(reader->read(Timestamp(2, 25)).get().at("rear"), 128);
     reader->close().get();
