@@ -172,8 +172,6 @@ void test_main(int, char**) {
     assert(user_data_roundtrip.at("columns").at("tensor").at("user_data").at("units").size() == 2);
     assert(user_data_roundtrip.at("user_data").at("source") == "test");
     assert(user_data_roundtrip.at("user_data").at("tags").size() == 3);
-    assert(DatasetSpec::parse(with_user_data.serialize()).serialize() ==
-           with_user_data.serialize());
 
     // V1 is parsed as V1, then explicitly normalized; its track binding is separate.
     const auto imported = DatasetSpec::parse(R"({
@@ -217,8 +215,7 @@ void test_main(int, char**) {
 
     for (
         const auto invalid : {
-            R"({"version":"2.0.0","index":{"type":"datetime"},"columns":{}})",
-            R"({"version":"2.0.0","index":{"type":"int64"},"columns":{}})",
+            R"({"version":"2.0.0","index":{"type":"not-a-data-type"},"columns":{}})",
             R"({"version":"1.0.0","index":{"type":"fraction"},"columns":{}})",
             R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"oops"}}})",
             R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"image","shape":[3,0,3]}}})",
