@@ -580,6 +580,14 @@ benchmarks remain open.
 
 ## Implemented CPU direct-mode improvement — 4 November 2026
 
+**Status correction (19 November 2026):** The original converter-input
+preroll probe was inadvertently removed by `8b24efa` during encoder
+timestamp cleanup. It has been restored with segment-normalized
+timestamp comparison and validated alongside independent multi-column
+reads. See [CPU decoder follow-up](cpu-decoder-preroll-concurrency-2026-11-19.md).
+The historical November 4 benchmark numbers below describe the original
+implementation and are not a new 720p measurement.
+
 **Root cause:** TorchCodec v0.9.0's `SingleStreamDecoder` decodes and selects
 the requested raw `AVFrame` **before** `CpuDeviceInterface` converts it once
 with `sws_scale` into an RGB24 tensor. MPDS's GStreamer graph previously sent
