@@ -8,8 +8,11 @@
 #include "utils/scope_exit.hpp"
 #include <algorithm>
 #include <cstdint>
+#include <exception>
+#include <future>
 #include <numeric>
 #include <stdexcept>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -330,14 +333,52 @@ utils::Task<Row> Dataset::read_impl(Timestamp timestamp,
     const auto search = mode == ReadMode::Exact ? container::MP4Container::SearchMode::Exact
                                                 : container::MP4Container::SearchMode::Before;
     Row result;
+    const auto selected = [&](const std::string& name) {
+        return !columns || std::find(columns->begin(), columns->end(), name) != columns->end();
+    };
+    const auto video_count =
+        std::count_if(this->columns_.begin(), this->columns_.end(), [&](const auto& column) {
+            return selected(column.first) && std::holds_alternative<ImageSpec>(column.second);
+        });
+    const auto max_video_workers = std::min<std::size_t>(
+        video_count ? video_count - 1 : 0, std::max(1u, std::thread::hardware_concurrency()) - 1);
+    // Start independent video decoders together. GPAC sample access is
+    // serialized by MP4Container, while each track has its own codec context.
+    // Keep a decoder on the caller thread to avoid one unnecessary worker.
+    std::vector<std::pair<std::string, std::future<std::optional<Value>>>> pending;
+    std::size_t launched = 0;
     for (const auto& [name, dtype] : this->columns_) {
-        if (columns && std::find(columns->begin(), columns->end(), name) == columns->end())
+        if (!selected(name))
             continue;
+        if (std::holds_alternative<ImageSpec>(dtype) && launched < max_video_workers) {
+            auto* reader = this->readers_.at(name).get();
+            pending.emplace_back(name, std::async(std::launch::async, [reader, timestamp, search] {
+                                     return reader->read(timestamp, search).get();
+                                 }));
+            ++launched;
+            continue;
+        }
         if (auto value = co_await this->readers_.at(name)->read(timestamp, search)) {
             validate_value(dtype, *value);
             result.emplace(name, std::move(*value));
         }
     }
+    // Always join all workers, even if a decoder fails. Their futures own
+    // completion and must not outlive the Dataset operation/track readers.
+    std::exception_ptr failure;
+    for (auto& [name, future] : pending) {
+        try {
+            if (auto value = future.get()) {
+                validate_value(this->columns_.at(name), *value);
+                result.emplace(name, std::move(*value));
+            }
+        } catch (...) {
+            if (!failure)
+                failure = std::current_exception();
+        }
+    }
+    if (failure)
+        std::rethrow_exception(failure);
     co_return result;
 }
 
