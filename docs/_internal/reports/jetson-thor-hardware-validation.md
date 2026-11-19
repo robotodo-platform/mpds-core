@@ -1,5 +1,13 @@
 # Native Jetson AGX Thor hardware validation
 
+**Follow-up (19 November 2026):** A separate Jetson AGX Orin R36.5.0 test
+confirmed that codec-aware GStreamer timestampers can repair H.264/H.265
+V4L2 timestamp association without first-output shift inference. See
+[Orin R36.5 timestamp and EOS investigation](jetson-orin-r36-timestamp-eos-2026-11-19.md).
+This is **not a Thor retest**: the R38.2.0 V4L2 B-frame results below remain
+unverified with the revised pipeline, and the Orin B-frame EOS loss remains
+open independently of timestamp reconstruction.
+
 For the user-facing supported encoder/decoder choices, see the
 [hardware compatibility table](../platforms.md#nvidia--jetson). In
 particular, **prefer `nvh264enc` for B-frame encoding on Thor**;

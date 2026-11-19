@@ -98,7 +98,7 @@ This verifies compilation/linkage, not browser execution. C++ WASM uses
 
 ## NVIDIA / Jetson
 
-**Last verified:** 29 October 2026. This is a **tested-configuration
+**Last verified:** 19 November 2026 (Orin R36.5 follow-up). This is a **tested-configuration
 matrix**, not a claim of compatibility with every NVIDIA GPU, JetPack
 release, or GStreamer plugin version. Results distinguish a standalone
 encoded bitstream from a native MPDS **Dataset write → MP4 → decode/seek**
@@ -111,12 +111,24 @@ round-trip. All entries below concern **H.264**.
 | **Jetson AGX Thor**, Jetson Linux R38.2.0, GStreamer 1.24.2 | `nvh264enc` (CUDA NVENC) | **Dataset validated** | **B=2 Dataset validated**; B=1 not independently tested | **Preferred on Thor**, especially when B-frames are needed |
 | Thor R38.2.0 | `nvv4l2h264enc` (V4L2/NVMM) | **Dataset validated** with independent decode/seeking | B=1/B=2 elementary-stream EOS frame counts pass; **B=2 MP4 timestamps and Dataset seeking fail**; B=1 MP4 not independently validated | Use for **B=0 only** in validated MPDS workloads; use `nvh264enc` for B-frames |
 | **Jetson Orin NX**, Jetson Linux R35.3.1, GStreamer 1.16.3 | `nvv4l2h264enc` (V4L2/NVMM) | **Standalone encode/frame count passed**; native Dataset not tested | **Known issues:** incomplete trailing B-frame groups are dropped at EOS; irregular input PTS can be associated with the wrong picture | Do **not** assume B-frame MPDS round-trip correctness; see conditions below |
+| **Jetson AGX Orin**, Jetson Linux R36.5.0, GStreamer 1.28.9 SDK + NVIDIA V4L2 plugin | `nvv4l2h264enc` (V4L2/NVMM) | **Dataset CFR/VFR validated** | **B=2, 20 frames validated** with an available upstream timestamper; **18-frame EOS loses one frame**, VFR+B-frame DTS timescale still unresolved | **v1a0 P0: B=0**; see [R36.5 investigation](reports/jetson-orin-r36-timestamp-eos-2026-11-19.md) |
 | Orin NX R35.3.1 | `nvh264enc` (CUDA NVENC) | **Not installed** | **Not installed** | No verified CUDA encoder alternative on this image |
 | **GeForce RTX 4060**, driver 610.57.04, GStreamer 1.28.8 | `nvh264enc` (CUDA NVENC) | **Dataset validated** | **B=2 Dataset validated**; B=1 not independently tested | Recommended for tested RTX H.264 GPU workflows |
 
 **What “Dataset validated” means:** MPDS writes an MP4, reads/decodes the
 result, and checks the requested pictures/timestamps through independent
 reference comparisons and repeated seeking on that **specific** configuration.
+
+**19 November 2026 R36.5 update:** MPDS now uses GStreamer's compatible
+codec timestamper selected by registered factory metadata and encoded caps,
+before a parser when one is needed. On Orin, H.264 and H.265 B=2 timestamp
+correction passes tested 20-frame round-trips; this does not make arbitrary
+B-frame streams complete at EOS. An AV1 V4L2 encoder check preserved all 18
+exact nonzero-origin VFR timestamps, and independent FFmpeg decoding recovered
+all 18 pictures with matching ordered pixel markers. The AV1 test was an
+encoder check, **not** Orin hardware AV1 Dataset decoding, and it required
+no timestamper. These tests used an isolated mixed SDK/vendor-plugin setup,
+not a verified production packaging configuration.
 The Thor `nvv4l2h264enc` B=2 stream is **not validated** merely because its
 elementary H.264 bitstream contains all input pictures.
 

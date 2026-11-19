@@ -1,5 +1,12 @@
 # Jetson Orin NX R35.3.1 B-frame investigation
 
+**Newer, separate platform result:** [Jetson AGX Orin R36.5.0, 19 November
+2026](jetson-orin-r36-timestamp-eos-2026-11-19.md). That system passes H.264
+and H.265 B-frame timestamp recovery using compatible upstream GStreamer
+timestampers, but still loses trailing B-frames for some input lengths. It
+does not retrospectively validate or fix the R35.3.1 irregular-picture
+association issue documented below.
+
 For platform/backend recommendations and the distinction between tested
 standalone encoding and native Dataset validation, see the
 [hardware compatibility table](../platforms.md#nvidia--jetson).
