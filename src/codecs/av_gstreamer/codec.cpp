@@ -367,6 +367,21 @@ std::optional<utils::Fraction> from_gst(GstClockTime t) {
     return utils::Fraction::nanoseconds(static_cast<std::int64_t>(t));
 }
 
+std::optional<utils::Fraction> stream_timestamp(const GstSegment* segment, GstClockTime t) {
+    if (!GST_CLOCK_TIME_IS_VALID(t))
+        return std::nullopt;
+    if (!segment || segment->format != GST_FORMAT_TIME)
+        throw std::runtime_error("GStreamer output has no time segment");
+    guint64 magnitude = 0;
+    const gint sign = gst_segment_to_stream_time_full(segment, GST_FORMAT_TIME, t, &magnitude);
+    if (!sign)
+        throw std::runtime_error("GStreamer timestamp cannot be converted to stream time");
+    if (magnitude > INT64_MAX)
+        throw std::overflow_error("GStreamer stream time exceeds signed range");
+    const auto ticks = static_cast<std::int64_t>(magnitude);
+    return utils::Fraction::nanoseconds(sign < 0 ? -ticks : ticks);
+}
+
 GstVideoFormat gst_pixel_format(mpds::ImageFormat format) {
     switch (format) {
     case mpds::ImageFormat::RGB24:
@@ -693,11 +708,8 @@ template <bool Encoding> class Pipeline {
     bool finishing = false;
     bool eos = false;
     std::optional<std::string> bus_error;
-    std::optional<utils::Fraction> first_input_pts;
+    bool input_started = false;
     utils::Fraction input_shift;
-    std::optional<utils::Fraction> output_threshold;
-    std::atomic<GstClockTime> drop_before{GST_CLOCK_TIME_NONE};
-    std::optional<utils::Fraction> output_shift;
 
     struct TimestampMapping {
         utils::Fraction exact;
@@ -743,22 +755,6 @@ template <bool Encoding> class Pipeline {
 
     void wake() {
         activity_->signal();
-    }
-
-    void update_drop_before() {
-        GstClockTime boundary = GST_CLOCK_TIME_NONE;
-        if (!Encoding && output_threshold) {
-            const auto relative = *output_threshold + input_shift;
-            if (relative >= utils::Fraction{}) {
-                try {
-                    boundary = to_gst(relative);
-                } catch (const std::overflow_error&) {
-                    // The codec runtime still enforces the exact rational
-                    // threshold when it drains decoded frames.
-                }
-            }
-        }
-        drop_before.store(boundary, std::memory_order_relaxed);
     }
 
     void send_direct_events(GstPad* pad) {
@@ -809,9 +805,8 @@ template <bool Encoding> class Pipeline {
         finishing = false;
         eos = false;
         bus_error.reset();
-        first_input_pts.reset();
+        input_started = false;
         input_shift = {};
-        output_shift.reset();
         timestamp_remap.clear();
         {
             std::lock_guard lock(key_request_mutex);
@@ -933,35 +928,6 @@ template <bool Encoding> class Pipeline {
                 auto* element = gst_element_factory_make(spec.factory.c_str(), nullptr);
                 if (!element)
                     throw std::runtime_error("GStreamer factory unavailable: " + spec.factory);
-                if (!Encoding &&
-                    (spec.factory == "videoconvert" || spec.factory == "cudaconvert")) {
-                    // Decode pre-roll for reference frames, but don't convert
-                    // pixels that the caller's output threshold will discard.
-                    // This probe is mode-independent and runs in the thread
-                    // pushing buffers through this pad.
-                    auto* pad = gst_element_get_static_pad(element, "sink");
-                    if (!pad) {
-                        gst_object_unref(element);
-                        throw std::runtime_error("GStreamer converter has no sink pad");
-                    }
-                    const auto probe = gst_pad_add_probe(
-                        pad, GST_PAD_PROBE_TYPE_BUFFER,
-                        [](GstPad*, GstPadProbeInfo* info, gpointer data) -> GstPadProbeReturn {
-                            auto* self = static_cast<Pipeline*>(data);
-                            const auto* buffer = GST_PAD_PROBE_INFO_BUFFER(info);
-                            const auto boundary =
-                                self->drop_before.load(std::memory_order_relaxed);
-                            return GST_CLOCK_TIME_IS_VALID(boundary) &&
-                                           GST_BUFFER_PTS_IS_VALID(buffer) &&
-                                           GST_BUFFER_PTS(buffer) < boundary
-                                       ? GST_PAD_PROBE_DROP : GST_PAD_PROBE_OK;
-                        }, this, nullptr);
-                    gst_object_unref(pad);
-                    if (!probe) {
-                        gst_object_unref(element);
-                        throw std::runtime_error("GStreamer decoder output probe failed");
-                    }
-                }
                 try {
                     if constexpr (Encoding) {
                         // Encoders exposing this control otherwise synthesize
@@ -1064,11 +1030,6 @@ void submit(Input input) {
         image = input.frame.image.get();
         timestamp = input.frame.timestamp;
         duration = input.frame.duration;
-        if (!duration && config.input_caps.framerate) {
-            const auto [num, den] = *config.input_caps.framerate;
-            if (num > 0)
-                duration = utils::Fraction(den, num);
-        }
         keyframe = input.key_frame;
         if (!image || image->width() == 0 || image->height() == 0)
             throw std::invalid_argument("invalid raw video frame");
@@ -1108,7 +1069,7 @@ void submit(Input input) {
     }
 
     auto shift = input_shift;
-    if (!first_input_pts) {
+    if (!input_started) {
         const auto earliest =
             decode_timestamp && *decode_timestamp < timestamp ? *decode_timestamp : timestamp;
         if (earliest < utils::Fraction{})
@@ -1183,11 +1144,10 @@ void submit(Input input) {
         if (!keyframe)
             GST_BUFFER_FLAG_SET(buffer, GST_BUFFER_FLAG_DELTA_UNIT);
     }
-    const bool first_input = !first_input_pts;
+    const bool first_input = !input_started;
     if (first_input) {
-        first_input_pts = timestamp;
+        input_started = true;
         input_shift = shift;
-        update_drop_before();
     }
     if constexpr (Encoding) {
         if (keyframe && !first_input) {
@@ -1264,62 +1224,28 @@ drain_filtered(std::optional<utils::Fraction> min_pts) {
             }
         }
         auto* buffer = gst_sample_get_buffer(sample.get());
-        auto pts = from_gst(GST_BUFFER_PTS(buffer));
+        const auto* segment = gst_sample_get_segment(sample.get());
+        auto pts = stream_timestamp(segment, GST_BUFFER_PTS(buffer));
         if (!pts)
             throw std::runtime_error("GStreamer output has no presentation timestamp");
-        auto dts = from_gst(GST_BUFFER_DTS(buffer));
+        auto dts = stream_timestamp(segment, GST_BUFFER_DTS(buffer));
         auto duration = from_gst(GST_BUFFER_DURATION(buffer));
-        if (!output_shift) {
-            // Encoder clocks may be shifted to accommodate reordered DTS.
-            output_shift = Encoding ? *pts - *first_input_pts : input_shift;
-        }
-        *pts = *pts - *output_shift;
-        // Encoders can shift the transport PTS by hours to make room for
-        // reordered DTS. Match after undoing that shift, not by raw GstClockTime.
-        const auto transport_pts =
-            Encoding ? to_gst(*pts + input_shift) : GST_BUFFER_PTS(buffer);
+        const auto transport_pts = to_gst(*pts);
         auto mapping = timestamp_remap.find(transport_pts);
         if constexpr (Encoding) {
-            if (mapping == timestamp_remap.end()) {
-                const auto next = timestamp_remap.lower_bound(transport_pts);
-                auto nearest = next;
-                if (next != timestamp_remap.begin()) {
-                    const auto previous = std::prev(next);
-                    const auto& [previous_pts, previous_mapping] = *previous;
-                    if (next == timestamp_remap.end()) {
-                        nearest = previous;
-                    } else {
-                        const auto& [next_pts, next_mapping] = *next;
-                        if (transport_pts - previous_pts <= next_pts - transport_pts)
-                            nearest = previous;
-                    }
-                }
-                if (nearest != timestamp_remap.end()) {
-                    const auto& [nearest_pts, nearest_mapping] = *nearest;
-                    const auto distance = transport_pts > nearest_pts
-                                              ? transport_pts - nearest_pts
-                                              : nearest_pts - transport_pts;
-                    if (distance <= 2)
-                        mapping = nearest;
-                }
-            }
+            if (mapping == timestamp_remap.end())
+                throw std::runtime_error(
+                    "GStreamer encoder output PTS does not match an input frame");
         }
+        *pts = *pts - input_shift;
         if (dts)
-            *dts = *dts - *output_shift;
+            *dts = *dts - input_shift;
         if (mapping != timestamp_remap.end()) {
-            auto& [mapped_pts, metadata] = *mapping;
-            const auto exact = metadata.exact - (Encoding ? input_shift : *output_shift);
-            if constexpr (Encoding) {
-                if (dts && *dts + input_shift >= utils::Fraction{}) {
-                    const auto transport_dts = to_gst(*dts + input_shift);
-                    const auto distance = transport_dts > mapped_pts
-                                              ? transport_dts - mapped_pts
-                                              : mapped_pts - transport_dts;
-                    if (distance <= 2)
-                        *dts = exact;
-                }
-            }
-            *pts = exact;
+            auto& metadata = mapping->second;
+            // Identical transport DTS/PTS represent the same exact source instant.
+            if (dts && *dts == *pts)
+                *dts = metadata.exact - input_shift;
+            *pts = metadata.exact - input_shift;
             if (metadata.duration)
                 duration = metadata.duration;
             if (--metadata.pending == 0)
@@ -1401,9 +1327,8 @@ bool rewind() {
     sync_segment_needed = true;
     finishing = false;
     eos = false;
-    first_input_pts.reset();
+    input_started = false;
     input_shift = {};
-    output_shift.reset();
     timestamp_remap.clear();
     {
         std::lock_guard lock(key_request_mutex);
@@ -1470,15 +1395,7 @@ void configure_input(const VideoConfig& source_config) {
     gst_caps_unref(caps);
 }
 
-void set_output_timestamp_threshold(
-    std::optional<utils::Fraction> timestamp) {
-    if constexpr (!Encoding) {
-        output_threshold = std::move(timestamp);
-        update_drop_before();
-    }
-}
 };
-
 
 std::exception_ptr aborted() {
     return std::make_exception_ptr(std::runtime_error("codec operation aborted"));
@@ -1722,8 +1639,6 @@ class Codec : public std::enable_shared_from_this<Codec<Input, Output>> {
         std::lock_guard lock(mutex_);
         check();
         threshold_ = timestamp;
-        if constexpr (std::is_same_v<Input, Packet>)
-            pipeline_->set_output_timestamp_threshold(timestamp);
         pipeline_->wake();
     }
 
@@ -1859,8 +1774,6 @@ class Codec : public std::enable_shared_from_this<Codec<Input, Output>> {
                                 auto next = change.create();
                                 if (change.decoder)
                                     next->configure_input(*change.decoder);
-                                if constexpr (std::is_same_v<Input, Packet>)
-                                    next->set_output_timestamp_threshold(codec->threshold_);
                                 codec->pipeline_ = std::move(next);
                                 codec->restart_ = [change]() {
                                     auto pipeline = change.create();
@@ -1878,9 +1791,6 @@ class Codec : public std::enable_shared_from_this<Codec<Input, Output>> {
                             } else if (!codec->pipeline_->rewind()) {
                                 // Preserve native decoder workers when safe.
                                 codec->pipeline_ = codec->restart_();
-                                if constexpr (std::is_same_v<Input, Packet>)
-                                    codec->pipeline_->set_output_timestamp_threshold(
-                                        codec->threshold_);
                             }
 
                             codec->idle_ = codec->commands_.empty();
@@ -2506,6 +2416,35 @@ std::string select_factory(std::string_view media, bool encoding, std::optional<
                            (device ? " on the requested device" : ""));
 }
 
+std::optional<std::string> select_timestamper(std::string_view media) {
+    using Factories = std::unique_ptr<GList, decltype(&gst_plugin_feature_list_free)>;
+    using Caps = std::unique_ptr<GstCaps, decltype(&gst_caps_unref)>;
+#if GST_CHECK_VERSION(1, 24, 0)
+    constexpr auto type = GST_ELEMENT_FACTORY_TYPE_TIMESTAMPER;
+#else
+    constexpr auto type = GST_ELEMENT_FACTORY_TYPE_ANY;
+#endif
+    Factories factories(gst_element_factory_list_get_elements(type, GST_RANK_MARGINAL),
+                        &gst_plugin_feature_list_free);
+    Caps caps(gst_caps_new_empty_simple(std::string(media).c_str()), &gst_caps_unref);
+    Factories compatible(
+        gst_element_factory_list_filter(factories.get(), caps.get(), GST_PAD_SINK, FALSE),
+        &gst_plugin_feature_list_free);
+    for (auto* item = compatible.get(); item; item = item->next) {
+        auto* factory = GST_ELEMENT_FACTORY(item->data);
+#if !GST_CHECK_VERSION(1, 24, 0)
+        const auto* klass = gst_element_factory_get_metadata(factory, GST_ELEMENT_METADATA_KLASS);
+        if (!klass || !std::strstr(klass, "Timestamper"))
+            continue;
+#endif
+        std::unique_ptr<GstPluginFeature, decltype(&gst_object_unref)> loaded(
+            gst_plugin_feature_load(GST_PLUGIN_FEATURE(factory)), gst_object_unref);
+        if (loaded)
+            return gst_plugin_feature_get_name(loaded.get());
+    }
+    return std::nullopt;
+}
+
 #ifdef MPDS_HAS_GSTREAMER_CUDA
 std::shared_ptr<GStreamerCudaContext> default_cuda_context(int device) {
     static std::mutex mutex;
@@ -2598,6 +2537,8 @@ GStreamerPipeline encoder_pipeline(const VideoConfig& config,
     }
     pipeline.elements.push_back(
         GStreamerElement{.factory = plugin, .properties = std::move(properties)});
+    if (auto timestamper = select_timestamper(media))
+        pipeline.elements.push_back(GStreamerElement{.factory = std::move(*timestamper)});
     GStreamerCaps output{.media_type = media};
     const auto identifier = codecs::detail::parse_video_codec_identifier(config.codec_id);
     if (media == "video/x-h264") {

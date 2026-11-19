@@ -7,6 +7,7 @@
 #include "mpds/container/mp4.hpp"
 #include "mpds/dataset.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <chrono>
@@ -168,6 +169,48 @@ void test_parallel_direct_encoders() {
     auto b = std::async(std::launch::async, [&] { run(*second, 1); });
     a.get();
     b.get();
+}
+
+void test_reordered_variable_timestamps() {
+    using namespace mpds::codecs;
+    using mpds::utils::Fraction;
+
+    auto encoder = make_gstreamer_encoder(
+        "x264enc", {.properties = {{"bframes", "2"}, {"key-int-max", "12"}}}, test_schedule());
+    encoder->configure({.codec_id = "", .width = 64, .height = 64});
+
+    std::vector<Fraction> expected;
+    for (int i = 0; i < 12; ++i) {
+        const auto pts = Fraction(5, 7) + Fraction(3 * i + i / 3, 75);
+        expected.push_back(pts);
+        auto pixels = Bytes(64 * 64 * 3 / 2, 128);
+        std::fill_n(pixels.begin(), 64 * 64, static_cast<std::uint8_t>(40 + i * 10));
+        encoder->encode(
+            {.image = mpds::test::image_from_luma(64, 64, std::move(pixels)), .timestamp = pts});
+    }
+    encoder->flush().get();
+
+    auto decoder = make_gstreamer_decoder({}, {}, test_schedule());
+    std::vector<Fraction> encoded;
+    bool reordered = false;
+    while (auto sample = encoder->try_receive()) {
+        if (!sample->packet)
+            throw std::runtime_error("x264enc omitted encoded packet");
+        encoded.push_back(sample->packet->timestamp);
+        reordered |= sample->packet->decode_timestamp &&
+                     *sample->packet->decode_timestamp != sample->packet->timestamp;
+        decoder->decode(std::move(*sample));
+    }
+    std::sort(encoded.begin(), encoded.end());
+    if (encoded != expected || !reordered)
+        throw std::runtime_error("x264enc changed variable presentation times or lost B-frames");
+
+    decoder->flush().get();
+    std::vector<Fraction> decoded;
+    while (auto frame = decoder->try_receive())
+        decoded.push_back(frame->timestamp);
+    if (decoded != expected)
+        throw std::runtime_error("GStreamer decoder changed variable presentation times");
 }
 
 void test_typed_ordered_reconfigure() {
@@ -966,5 +1009,6 @@ void test_main(int argc, char** argv) {
     test_gstreamer_codec_backend();
     test_typed_pending_flush_cancellation();
     test_parallel_direct_encoders();
+    test_reordered_variable_timestamps();
     test_typed_ordered_reconfigure();
 }
