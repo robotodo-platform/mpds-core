@@ -710,6 +710,8 @@ template <bool Encoding> class Pipeline {
     std::optional<std::string> bus_error;
     bool input_started = false;
     utils::Fraction input_shift;
+    std::optional<utils::Fraction> output_threshold;
+    std::atomic<GstClockTime> drop_before{GST_CLOCK_TIME_NONE};
 
     struct TimestampMapping {
         utils::Fraction exact;
@@ -755,6 +757,32 @@ template <bool Encoding> class Pipeline {
 
     void wake() {
         activity_->signal();
+    }
+
+    void update_drop_before() {
+        if constexpr (!Encoding) {
+            const auto boundary = output_threshold && input_started
+                                      ? to_gst(*output_threshold + input_shift)
+                                      : GST_CLOCK_TIME_NONE;
+            drop_before.store(boundary, std::memory_order_relaxed);
+        }
+    }
+
+    void set_output_timestamp_threshold(std::optional<utils::Fraction> timestamp) {
+        if constexpr (!Encoding) {
+            output_threshold = std::move(timestamp);
+            // Frames discarded at the converter never reach drain_filtered().
+            // Discard stale exact-PTS associations when the seek target moves.
+            if (output_threshold) {
+                for (auto it = timestamp_remap.begin(); it != timestamp_remap.end();) {
+                    if (it->second.exact - input_shift < *output_threshold)
+                        it = timestamp_remap.erase(it);
+                    else
+                        ++it;
+                }
+            }
+            update_drop_before();
+        }
     }
 
     void send_direct_events(GstPad* pad) {
@@ -807,6 +835,8 @@ template <bool Encoding> class Pipeline {
         bus_error.reset();
         input_started = false;
         input_shift = {};
+        output_threshold.reset();
+        drop_before.store(GST_CLOCK_TIME_NONE, std::memory_order_relaxed);
         timestamp_remap.clear();
         {
             std::lock_guard lock(key_request_mutex);
@@ -928,6 +958,50 @@ template <bool Encoding> class Pipeline {
                 auto* element = gst_element_factory_make(spec.factory.c_str(), nullptr);
                 if (!element)
                     throw std::runtime_error("GStreamer factory unavailable: " + spec.factory);
+                if constexpr (!Encoding) {
+                    if (spec.factory == "videoconvert" || spec.factory == "cudaconvert") {
+                        // Reference frames still reach the decoder, but discarded
+                        // preroll need not be color-converted. Compare in stream
+                        // time: timestamps on this pad may have a segment offset.
+                        auto* pad = gst_element_get_static_pad(element, "sink");
+                        if (!pad) {
+                            gst_object_unref(element);
+                            throw std::runtime_error("GStreamer converter has no sink pad");
+                        }
+                        const auto probe = gst_pad_add_probe(
+                            pad, GST_PAD_PROBE_TYPE_BUFFER,
+                            [](GstPad* pad, GstPadProbeInfo* info, gpointer data) {
+                                auto* self = static_cast<Pipeline*>(data);
+                                const auto boundary =
+                                    self->drop_before.load(std::memory_order_relaxed);
+                                const auto* buffer = GST_PAD_PROBE_INFO_BUFFER(info);
+                                if (!GST_CLOCK_TIME_IS_VALID(boundary) ||
+                                    !GST_BUFFER_PTS_IS_VALID(buffer))
+                                    return GST_PAD_PROBE_OK;
+                                auto* event = gst_pad_get_sticky_event(pad, GST_EVENT_SEGMENT, 0);
+                                if (!event)
+                                    return GST_PAD_PROBE_OK;
+                                const GstSegment* segment = nullptr;
+                                gst_event_parse_segment(event, &segment);
+                                guint64 magnitude = 0;
+                                const gint sign = segment && segment->format == GST_FORMAT_TIME
+                                                      ? gst_segment_to_stream_time_full(
+                                                            segment, GST_FORMAT_TIME,
+                                                            GST_BUFFER_PTS(buffer), &magnitude)
+                                                      : 0;
+                                gst_event_unref(event);
+                                return sign && (sign < 0 || magnitude < boundary)
+                                           ? GST_PAD_PROBE_DROP
+                                           : GST_PAD_PROBE_OK;
+                            },
+                            this, nullptr);
+                        gst_object_unref(pad);
+                        if (!probe) {
+                            gst_object_unref(element);
+                            throw std::runtime_error("GStreamer decoder output probe failed");
+                        }
+                    }
+                }
                 try {
                     if constexpr (Encoding) {
                         // Encoders exposing this control otherwise synthesize
@@ -1148,6 +1222,7 @@ void submit(Input input) {
     if (first_input) {
         input_started = true;
         input_shift = shift;
+        update_drop_before();
     }
     if constexpr (Encoding) {
         if (keyframe && !first_input) {
@@ -1329,6 +1404,7 @@ bool rewind() {
     eos = false;
     input_started = false;
     input_shift = {};
+    set_output_timestamp_threshold(std::nullopt);
     timestamp_remap.clear();
     {
         std::lock_guard lock(key_request_mutex);
@@ -1639,6 +1715,8 @@ class Codec : public std::enable_shared_from_this<Codec<Input, Output>> {
         std::lock_guard lock(mutex_);
         check();
         threshold_ = timestamp;
+        if constexpr (std::is_same_v<Input, Packet>)
+            pipeline_->set_output_timestamp_threshold(timestamp);
         pipeline_->wake();
     }
 
