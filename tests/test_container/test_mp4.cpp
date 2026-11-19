@@ -100,6 +100,35 @@ void test_main(int, char**) {
     const codecs::CodecConfig first = data_config("urn:example:array:v1", {0, 1, 255});
     const codecs::CodecConfig second = data_config("urn:example:array:v2", {3, 4, 5});
 
+    // The final packet's explicit duration must survive, including a
+    // single-sample track where no next DTS exists to infer its duration.
+    for (const int count : {1, 3}) {
+        auto timed = std::make_shared<utils::MemoryFile>();
+        {
+            MP4Container writer(timed, MP4Container::Mode::Write);
+            const auto track = add_data_track(writer, 1000, "duration");
+            for (int i = 0; i < count; ++i) {
+                auto sample = packet(i * 40, {static_cast<std::uint8_t>(i)});
+                sample.duration = ticks(13 + i);
+                writer.write(track, {.config = first, .packet = std::move(sample)});
+            }
+            for (const auto invalid : {utils::Fraction(-1, 1000), utils::Fraction(1, 3000),
+                                       utils::Fraction(std::int64_t(UINT32_MAX) + 1, 1000)}) {
+                auto sample = packet(count * 40, {0xff});
+                sample.duration = invalid;
+                rejects([&] { writer.write(track, {.packet = sample}); });
+                assert(writer.count_samples(track) == static_cast<std::size_t>(count));
+            }
+            writer.finalize();
+        }
+        MP4Container reader(timed);
+        for (int i = 0; i < count; ++i) {
+            const auto sample = reader.read(0, i).packet;
+            assert(sample->timestamp == ticks(i * 40));
+            assert(sample->duration == ticks(i + 1 == count ? 13 + i : 40));
+        }
+    }
+
     // An unknown description can coexist with a recognized one. The original
     // stsd indices and configuration transitions must remain intact.
     {

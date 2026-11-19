@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.26)
 project(mpds_core VERSION 0.1.0 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
@@ -12,7 +12,7 @@ else()
   list(FILTER MPDS_SOURCES EXCLUDE REGEX "/src/codecs/av_webcodecs/")
   set(GPAC_ARGS
     --isomedia-only --enable-dasher --static-build
-    --use-freetype=no --use-lzma=no
+    --use-freetype=no --disable-lzma
     --disable-dvb4linux --disable-alsa --disable-pulseaudio
     --disable-jack --disable-oss --use-curl=no --use-ssl=no
     --use-nghttp2=no --use-ngtcp2=no --use-nghttp3=no)
@@ -36,7 +36,7 @@ ExternalProject_Add(gpac_build
   CONFIGURE_COMMAND "${GPAC_SOURCE_DIR}/configure" "--prefix=${GPAC_PREFIX}" ${GPAC_ARGS}
   BUILD_COMMAND make lib
   INSTALL_COMMAND make install-lib
-  BUILD_BYPRODUCTS "${GPAC_PREFIX}/lib/libgpac_static.a"
+  INSTALL_BYPRODUCTS "${GPAC_PREFIX}/lib/libgpac_static.a"
   UPDATE_COMMAND "")
 add_library(mpds_gpac STATIC IMPORTED)
 set_target_properties(mpds_gpac PROPERTIES
@@ -75,6 +75,15 @@ else()
     target_link_libraries(mpds_core PRIVATE PkgConfig::GSTREAMER_CUDA CUDA::cuda_driver)
     target_compile_definitions(mpds_core PRIVATE MPDS_HAS_GSTREAMER_CUDA=1)
   endif()
+
+  if(APPLE)
+    set(mpds_origin "@loader_path")
+  else()
+    set(mpds_origin "$ORIGIN")
+  endif()
+  set_target_properties(mpds_core PROPERTIES
+    INSTALL_RPATH "${mpds_origin};${mpds_origin}/lib"
+    INSTALL_REMOVE_ENVIRONMENT_RPATH TRUE)
 
   install(TARGETS mpds_core
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"

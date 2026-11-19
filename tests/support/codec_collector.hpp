@@ -410,7 +410,12 @@ inline std::unique_ptr<CodecCollector> make_gstreamer_codec(Pipeline pipeline) {
         config, input_format);
     for (const auto& element : pipeline.elements)
         if (element.factory.ends_with("enc")) {
-            codec->set_dataset_selection("gstreamer:" + element.factory, element.properties);
+            auto properties = element.properties;
+            if (pipeline.input_caps.framerate) {
+                const auto [num, den] = *pipeline.input_caps.framerate;
+                properties.emplace("framerate", std::to_string(num) + "/" + std::to_string(den));
+            }
+            codec->set_dataset_selection("gstreamer:" + element.factory, std::move(properties));
         }
     return codec;
 }

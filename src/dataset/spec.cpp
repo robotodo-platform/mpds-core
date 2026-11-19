@@ -2,7 +2,6 @@
 #include "mpds/errors.hpp"
 #include <charconv>
 #include <limits>
-#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -193,27 +192,25 @@ DatasetSpecV2 parse_v2(const Json& document) {
 DatasetVersion DatasetVersion::parse(std::string_view version_text) {
     DatasetVersion result{};
     const std::array<unsigned*, 3> values = {&result.major, &result.minor, &result.patch};
-    std::size_t count = 0;
-    bool valid = true;
-
-    for (const auto part : version_text | std::views::split('.')) {
-        if (count == values.size()) {
-            valid = false;
-            break;
-        }
-
-        const std::string_view token(part.begin(), part.end());
+    auto remaining = version_text;
+    const auto invalid = [&] {
+        return std::invalid_argument("invalid MPDS dataset version: " + std::string(version_text));
+    };
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        const auto dot = remaining.find('.');
+        const bool last = i + 1 == values.size();
+        if ((dot == std::string_view::npos) != last)
+            throw invalid();
+        const auto token = remaining.substr(0, dot);
+        if (token.empty())
+            throw invalid();
         const auto [end, error] =
-            std::from_chars(token.data(), token.data() + token.size(), *values[count]);
-        if (error != std::errc{} || end != token.data() + token.size()) {
-            valid = false;
-            break;
-        }
-        ++count;
+            std::from_chars(token.data(), token.data() + token.size(), *values[i]);
+        if (error != std::errc{} || end != token.data() + token.size())
+            throw invalid();
+        if (!last)
+            remaining.remove_prefix(dot + 1);
     }
-
-    if (!valid || count != values.size())
-        throw std::invalid_argument("invalid MPDS dataset version: " + std::string(version_text));
 
     return result;
 }

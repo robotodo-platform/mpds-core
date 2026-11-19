@@ -150,6 +150,7 @@ set_tests_properties(mpds_av1_cpu_timing_tests PROPERTIES
   if(MPDS_TEST_JETSON_V4L2)
     add_test(NAME mpds_v4l2_rgb_gray_tests COMMAND ${codec_test} --v4l2-rgb-gray)
     add_test(NAME mpds_jetson_v4l2_tests COMMAND ${codec_test} --jetson-v4l2-b0)
+    add_test(NAME mpds_jetson_v4l2_vfr_tests COMMAND ${codec_test} --jetson-v4l2-vfr)
     if(MPDS_TEST_JETSON_BFRAMES)
       add_test(NAME mpds_jetson_v4l2_bframes_tests
         COMMAND ${codec_test} --jetson-v4l2-b2)
@@ -157,7 +158,7 @@ set_tests_properties(mpds_av1_cpu_timing_tests PROPERTIES
   endif()
   foreach(name IN ITEMS mpds_nvenc_rgb_gray_tests mpds_nvenc_cuda_handoff_tests
       mpds_nvidia_codec_tests mpds_nvidia_shared_cuda_tests
-      mpds_v4l2_rgb_gray_tests mpds_jetson_v4l2_tests
+      mpds_v4l2_rgb_gray_tests mpds_jetson_v4l2_tests mpds_jetson_v4l2_vfr_tests
       mpds_jetson_v4l2_bframes_tests)
     if(TEST ${name})
       set_tests_properties(${name} PROPERTIES LABELS hardware TIMEOUT 60 SKIP_RETURN_CODE 77

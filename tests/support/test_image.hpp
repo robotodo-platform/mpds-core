@@ -87,7 +87,7 @@ inline Bytes image_bytes(const Image& image) {
     const bool planar = format == ImageFormat::YUV420P || format == ImageFormat::NV12;
     const auto channels = format == ImageFormat::RGB24 ? 3u : 1u;
     if (!planar) {
-        const auto tensor = image.tensor();
+        const auto tensor = image.tensor()->to_cpu();
         const auto& view = tensor->view();
         if (view.device.device_type != kDLCPU || view.dtype.code != kDLUInt ||
             view.dtype.bits != 8 || view.dtype.lanes != 1)

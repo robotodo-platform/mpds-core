@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace mpds {
 class DatasetCodecRegistry;
@@ -31,7 +32,10 @@ struct GStreamerEncoderOptions {
     std::optional<Device> device;
     std::shared_ptr<GStreamerCudaContext> cuda_context;
     // Optional encoder-side raw format, independently of the image input format.
-    std::optional<std::string> pixel_format; // I420 or NV12
+    // When absent, GStreamer negotiates the encoder input format.
+    std::optional<std::string> pixel_format;
+    // Optional caller-supplied nominal rate; absent means variable/unspecified.
+    std::optional<std::pair<int, int>> framerate;
 };
 
 struct GStreamerDecoderOptions {

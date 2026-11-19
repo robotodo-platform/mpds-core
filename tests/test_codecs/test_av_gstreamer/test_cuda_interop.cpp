@@ -64,7 +64,7 @@ std::shared_ptr<const Image> cuda_image(int brightness) {
 
     auto tensor = Tensor::from_buffer(Buffer::wrap(gpu, reinterpret_cast<void*>(gpu->pointer),
                                pitch * (height - 1) + width * 3, {DeviceType::CUDA, 0}),
-                  {kDLUInt, 8, 1}, {height, width, 3}, {static_cast<std::int64_t>(pitch), 3, 1});
+                  {kDLUInt, 8, 1}, {height, width, 3}, std::vector<std::int64_t>{static_cast<std::int64_t>(pitch), 3, 1});
     return std::make_shared<TensorImage>(*tensor, ImageFormat::RGB24);
 }
 
@@ -77,7 +77,7 @@ std::shared_ptr<const Image> cpu_image(int brightness) {
 }
 
 void assert_cuda_pixels(const Tensor& tensor, int expected) {
-    const auto& view = tensor->view();
+    const auto& view = tensor.view();
     if (view.device.device_type != kDLCUDA || view.device.device_id != 0 || view.ndim != 3 ||
         view.dtype.bits != 8 || view.shape[0] != 180 || view.shape[1] != 320 || view.shape[2] != 3)
         throw std::runtime_error("NVDEC output is not CUDA RGB24");
@@ -125,12 +125,12 @@ void test_main(int, char**) {
     auto first =
         std::get<std::shared_ptr<const Image>>(reader->read(Timestamp(1, 25)).get().at("camera"))
             ->tensor();
-    assert_cuda_pixels(first, 60);
+    assert_cuda_pixels(*first, 60);
     auto last =
         std::get<std::shared_ptr<const Image>>(reader->read(Timestamp(5, 25)).get().at("camera"))
             ->tensor();
     reader->close().get();
     // The returned DLPack tensor keeps the decoder allocation alive.
-    assert_cuda_pixels(first, 60);
-    assert_cuda_pixels(last, 140);
+    assert_cuda_pixels(*first, 60);
+    assert_cuda_pixels(*last, 140);
 }

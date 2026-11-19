@@ -24,6 +24,7 @@ class IOContext {
     std::shared_ptr<utils::FileIO> file;
     std::uint64_t pos = 0;
     bool writable;
+    bool at_eof = false;
     std::exception_ptr io_failure;
 
     void check_io() const {
@@ -47,6 +48,7 @@ class IOContext {
             return nullptr;
         }
         self->pos = 0;
+        self->at_eof = false;
         return io;
     }
 
@@ -80,6 +82,7 @@ class IOContext {
                 return GF_BAD_PARAM;
 
             self->pos = target;
+            self->at_eof = false;
         } catch (...) {
             self->io_failure = std::current_exception();
             // GPAC's callback ABI is C. Never unwind a user FileIO exception
@@ -95,6 +98,8 @@ class IOContext {
         try {
             auto n = self->file->read_at(self->pos, {data, len});
             self->pos += n;
+            if (len && n < len)
+                self->at_eof = true;
             return static_cast<u32>(n);
         } catch (...) {
             self->io_failure = std::current_exception();
@@ -107,6 +112,7 @@ class IOContext {
         try {
             self->file->write_at(self->pos, {buffer, length});
             self->pos += length;
+            self->at_eof = false;
             return GF_OK;
         } catch (...) {
             self->io_failure = std::current_exception();
@@ -137,6 +143,7 @@ class IOContext {
                 self->pos += length;
             }
             self->file->write_at(offset, {buffer, length});
+            self->at_eof = false;
             return GF_OK;
         } catch (...) {
             self->io_failure = std::current_exception();
@@ -149,15 +156,11 @@ class IOContext {
     }
 
     static Bool eof(GF_FileIO* io) {
-        auto* s = ctx(io);
-        try {
-            return s->pos >= s->file->size() ? GF_TRUE : GF_FALSE;
-        } catch (...) {
-            s->io_failure = std::current_exception();
-            // EOF is boolean in GPAC's FileIO contract; an underlying error
-            // cannot be reported here, but must never escape the C callback.
-            return GF_TRUE;
-        }
+        // Match stdio's EOF indicator: a short read sets it, a seek clears
+        // it. GPAC asks this while parsing individual fields; querying the
+        // filesystem size here adds a stat syscall to those hot-path checks.
+        auto* self = ctx(io);
+        return (self->at_eof || self->io_failure) ? GF_TRUE : GF_FALSE;
     }
 };
 
@@ -844,6 +847,13 @@ void MP4Container::write_sample(TrackIndex index, Packet s, u32 description) {
     GF_ISOSample sample{};
     const auto pts = s.timestamp.ticks_exact(infos_[i].timescale);
     const auto dts = s.decode_timestamp.value_or(s.timestamp).ticks_exact(infos_[i].timescale);
+    std::optional<u32> duration;
+    if (s.duration) {
+        const auto ticks = s.duration->ticks_exact(infos_[i].timescale);
+        if (ticks < 0 || ticks > UINT32_MAX)
+            throw std::invalid_argument("invalid MP4 sample duration");
+        duration = static_cast<u32>(ticks);
+    }
     if (last_dts_[i].has_value() && dts < last_dts_[i].value())
         throw std::invalid_argument("DTS must be ordered");
     if (pts < 0)
@@ -865,6 +875,8 @@ void MP4Container::write_sample(TrackIndex index, Packet s, u32 description) {
     backend_->io.check_io();
     if (err != GF_OK)
         throw std::runtime_error(std::string("sample append failed: ") + gf_error_to_string(err));
+    if (duration && gf_isom_set_last_sample_duration(backend_->file, track, *duration) != GF_OK)
+        throw std::runtime_error("MP4 sample duration update failed");
     indices_[i].emplace_back(pts, static_cast<u32>(indices_[i].size() + 1));
     origins_[i] = origin;
     last_dts_[i] = dts;

@@ -286,33 +286,39 @@ void test_native_padded_image_input() {
 
 void test_native_nv12_input() {
     using namespace mpds::codecs;
-    for (const auto* raw : {"I420", "NV12"}) {
+    for (const auto* raw : {"I420", "NV12", "Y444"}) {
         auto encoder = make_gstreamer_encoder(
-            "x264enc", {.properties = {{"bframes", "0"}}, .pixel_format = raw}, test_schedule());
+            "x264enc", {.properties = {{"bframes", "0"}}, .pixel_format = raw, .framerate = std::pair{30, 1}}, test_schedule());
         encoder->configure({.codec_id = "", .width = 64, .height = 64});
         for (int i = 0; i < 8; ++i)
             encoder->encode({
                 .image = mpds::test::image_from_luma(64, 64, mpds::Bytes(64 * 64, i * 11)),
-                .timestamp = mpds::utils::Fraction(i, 25),
+                .timestamp = mpds::utils::Fraction(i, 30),
             });
         encoder->flush().get();
         std::vector<VideoSample> samples;
         while (auto sample = encoder->try_receive())
             samples.push_back(std::move(*sample));
         if (samples.size() != 8 || !samples[0].config)
-            throw std::runtime_error("requested YUV420 encoder input failed");
+            throw std::runtime_error("requested encoder input format failed");
         auto decoder = make_gstreamer_decoder({}, {}, test_schedule());
-        for (auto& sample : samples)
+        for (auto& sample : samples) {
+            if (!sample.packet || sample.packet->duration != mpds::utils::Fraction(1, 30))
+                throw std::runtime_error("encoder lost exact nominal frame duration");
             decoder->decode(std::move(sample));
+        }
         decoder->flush().get();
         int received = 0;
         while (auto frame = decoder->try_receive()) {
+            if (frame->timestamp != mpds::utils::Fraction(received, 30) ||
+                frame->duration != mpds::utils::Fraction(1, 30))
+                throw std::runtime_error("decoder lost exact frame timing");
             if (!frame->image || frame->image->format() != mpds::ImageFormat::RGB)
                 throw std::runtime_error("decoder did not return RGB logical Image");
             ++received;
         }
         if (received != 8)
-            throw std::runtime_error("YUV420 encoder output did not round-trip");
+            throw std::runtime_error("requested encoder format did not round-trip");
     }
 }
 
@@ -359,14 +365,14 @@ void test_native_planar_images() {
             if (!image || image->format() != format || image->width() != width ||
                 image->height() != height)
                 throw std::runtime_error("decoded planar Image has wrong format/dimensions");
-            if (!image || image->format() != format || image->width() != width ||
-                image->height() != height)
-                throw std::runtime_error("decoded planar Image has wrong format/dimensions");
-            const auto tensor = image->tensor();
-            const auto& view = tensor->view();
-            if (view.ndim != 3 || view.shape[0] != height || view.shape[1] != width ||
-                view.shape[2] != 3 || view.device.device_type != kDLCPU)
-                throw std::runtime_error("native planar frame conversion is not RGB24");
+            bool rejected = false;
+            try {
+                (void)image->tensor();
+            } catch (const std::logic_error&) {
+                rejected = true;
+            }
+            if (!rejected)
+                throw std::runtime_error("planar tensor access implicitly converted image format");
             const auto bytes = mpds::test::image_bytes(image);
             if (bytes.size() != width * height * 3 / 2 ||
                 std::abs(int(bytes.front()) - (30 + static_cast<int>(i) * 30)) > 12)
@@ -440,6 +446,8 @@ void test_nvenc_rgb_gray_inputs(bool v4l2 = false) {
         decoder->flush().get();
         int decoded = 0;
         while (auto frame = decoder->try_receive()) {
+            if (frame->timestamp != mpds::utils::Fraction(decoded, 25))
+                throw std::runtime_error("NVENC changed input presentation timestamps");
             if (!frame->image || frame->image->format() != mpds::ImageFormat::RGB24)
                 throw std::runtime_error("NVENC RGB/Gray input decoded incorrectly");
             const auto tensor = frame->image->tensor();
@@ -579,8 +587,12 @@ void test_nvenc_native_cuda_handoff() {
 
 void test_nvidia_dataset_roundtrip(
     int bframes, const std::shared_ptr<mpds::codecs::GStreamerCudaContext>& shared_context = {},
-    bool v4l2 = false) {
+    bool v4l2 = false, bool irregular = false) {
     constexpr int width = 320, height = 180, frames = 18, origin = 11;
+    const auto timestamp = [irregular](int i) {
+        return mpds::Timestamp(i + origin, 25) +
+               (irregular && i % 2 ? mpds::Timestamp(1, 1001) : mpds::Timestamp{});
+    };
     constexpr auto frame_size = width * height * 3 / 2;
     constexpr auto decoded_frame_size = width * height * 3; // Dataset column uses RGB24.
     gst_init(nullptr, nullptr);
@@ -622,6 +634,7 @@ void test_nvidia_dataset_roundtrip(
             bframes ? std::map<std::string, std::string>{{"iframeinterval", "8"},
                                                          {"idrinterval", "8"},
                                                          {"num-B-Frames", std::to_string(bframes)},
+                                                         {"num-Ref-Frames", "2"},
                                                          {"profile", "2"}}
                     : std::map<std::string, std::string>{
                           {"iframeinterval", "8"}, {"idrinterval", "8"}, {"num-B-Frames", "0"}};
@@ -662,7 +675,7 @@ void test_nvidia_dataset_roundtrip(
     {
         mpds::test::DatasetFixture writer(file, mpds::container::MP4Container::Mode::Write);
         mpds::container::TrackInfo track;
-        track.timescale = 25000;
+        track.timescale = irregular ? 25025 : 25000;
         writer
             .add_track("camera", track,
                        std::shared_ptr<mpds::test::CodecCollector>(
@@ -672,7 +685,7 @@ void test_nvidia_dataset_roundtrip(
             mpds::Bytes pixels(frame_size, 128);
             std::fill_n(pixels.begin(), width * height, static_cast<std::uint8_t>(25 + i * 9));
             writer
-                .write(mpds::Timestamp(i + origin, 25),
+                .write(timestamp(i),
                        {{"camera", mpds::test::image_from_luma(width, height, std::move(pixels))}})
                 .get();
         }
@@ -682,7 +695,9 @@ void test_nvidia_dataset_roundtrip(
     auto container = std::make_shared<mpds::container::MP4Container>(file);
     if (container->count_samples(0) != frames ||
         std::get<mpds::codecs::VideoConfig>(*container->read(0, 0).config).codec_privdata.empty())
-        throw std::runtime_error("NVENC did not produce an MP4 AVC stream");
+        throw std::runtime_error("NVENC did not produce a complete MP4 AVC stream: " +
+                                 std::to_string(container->count_samples(0)) + " / " +
+                                 std::to_string(frames) + " samples");
     if (bframes > 0) {
         bool reordered = false;
         for (std::size_t i = 0; i < frames; ++i) {
@@ -695,6 +710,33 @@ void test_nvidia_dataset_roundtrip(
                 "hardware B-frame stream lacks reordered PTS/DTS; its MP4 presentation order "
                 "cannot be trusted");
     }
+    if (!v4l2) {
+        // Check the decoder independently of the color-conversion algorithm.
+        // NV12 -> I420 only rearranges chroma planes; decoded YUV must match
+        // the independent software decoder exactly, including B-frame order.
+        auto decode_yuv = [&](const char* plugin) {
+            auto codec = mpds::codecs::make_gstreamer_decoder(plugin, {}, test_schedule());
+            codec->set_output_format(mpds::ImageFormat::YUV420P);
+            for (int i = 0; i < frames; ++i) {
+                auto stored = container->read(0, i, i == 0);
+                mpds::codecs::VideoSample sample{.packet = std::move(stored.packet)};
+                if (stored.config)
+                    sample.config = std::get<mpds::codecs::VideoConfig>(*stored.config);
+                codec->decode(std::move(sample));
+            }
+            codec->flush().get();
+            std::vector<mpds::Bytes> values;
+            while (auto frame = codec->try_receive())
+                values.push_back(mpds::test::image_bytes(frame->image));
+            codec->close();
+            return values;
+        };
+        const auto software_yuv = decode_yuv("avdec_h264");
+        const auto hardware_yuv = decode_yuv("nvh264dec");
+        if (software_yuv.size() != frames || hardware_yuv != software_yuv)
+            throw std::runtime_error("NVDEC YUV differs from independent software H264");
+    }
+
     // Independently decode the *same compressed MP4* with software H.264,
     // including its B-frame ordering. NVDEC is compared to this reference
     // frame-by-frame, not only to a tolerant top-left pixel marker.
@@ -714,7 +756,7 @@ void test_nvidia_dataset_roundtrip(
                               mpds::test::make_gstreamer_codec(std::move(sw_decoder))))
             .get();
         for (int i = 0; i < frames; ++i) {
-            const auto row = software.read(mpds::Timestamp(i + origin, 25)).get();
+            const auto row = software.read(timestamp(i)).get();
             reference.push_back(mpds::test::image_bytes(row.at("camera")));
         }
         software.close().get();
@@ -726,7 +768,7 @@ void test_nvidia_dataset_roundtrip(
             std::shared_ptr<mpds::test::CodecCollector>(mpds::test::make_gstreamer_codec(decoder)))
         .get();
     const auto check = [&](int i) {
-        const auto row = reader.read(mpds::Timestamp(i + origin, 25)).get();
+        const auto row = reader.read(timestamp(i)).get();
         const auto pixels = mpds::test::image_bytes(row.at("camera"));
         if (pixels.size() != decoded_frame_size || reference[i].size() != pixels.size())
             throw std::runtime_error("NVDEC RGB24 frame size mismatch at " + std::to_string(i) +
@@ -880,6 +922,10 @@ void test_gstreamer_codec_backend() {
 }
 
 void test_main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--jetson-v4l2-vfr") {
+        test_nvidia_dataset_roundtrip(0, {}, true, true);
+        return;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--nvenc-cuda-handoff") {
         test_nvenc_native_cuda_handoff();
         return;

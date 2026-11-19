@@ -97,6 +97,7 @@ inline bool is_hevc(VideoSampleEntry entry) noexcept {
 
 #include "../../utils/async_event.hpp"
 
+#include "contexts.hpp"
 #include "image.hpp"
 #include "mpds/codecs/av_gstreamer.hpp"
 #include "mpds/errors.hpp"
@@ -106,6 +107,7 @@ inline bool is_hevc(VideoSampleEntry entry) noexcept {
 #include <gst/gst.h>
 #include <gst/pbutils/pbutils.h>
 #include <gst/video/video.h>
+#include <gst/video/gstvideoencoder.h>
 #ifdef MPDS_HAS_GSTREAMER_CUDA
 #include "../../utils/cuda_sync.hpp"
 #include <gst/cuda/gstcudacontext.h>
@@ -147,29 +149,8 @@ std::shared_ptr<const Tensor> GStreamerImage::tensor() const {
                   !gst_caps_features_contains(features, GST_CAPS_FEATURE_MEMORY_SYSTEM_MEMORY)))
         throw std::logic_error("tensor() cannot implicitly download hardware video memory");
 
-    if (format_ == ImageFormat::YUV420P || format_ == ImageFormat::NV12) {
-        if (cuda)
-            throw std::logic_error("CUDA planar tensor conversion requires GStreamer cudaconvert");
-        auto target = std::unique_ptr<GstCaps, decltype(&gst_caps_unref)>(
-            gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, "RGB", "width", G_TYPE_INT,
-                                static_cast<int>(width()), "height", G_TYPE_INT,
-                                static_cast<int>(height()), nullptr),
-            gst_caps_unref);
-        GError* error = nullptr;
-        auto* converted =
-            gst_video_convert_sample(sample_.get(), target.get(), 5 * GST_SECOND, &error);
-        if (!converted) {
-            const std::string reason = error ? error->message : "unknown error";
-            if (error)
-                g_error_free(error);
-            throw std::runtime_error("GStreamer tensor color conversion failed: " + reason);
-        }
-        auto owner = std::shared_ptr<GstSample>(converted, gst_sample_unref);
-        GstVideoInfo info{};
-        if (!gst_video_info_from_caps(&info, gst_sample_get_caps(owner.get())))
-            throw std::runtime_error("converted Image has invalid caps");
-        return GStreamerImage(std::move(owner), info, ImageFormat::RGB24).tensor();
-    }
+    if (format_ == ImageFormat::YUV420P || format_ == ImageFormat::NV12)
+        throw std::logic_error("planar Image has no single tensor view; color conversion is not implicit");
 
     struct Mapping {
         std::shared_ptr<GstSample> sample;
@@ -720,6 +701,7 @@ template <bool Encoding> class Pipeline {
 
     struct TimestampMapping {
         utils::Fraction exact;
+        std::optional<utils::Fraction> duration;
         std::size_t pending = 0;
     };
 
@@ -884,6 +866,7 @@ template <bool Encoding> class Pipeline {
         gst_bus_set_sync_handler(
             bus,
             [](GstBus*, GstMessage* message, gpointer context) -> GstBusSyncReply {
+                detail::cuda_contexts().handle(message);
                 if (GST_MESSAGE_TYPE(message) == GST_MESSAGE_ERROR ||
                     GST_MESSAGE_TYPE(message) == GST_MESSAGE_EOS) {
                     static_cast<Pipeline*>(context)->wake();
@@ -950,7 +933,8 @@ template <bool Encoding> class Pipeline {
                 auto* element = gst_element_factory_make(spec.factory.c_str(), nullptr);
                 if (!element)
                     throw std::runtime_error("GStreamer factory unavailable: " + spec.factory);
-                if (!Encoding && spec.factory == "videoconvert") {
+                if (!Encoding &&
+                    (spec.factory == "videoconvert" || spec.factory == "cudaconvert")) {
                     // Decode pre-roll for reference frames, but don't convert
                     // pixels that the caller's output threshold will discard.
                     // This probe is mode-independent and runs in the thread
@@ -979,6 +963,19 @@ template <bool Encoding> class Pipeline {
                     }
                 }
                 try {
+                    if constexpr (Encoding) {
+                        // Encoders exposing this control otherwise synthesize
+                        // capture timestamps from a nominal frame rate. MPDS
+                        // supplies exact PTS, including variable frame timing.
+                        if (GST_IS_VIDEO_ENCODER(element) &&
+                            !spec.properties.contains("copy-timestamp")) {
+                            const auto* control = g_object_class_find_property(
+                                G_OBJECT_GET_CLASS(element), "copy-timestamp");
+                            if (control && G_PARAM_SPEC_VALUE_TYPE(control) == G_TYPE_BOOLEAN &&
+                                (control->flags & G_PARAM_WRITABLE))
+                                g_object_set(element, "copy-timestamp", TRUE, nullptr);
+                        }
+                    }
                     configure_element(element, spec);
                 } catch (...) {
                     gst_object_unref(element);
@@ -1067,6 +1064,11 @@ void submit(Input input) {
         image = input.frame.image.get();
         timestamp = input.frame.timestamp;
         duration = input.frame.duration;
+        if (!duration && config.input_caps.framerate) {
+            const auto [num, den] = *config.input_caps.framerate;
+            if (num > 0)
+                duration = utils::Fraction(den, num);
+        }
         keyframe = input.key_frame;
         if (!image || image->width() == 0 || image->height() == 0)
             throw std::invalid_argument("invalid raw video frame");
@@ -1119,7 +1121,8 @@ void submit(Input input) {
         to_gst(decode_timestamp ? std::optional(*decode_timestamp + shift) : std::nullopt);
     const auto gst_duration = to_gst(duration);
     const auto [it, inserted] =
-        timestamp_remap.try_emplace(pts, TimestampMapping{timestamp + shift, 0});
+        timestamp_remap.try_emplace(
+            pts, TimestampMapping{.exact = timestamp + shift, .duration = duration});
     auto& [transport_time, mapping] = *it;
     if (!inserted && mapping.exact != timestamp + shift)
         throw std::invalid_argument("distinct presentation times collide on GstClockTime");
@@ -1317,6 +1320,8 @@ drain_filtered(std::optional<utils::Fraction> min_pts) {
                 }
             }
             *pts = exact;
+            if (metadata.duration)
+                duration = metadata.duration;
             if (--metadata.pending == 0)
                 timestamp_remap.erase(mapping);
         }
@@ -1509,9 +1514,14 @@ class Codec : public std::enable_shared_from_this<Codec<Input, Output>> {
 
     using Change = Reconfigure<Input, Output>;
 
-    explicit Codec(utils::Schedule schedule) : schedule_(schedule ? std::move(schedule)
-                                                                  : backend_schedule()) {
-
+    explicit Codec(utils::Schedule schedule) {
+        if (!schedule) {
+            // Our task-pool dispatcher is deferred by construction. Do not
+            // dispatch a throwaway task to validate it for every codec.
+            schedule_ = backend_schedule();
+            return;
+        }
+        schedule_ = std::move(schedule);
         const auto caller = std::this_thread::get_id();
         auto dispatching = std::make_shared<std::atomic<bool>>(true);
         try {
@@ -2444,42 +2454,51 @@ std::string select_factory(std::string_view media, bool encoding, std::optional<
         if (described)
             encoded.reset(gst_caps_intersect(encoded.get(), described.get()));
     }
-    Factories matching(gst_element_factory_list_filter(factories.get(), encoded.get(),
-                                                       encoding ? GST_PAD_SRC : GST_PAD_SINK,
-                                                       FALSE),
-                       &gst_plugin_feature_list_free);
     Caps raw(gst_caps_from_string("video/x-raw(ANY)"), &gst_caps_unref);
     if (config.width)
         gst_caps_set_simple(raw.get(), "width", G_TYPE_INT, static_cast<int>(config.width), nullptr);
     if (config.height)
         gst_caps_set_simple(raw.get(), "height", G_TYPE_INT, static_cast<int>(config.height), nullptr);
-    Factories candidates(gst_element_factory_list_filter(matching.get(), raw.get(),
-                                                         encoding ? GST_PAD_SINK : GST_PAD_SRC,
-                                                         FALSE),
-                         &gst_plugin_feature_list_free);
-    for (auto* item = candidates.get(); item; item = item->next) {
+    // The list is already ranked. Check candidates in that order and stop at
+    // the first usable factory instead of building complete matching lists.
+    for (auto* item = factories.get(); item; item = item->next) {
         auto* factory = GST_ELEMENT_FACTORY(item->data);
+        const auto backend = nvidia_backend(
+            gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory)));
+        if (device && (device->type == DeviceType::CPU
+                ? backend != NvidiaBackend::None ||
+                  gst_element_factory_list_is_type(factory, GST_ELEMENT_FACTORY_TYPE_HARDWARE)
+                : backend == NvidiaBackend::None))
+            continue;
+        const bool accepts_encoded = encoding
+            ? gst_element_factory_can_src_any_caps(factory, encoded.get())
+            : gst_element_factory_can_sink_any_caps(factory, encoded.get());
+        if (!accepts_encoded)
+            continue;
+        const bool accepts_raw = encoding
+            ? gst_element_factory_can_sink_any_caps(factory, raw.get())
+            : gst_element_factory_can_src_any_caps(factory, raw.get());
+        if (!accepts_raw)
+            continue;
         const auto* name = gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory));
-        if (device && device->type == DeviceType::CPU &&
-            gst_element_factory_list_is_type(factory, GST_ELEMENT_FACTORY_TYPE_HARDWARE))
-            continue;
-        if (device && device->type == DeviceType::CUDA &&
-            nvidia_backend(name) == NvidiaBackend::None)
-            continue;
         std::string selected;
         try {
             selected = select_device_plugin(name, device);
         } catch (const std::invalid_argument&) {
             continue;
         }
-        auto* element = gst_element_factory_make(selected.c_str(), nullptr);
-        if (!element)
+        // Registry entries can outlive a plugin's availability (for example,
+        // when GPU visibility changes). Load its feature without constructing
+        // an element or transitioning a throwaway decoder through READY/NULL.
+        std::unique_ptr<GstElementFactory, decltype(&gst_object_unref)> selected_factory(
+            gst_element_factory_find(selected.c_str()), gst_object_unref);
+        std::unique_ptr<GstPluginFeature, decltype(&gst_object_unref)> loaded(
+            selected_factory ? gst_plugin_feature_load(GST_PLUGIN_FEATURE(selected_factory.get()))
+                             : nullptr,
+            gst_object_unref);
+        if (!loaded)
             continue;
-        const auto state = gst_element_set_state(element, GST_STATE_READY);
-        gst_element_set_state(element, GST_STATE_NULL);
-        gst_object_unref(element);
-        if (state != GST_STATE_CHANGE_FAILURE)
-            return selected;
+        return selected;
     }
     throw UnsupportedError(std::string("no GStreamer ") + (encoding ? "encoder" : "decoder") +
                            " available for " +
@@ -2529,83 +2548,56 @@ GStreamerPipeline encoder_pipeline(const VideoConfig& config,
         .strings = {{"format", format}},
         .integers = {{"width", static_cast<int>(config.width)},
                      {"height", static_cast<int>(config.height)}},
+        .framerate = options.framerate,
     };
     GStreamerPipeline pipeline{
         .input_caps = std::move(raw),
         .cuda_context = selected_cuda_context(options, plugin),
     };
+    std::unique_ptr<GstElementFactory, decltype(&gst_object_unref)> factory(
+        gst_element_factory_find(plugin.c_str()), gst_object_unref);
     auto properties = options.properties;
-    if (options.pixel_format.has_value() && options.pixel_format != "I420" &&
-        options.pixel_format != "NV12")
-        throw std::invalid_argument("unsupported GStreamer encoder pixel format");
+    if (options.pixel_format &&
+        gst_video_format_from_string(options.pixel_format->c_str()) == GST_VIDEO_FORMAT_UNKNOWN)
+        throw std::invalid_argument("unknown GStreamer encoder pixel format");
     const auto backend = nvidia_backend(plugin);
     const bool v4l2 = backend == NvidiaBackend::V4L2;
     const bool nvcodec = backend == NvidiaBackend::NvCodec;
-    const bool native_nv12 = v4l2 || nvcodec;
-    if (native_nv12 && options.pixel_format.has_value() && options.pixel_format != "NV12")
-        throw std::invalid_argument("selected hardware encoder requires NV12 input");
-    const auto* selected_format = native_nv12                    ? "NV12"
-                                  : !options.pixel_format.has_value() ? "I420"
-                                                                 : options.pixel_format->c_str();
+    GStreamerCaps converted{.media_type = "video/x-raw"};
+    if (options.pixel_format)
+        converted.strings.emplace_back("format", *options.pixel_format);
     if (nvcodec) {
-        // cudaupload accepts both system-memory and CUDA-backed frames.
-        // cudaconvert handles format negotiation in CUDA memory, allowing
-        // the same encoder to consume CPU RGB/Gray and native CUDA RGB/NV12.
         if (config.input_format == ImageFormat::GRAY8)
-            pipeline.elements.push_back(GStreamerElement{
-                .factory = "videoconvert",
-                .output_caps =
-                    GStreamerCaps{
-                        .media_type = "video/x-raw",
-                        .strings = {{"format", "RGB"}},
-                    },
-            });
+            pipeline.elements.push_back(GStreamerElement{.factory = "videoconvert"});
         std::map<std::string, std::string> cuda_properties;
         if (options.device && options.device->type == DeviceType::CUDA)
             cuda_properties.emplace("cuda-device-id", std::to_string(options.device->index));
         pipeline.elements.push_back(
             GStreamerElement{.factory = "cudaupload", .properties = cuda_properties});
+        converted.memory_feature = "memory:CUDAMemory";
         pipeline.elements.push_back(GStreamerElement{
-            .factory = "cudaconvert",
-            .properties = std::move(cuda_properties),
-            .output_caps =
-                GStreamerCaps{
-                    .media_type = "video/x-raw",
-                    .strings = {{"format", selected_format}},
-                    .memory_feature = "memory:CUDAMemory",
-                },
+            .factory = "cudaconvert", .properties = std::move(cuda_properties),
+            .output_caps = std::move(converted),
         });
-    } else if (v4l2 && config.input_format == ImageFormat::RGB24) {
-        // Let GStreamer choose the format shared by the CPU converter and the
-        // hardware uploader instead of converting RGB to NV12 on the CPU.
+    } else if (v4l2) {
         pipeline.elements.push_back(GStreamerElement{.factory = "videoconvert"});
-    } else if (std::strcmp(format, selected_format) != 0)
+        converted.memory_feature = "memory:NVMM";
         pipeline.elements.push_back(GStreamerElement{
-            .factory = "videoconvert",
-            .output_caps =
-                GStreamerCaps{
-                    .media_type = "video/x-raw",
-                    .strings = {{"format", selected_format}},
-                },
+            .factory = "nvvidconv", .output_caps = std::move(converted),
         });
-    if (v4l2)
-        pipeline.elements.push_back(GStreamerElement{
-            .factory = "nvvidconv",
-            .output_caps =
-                GStreamerCaps{
-                    .media_type = "video/x-raw",
-                    .strings = {{"format", "NV12"}},
-                    .memory_feature = "memory:NVMM",
-                },
-        });
+    } else {
+        auto incoming = std::unique_ptr<GstCaps, decltype(&gst_caps_unref)>(
+            build_caps(pipeline.input_caps), gst_caps_unref);
+        const bool accepts_input = factory &&
+            gst_element_factory_can_sink_all_caps(factory.get(), incoming.get());
+        if (!accepts_input || (options.pixel_format && *options.pixel_format != format))
+            pipeline.elements.push_back(GStreamerElement{
+                .factory = "videoconvert",
+                .output_caps = options.pixel_format ? std::optional(converted) : std::nullopt,
+            });
+    }
     pipeline.elements.push_back(
         GStreamerElement{.factory = plugin, .properties = std::move(properties)});
-    if (media == "video/x-h264")
-        pipeline.elements.push_back(GStreamerElement{.factory = "h264parse"});
-    else if (media == "video/x-h265")
-        pipeline.elements.push_back(GStreamerElement{.factory = "h265parse"});
-    else if (media == "video/x-av1")
-        pipeline.elements.push_back(GStreamerElement{.factory = "av1parse"});
     GStreamerCaps output{.media_type = media};
     const auto identifier = codecs::detail::parse_video_codec_identifier(config.codec_id);
     if (media == "video/x-h264") {
@@ -2622,6 +2614,18 @@ GStreamerPipeline encoder_pipeline(const VideoConfig& config,
                           {"alignment", "au"}};
     } else if (media == "video/x-av1")
         output.strings = {{"stream-format", "obu-stream"}};
+    if (media == "video/x-h264" || media == "video/x-h265") {
+        // AVC/HEVC encoders that already expose the required MP4 access units
+        // negotiate directly with the sink; a parser would duplicate framing.
+        auto required = std::unique_ptr<GstCaps, decltype(&gst_caps_unref)>(
+            build_caps(output), gst_caps_unref);
+        if (!factory || !gst_element_factory_can_src_all_caps(factory.get(), required.get()))
+            pipeline.elements.push_back(GStreamerElement{
+                .factory = media == "video/x-h264" ? "h264parse" : "h265parse"});
+    } else if (media == "video/x-av1") {
+        // OBU-stream caps alone do not guarantee an AV1 configuration record.
+        pipeline.elements.push_back(GStreamerElement{.factory = "av1parse"});
+    }
     pipeline.output_caps = std::move(output);
     return pipeline;
 }
@@ -2667,21 +2671,33 @@ GStreamerPipeline decoder_pipeline(const VideoConfig& config,
     const auto backend = nvidia_backend(plugin);
     // Device selects the hardware decoder. Output memory depends on the
     // implementation: Jetson V4L2 decoders produce NVMM, not CUDA allocations.
-    const bool cuda_output = backend == NvidiaBackend::NvCodec && options.device &&
-                             options.device->type == DeviceType::CUDA;
+#ifdef MPDS_HAS_GSTREAMER_CUDA
+    constexpr bool native_cuda_memory = true;
+#else
+    constexpr bool native_cuda_memory = false;
+#endif
+    const bool cuda_output = backend == NvidiaBackend::NvCodec &&
+                             (options.device ? options.device->type == DeviceType::CUDA
+                                             : native_cuda_memory);
     initialize();
     using Factories = std::unique_ptr<GList, decltype(&gst_plugin_feature_list_free)>;
     std::unique_ptr<GstCaps, decltype(&gst_caps_unref)> encoded(
         build_caps(pipeline.input_caps), &gst_caps_unref);
-    Factories parsers(gst_element_factory_list_get_elements(
-                          GST_ELEMENT_FACTORY_TYPE_PARSER, GST_RANK_MARGINAL),
-                      &gst_plugin_feature_list_free);
-    Factories compatible(gst_element_factory_list_filter(
-                             parsers.get(), encoded.get(), GST_PAD_SINK, FALSE),
-                         &gst_plugin_feature_list_free);
-    if (compatible)
-        pipeline.elements.push_back(GStreamerElement{
-            .factory = gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(compatible->data))});
+    // A parser is only an adapter when the decoder cannot consume the
+    // declared packet caps itself. Do not parse already-compatible streams.
+    std::unique_ptr<GstElementFactory, decltype(&gst_object_unref)> decoder(
+        gst_element_factory_find(plugin.c_str()), gst_object_unref);
+    if (!decoder || !gst_element_factory_can_sink_all_caps(decoder.get(), encoded.get())) {
+        Factories parsers(gst_element_factory_list_get_elements(
+                              GST_ELEMENT_FACTORY_TYPE_PARSER, GST_RANK_MARGINAL),
+                          &gst_plugin_feature_list_free);
+        Factories compatible(gst_element_factory_list_filter(
+                                 parsers.get(), encoded.get(), GST_PAD_SINK, FALSE),
+                             &gst_plugin_feature_list_free);
+        if (compatible)
+            pipeline.elements.push_back(GStreamerElement{
+                .factory = gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(compatible->data))});
+    }
     if (backend == NvidiaBackend::V4L2) {
         pipeline.elements.push_back(
             GStreamerElement{.factory = plugin, .properties = std::move(properties)});
@@ -2690,7 +2706,6 @@ GStreamerPipeline decoder_pipeline(const VideoConfig& config,
             .output_caps =
                 GStreamerCaps{
                     .media_type = "video/x-raw",
-                    .strings = {{"format", "I420"}},
                 },
         });
     } else if (backend == NvidiaBackend::NvCodec) {
@@ -2768,6 +2783,20 @@ void register_av_gstreamer(DatasetCodecRegistry& registry) {
                 if (auto found = settings.properties.find("pixel_format");
                     found != settings.properties.end()) {
                     settings.pixel_format = std::move(found->second);
+                    settings.properties.erase(found);
+                }
+                if (auto found = settings.properties.find("framerate");
+                    found != settings.properties.end()) {
+                    initialize();
+                    GValue value = G_VALUE_INIT;
+                    g_value_init(&value, GST_TYPE_FRACTION);
+                    const bool parsed = gst_value_deserialize(&value, found->second.c_str());
+                    const auto num = parsed ? gst_value_get_fraction_numerator(&value) : -1;
+                    const auto den = parsed ? gst_value_get_fraction_denominator(&value) : 0;
+                    g_value_unset(&value);
+                    if (!parsed || num < 0 || den <= 0)
+                        throw std::invalid_argument("invalid GStreamer encoder framerate");
+                    settings.framerate = std::pair{num, den};
                     settings.properties.erase(found);
                 }
                 return make_gstreamer_encoder(plugin, std::move(settings));
