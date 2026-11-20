@@ -28,6 +28,18 @@ it within the formats supported by the MP4 container. Explicit factory selectors
 remain authoritative. GStreamer's rank settings control automatic preference;
 rank-zero factories are available only through explicit selectors.
 
+For video columns, `encoder = "h264"`, `"h265"` (or `"hevc"`), and `"av1"`
+request an encoded format without choosing a particular encoder implementation.
+`encoder = "gstreamer:x264enc"` still selects a specific implementation.
+On read, the stored codec determines the decoder format automatically;
+`decoder = "h264"` can constrain it explicitly.
+
+`CreateOptions::device` and `OpenOptions::device` specify dataset-wide codec
+execution defaults; per-column `device` takes precedence. Omitted device or
+`DeviceType::Auto` lets the backend select. An explicit CPU/CUDA requirement
+must be supported by the chosen codec implementation. The execution device
+does not prescribe the memory device of returned images or tensors.
+
 ## Develop and run the notebooks
 
 ```sh

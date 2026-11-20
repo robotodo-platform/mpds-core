@@ -184,6 +184,10 @@ void test_main(int, char**) {
     auto gpu_owner = std::make_shared<int>(1);
     auto cuda = Buffer::wrap(gpu_owner, reinterpret_cast<void*>(0x1000), 128,
                              Device{.type = DeviceType::CUDA, .index = 0});
+    rejects([&] {
+        (void)Buffer::wrap(gpu_owner, reinterpret_cast<void*>(0x1000), 128,
+                           Device{DeviceType::Auto});
+    });
     auto gpu = Tensor::from_buffer(cuda, u8, {4, 8});
     assert(gpu->view().device.device_type == kDLCUDA);
     assert(gpu->view().data == reinterpret_cast<void*>(0x1000));

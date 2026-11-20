@@ -8,6 +8,8 @@ Buffer::Buffer(std::shared_ptr<const void> owner, const void* address, std::size
                Device device, std::optional<CudaStream> stream)
     : owner_(std::move(owner)), address_(address), size_(length), device_(device),
       stream_(std::move(stream)) {
+    if (device.type == DeviceType::Auto)
+        throw std::invalid_argument("Buffer allocation requires a concrete device");
     if (device.index < 0 || (length && (!owner_ || !address_)))
         throw std::invalid_argument("nonempty Buffer requires an owner and address");
 }

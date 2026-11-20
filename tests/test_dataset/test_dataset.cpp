@@ -52,10 +52,8 @@ void test_main(int, char**) {
     assert(reader->count(Timestamp(1, 25), Timestamp(2, 25), false, true).at("b") == 1);
     assert(reader->count(Timestamp(1, 25), Timestamp(2, 25), true, false).at("a") == 1);
     const auto extents = reader->get_coord_range();
-    assert(extents.at("a").first == Timestamp(0, 25) &&
-           extents.at("a").second == Timestamp(3, 25));
-    assert(extents.at("b").first == Timestamp(1, 25) &&
-           extents.at("b").second == Timestamp(2, 25));
+    assert(extents.at("a").first == Timestamp(0, 25) && extents.at("a").second == Timestamp(3, 25));
+    assert(extents.at("b").first == Timestamp(1, 25) && extents.at("b").second == Timestamp(2, 25));
     assert(reader->get_coord_range(Timestamp(1, 25), Timestamp(1, 25), false, false).empty());
     auto at_zero = reader->read(Timestamp(0, 25)).get();
     assert(at_zero.size() == 1 && at_zero.contains("a"));
@@ -72,9 +70,7 @@ void test_main(int, char**) {
     check_pixel(previous.at("b"), 112);
 
     const std::vector<std::string> only_a{"a"};
-    auto selected =
-        reader->read(Timestamp(5, 50), only_a, ReadMode::Previous)
-            .get();
+    auto selected = reader->read(Timestamp(5, 50), only_a, ReadMode::Previous).get();
     assert(selected.size() == 1 && selected.contains("a"));
     // Deferred reads retain their input selection after the caller releases it.
     auto deferred = [&] {
@@ -85,9 +81,8 @@ void test_main(int, char**) {
     assert(retained_selection.size() == 1 && retained_selection.contains("a"));
     check_pixel(retained_selection.at("a"), 48);
 
-
     const std::vector<Timestamp> times{Timestamp(3, 25), Timestamp(1, 25), Timestamp(3, 25),
-                                         Timestamp(0, 25)};
+                                       Timestamp(0, 25)};
     auto batch = reader->read_batch(times).get();
     assert(batch[0].size() == batch[2].size() && batch[3].size() == 1);
     for (const auto& [name, value] : batch[0])
@@ -124,8 +119,7 @@ void test_main(int, char**) {
     assert(third_bounded && third_bounded->timestamp == Timestamp(2, 25) &&
            third_bounded->key == "b");
     assert(!bounded.next().get());
-    auto closed = reader->read_range(Timestamp(1, 25), Timestamp(3, 25),
-                                     std::nullopt, false, true);
+    auto closed = reader->read_range(Timestamp(1, 25), Timestamp(3, 25), std::nullopt, false, true);
     assert(closed.next().get()->timestamp == Timestamp(2, 25));
     assert(closed.next().get()->timestamp == Timestamp(3, 25));
     assert(!closed.next().get());
@@ -159,12 +153,17 @@ void test_main(int, char**) {
         auto storage = std::make_shared<utils::MemoryFile>();
         auto schema = video_schema({"idle"});
         schema.v2().columns.emplace("tensor", TensorSpec{});
-        auto writer = create_dataset(storage, {.spec = schema});
+        auto options = video_create_options();
+        options.spec = schema;
+        options.device = Device{DeviceType::CPU};
+        options.column_options["tensor"].device = Device{DeviceType::Auto};
+        auto writer = create_dataset(storage, std::move(options));
         writer->close().get();
-        auto reader = open_dataset(storage);
+        OpenOptions open;
+        open.device = Device{DeviceType::CPU};
+        auto reader = open_dataset(storage, std::move(open));
         assert(reader->spec().serialize() == schema.serialize());
-        assert(reader->count() ==
-               (std::map<std::string, std::size_t>{{"idle", 0}, {"tensor", 0}}));
+        assert(reader->count() == (std::map<std::string, std::size_t>{{"idle", 0}, {"tensor", 0}}));
         assert(reader->get_coord_range().empty());
         assert(reader->read(Timestamp(0, 25)).get().empty());
         assert(reader->read(Timestamp(0, 25), std::nullopt, ReadMode::Previous).get().empty());
@@ -181,8 +180,7 @@ void test_main(int, char**) {
         writer->close().get();
         auto reader = open_dataset(storage);
         assert(reader->spec().serialize() == schema.serialize());
-        assert(reader->count() ==
-               (std::map<std::string, std::size_t>{{"active", 1}, {"idle", 0}}));
+        assert(reader->count() == (std::map<std::string, std::size_t>{{"active", 1}, {"idle", 0}}));
         assert(reader->get_coord_range().size() == 1);
         assert(reader->get_coord_range().at("active") ==
                (std::pair{Timestamp(0, 25), Timestamp(0, 25)}));
@@ -194,6 +192,86 @@ void test_main(int, char**) {
         const auto sample = samples.next().get();
         assert(sample && sample->key == "active" && sample->timestamp == Timestamp(0, 25));
         assert(!samples.next().get());
+        reader->close().get();
+    }
+
+    // Format facades constrain the encoded format without exposing backend
+    // implementation names. Dataset device defaults apply to both directions.
+    {
+        auto storage = std::make_shared<utils::MemoryFile>();
+        auto options = video_create_options();
+        options.spec = video_schema({"camera"});
+        options.column_options["camera"].encoder = "h264";
+        options.device = Device{DeviceType::CPU};
+        auto writer = create_dataset(storage, std::move(options));
+        writer->write(Timestamp(0, 25), {{"camera", video_frame(72)}}).get();
+        writer->close().get();
+
+        OpenOptions open;
+        open.device = Device{DeviceType::CPU};
+        open.column_options["camera"].decoder = "h264";
+        auto reader = open_dataset(storage, std::move(open));
+        check_pixel(reader->read(Timestamp(0, 25)).get().at("camera"), 72);
+        reader->close().get();
+
+        OpenOptions incompatible;
+        incompatible.column_options["camera"].decoder = "hevc";
+        auto other = open_dataset(storage, std::move(incompatible));
+        rejects([&] { (void)other->read(Timestamp(0, 25)).get(); });
+        other->close().get();
+    }
+
+    // Per-column devices override the dataset-wide default, including for
+    // explicitly selected implementations. Incompatible requirements fail.
+    {
+        auto storage = std::make_shared<utils::MemoryFile>();
+        auto options = video_create_options();
+        options.spec = video_schema({"camera"});
+        options.device = Device{DeviceType::CUDA};
+        options.column_options["camera"].encoder = "gstreamer:x264enc";
+        options.column_options["camera"].device = Device{DeviceType::CPU};
+        auto writer = create_dataset(storage, std::move(options));
+        writer->write(Timestamp(0, 25), {{"camera", video_frame(84)}}).get();
+        writer->close().get();
+
+        OpenOptions open;
+        open.device = Device{DeviceType::CUDA};
+        open.column_options["camera"].device = Device{DeviceType::CPU};
+        auto reader = open_dataset(storage, std::move(open));
+        check_pixel(reader->read(Timestamp(0, 25)).get().at("camera"), 84);
+        reader->close().get();
+
+        // Explicit Auto also overrides an inherited CUDA requirement.
+        auto automatic = video_create_options();
+        automatic.spec = video_schema({"camera"});
+        automatic.device = Device{DeviceType::CUDA};
+        automatic.column_options["camera"].encoder = "gstreamer:x264enc";
+        automatic.column_options["camera"].device = Device{DeviceType::Auto};
+        auto selected = create_dataset(std::make_shared<utils::MemoryFile>(),
+                                       std::move(automatic));
+        selected->write(Timestamp(0, 25), {{"camera", video_frame(96)}}).get();
+        selected->close().get();
+
+        auto invalid = video_create_options();
+        invalid.spec = video_schema({"camera"});
+        invalid.device = Device{DeviceType::CUDA};
+        invalid.column_options["camera"].encoder = "gstreamer:x264enc";
+        auto rejected = create_dataset(std::make_shared<utils::MemoryFile>(), std::move(invalid));
+        rejects([&] { rejected->write(Timestamp(0, 25), {{"camera", video_frame(8)}}).get(); });
+    }
+
+    // All AV format selectors can describe never-written columns.
+    {
+        auto storage = std::make_shared<utils::MemoryFile>();
+        auto options = video_create_options();
+        options.spec = video_schema({"h265", "hevc", "av1"});
+        for (const auto& name : {"h265", "hevc", "av1"})
+            options.column_options[name].encoder = name;
+        auto writer = create_dataset(storage, std::move(options));
+        writer->close().get();
+        auto reader = open_dataset(storage);
+        assert(reader->count() ==
+               (std::map<std::string, std::size_t>{{"h265", 0}, {"hevc", 0}, {"av1", 0}}));
         reader->close().get();
     }
 }

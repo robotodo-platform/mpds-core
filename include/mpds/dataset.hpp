@@ -1,10 +1,10 @@
 #pragma once
 
 #include "mpds/codecs/common.hpp"
-#include "mpds/datatypes/image.hpp"
-#include "mpds/datatypes/common.hpp"
-#include "mpds/datatypes/tensor.hpp"
 #include "mpds/dataset/spec.hpp"
+#include "mpds/datatypes/common.hpp"
+#include "mpds/datatypes/image.hpp"
+#include "mpds/datatypes/tensor.hpp"
 #include "mpds/device.hpp"
 #include "mpds/utils/fraction.hpp"
 #include "mpds/utils/io.hpp"
@@ -69,6 +69,8 @@ struct CreateOptions {
     DatasetSpec spec;
     std::map<std::string, ColumnCreateOptions> column_options;
     std::shared_ptr<const DatasetCodecRegistry> codec_registry;
+    // Dataset-wide codec execution default; per-column device wins.
+    std::optional<Device> device;
 };
 
 struct ColumnOpenOptions {
@@ -81,6 +83,8 @@ struct ColumnOpenOptions {
 struct OpenOptions {
     std::map<std::string, ColumnOpenOptions> column_options;
     std::shared_ptr<const DatasetCodecRegistry> codec_registry;
+    // Default decoder execution device, not an output memory request.
+    std::optional<Device> device;
 };
 
 class Dataset {
@@ -151,7 +155,7 @@ class Dataset {
 
   private:
     void initialize(DatasetSpec spec, const std::map<std::string, ColumnCreateOptions>& options,
-                    const DatasetCodecRegistry& registry);
+                    std::optional<Device> device, const DatasetCodecRegistry& registry);
     void open_column(const std::string& name, const DataSpec& dtype, std::size_t track,
                      const OpenOptions& options,
                      std::shared_ptr<const DatasetCodecRegistry> registry,
@@ -165,9 +169,8 @@ class Dataset {
     utils::Task<Row> read_impl(Timestamp timestamp, std::optional<std::vector<std::string>> columns,
                                ReadMode mode);
     std::map<std::string, std::pair<std::size_t, std::size_t>>
-    index_bounds(std::optional<Timestamp> begin, std::optional<Timestamp> end,
-                 bool include_begin, bool include_end,
-                 std::optional<std::vector<std::string>> columns);
+    index_bounds(std::optional<Timestamp> begin, std::optional<Timestamp> end, bool include_begin,
+                 bool include_end, std::optional<std::vector<std::string>> columns);
     void begin_operation();
     void finish_operation();
     void abandon_close();

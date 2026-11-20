@@ -212,7 +212,8 @@ std::shared_ptr<const Tensor> deserialize(const Bytes& payload) {
     if (parsed.swap_bytes)
         for (std::size_t offset = 0; offset < data.size(); offset += item)
             std::reverse(data.begin() + offset, data.begin() + offset + item);
-    return Tensor::from_buffer(Buffer::from_vector(std::move(data)), parsed.dtype, std::move(shape));
+    return Tensor::from_buffer(Buffer::from_vector(std::move(data)), parsed.dtype,
+                               std::move(shape));
 }
 
 } // namespace
@@ -320,7 +321,9 @@ void register_data_arraycodec(DatasetCodecRegistry& registry) {
             .codecs = {std::string(CodecUri)},
             .factory =
                 [](std::string_view, const ColumnCreateOptions& options) {
-                    if (!options.encoder_options.empty() || options.device)
+                    if (!options.encoder_options.empty() ||
+                        (options.device && options.device->type != DeviceType::CPU &&
+                         options.device->type != DeviceType::Auto))
                         throw std::invalid_argument(
                             "arraycodec encoder does not support options or device selection");
                     return std::make_unique<codecs::ArrayCodecEncoder>();
@@ -332,7 +335,9 @@ void register_data_arraycodec(DatasetCodecRegistry& registry) {
             .codecs = {std::string(CodecUri)},
             .factory =
                 [](std::string_view, const ColumnOpenOptions& options) {
-                    if (!options.decoder_options.empty() || options.device)
+                    if (!options.decoder_options.empty() ||
+                        (options.device && options.device->type != DeviceType::CPU &&
+                         options.device->type != DeviceType::Auto))
                         throw std::invalid_argument(
                             "arraycodec decoder does not support options or device selection");
                     return std::make_unique<codecs::ArrayCodecDecoder>();

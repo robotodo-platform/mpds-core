@@ -1,12 +1,13 @@
+#include "../../utils/async_event.hpp"
+#include "../av/av.hpp"
+#include "mpds/codecs/av_webcodecs.hpp"
 #include "mpds/dataset.hpp"
 #include "mpds/dataset/codec_registry.hpp"
-#include "../../utils/async_event.hpp"
-#include "mpds/codecs/av_webcodecs.hpp"
 #include "mpds/errors.hpp"
 
 #ifdef __EMSCRIPTEN__
-#include "image.hpp"
 #include "decode_order_clock.hpp"
+#include "image.hpp"
 #include <algorithm>
 #include <atomic>
 #include <charconv>
@@ -33,7 +34,7 @@ std::shared_ptr<const Tensor> detail::WebCodecsImage::tensor() const {
         for (std::size_t i = 0; i < count; ++i)
             std::copy_n(pixels_->data() + i * 4, 3, rgb.data() + i * 3);
         return Tensor::from_buffer(Buffer::from_vector(std::move(rgb)), {kDLUInt, 8, 1},
-                      {height_, width_, 3});
+                                   {height_, width_, 3});
     }
     if (format_ == ImageFormat::GRAY8) {
         Bytes gray(count);
@@ -43,7 +44,7 @@ std::shared_ptr<const Tensor> detail::WebCodecsImage::tensor() const {
                 (54u * pixel[0] + 183u * pixel[1] + 19u * pixel[2] + 128u) >> 8);
         }
         return Tensor::from_buffer(Buffer::from_vector(std::move(gray)), {kDLUInt, 8, 1},
-                      {height_, width_});
+                                   {height_, width_});
     }
     throw std::logic_error("tensor() supports RGB24 and GRAY8 only");
 }
@@ -302,8 +303,7 @@ EM_JS(void, wc_destroy, (unsigned id), {
         Module.mpdsWebCodecs.destroy(id);
 });
 EM_JS(int, wc_encoder_create,
-      (unsigned id, unsigned width, unsigned height, unsigned keyframe_interval,
-       const char* codec),
+      (unsigned id, unsigned width, unsigned height, unsigned keyframe_interval, const char* codec),
       {
     if (!Module.mpdsWebCodecs?.createEncoder)
         return 0;
@@ -594,8 +594,8 @@ make_webcodecs_decoder_session(ImageFormat mode) {
 
 static std::shared_ptr<WebCodecsCodecBackend<EncoderInput, Packet>>
 make_webcodecs_encoder_session(WebCodecsEncoderConfig config) {
-    if (!config.width || !config.height || !config.keyframe_interval ||
-        config.width > 16'384 || config.height > 16'384)
+    if (!config.width || !config.height || !config.keyframe_interval || config.width > 16'384 ||
+        config.height > 16'384)
         throw std::invalid_argument("invalid WebCodecs encoder configuration");
     auto state = std::make_shared<WebCodecsEncoderState>();
     state->id = next_id.fetch_add(1);
@@ -704,8 +704,7 @@ WebCodecsEncoderOptions parse_encoder_options(std::map<std::string, std::string>
 
 WebCodecsEncoderConfig webcodecs_config(const VideoConfig& config,
                                         WebCodecsEncoderOptions options) {
-    if (config.input_format != ImageFormat::RGB24 &&
-        config.input_format != ImageFormat::GRAY8)
+    if (config.input_format != ImageFormat::RGB24 && config.input_format != ImageFormat::GRAY8)
         throw std::invalid_argument("WebCodecs encoder only accepts RGB24 or GRAY8 images");
     if (config.codec_id.empty())
         throw std::invalid_argument("WebCodecs encoder requires a codec identifier");
@@ -1250,36 +1249,57 @@ std::unique_ptr<VideoEncoder> make_webcodecs_encoder(std::string_view codec,
                                                      std::map<std::string, std::string> options,
                                                      utils::Schedule schedule) {
     return std::make_unique<WebCodecsVideoEncoder>(std::string(codec), std::move(schedule),
-                                                 parse_encoder_options(std::move(options)));
+                                                   parse_encoder_options(std::move(options)));
 }
 
 void register_av_webcodecs(DatasetCodecRegistry& registry) {
     registry.register_default_encoder(DataType::Image, "webcodecs:");
     registry.register_default_decoder(DataType::Image, "webcodecs:");
     registry.register_encoder(
-        "webcodecs:", EncoderRegistration{
-                          .codecs = {"avc1", "avc3", "hvc1", "hev1", "av01"},
-                          .factory =
-                              [](std::string_view codec, const ColumnCreateOptions& options) {
-                                  if (options.device)
-                                      throw UnsupportedError(
-                                          "WebCodecs does not support explicit device selection");
-                                  return codecs::make_webcodecs_encoder(codec,
-                                                                        options.encoder_options);
-                              },
-                      });
+        "webcodecs:",
+        EncoderRegistration{
+            .codecs = {"avc1", "avc3"},
+            .factory =
+                [](std::string_view codec, const ColumnCreateOptions& options) {
+                    if (options.device && options.device->type != DeviceType::Auto)
+                        throw UnsupportedError(
+                            "WebCodecs does not support explicit device selection");
+                    return codecs::make_webcodecs_encoder(codec.empty() ? "avc1.4d001f" : codec,
+                                                          options.encoder_options);
+                },
+        });
     registry.register_decoder(
         "webcodecs:", DecoderRegistration{
                           .codecs = {"avc1", "avc3", "hvc1", "hev1", "av01"},
                           .factory =
                               [](std::string_view codec, const ColumnOpenOptions& options) {
-                                  if (options.device)
+                                  if (options.device && options.device->type != DeviceType::Auto)
                                       throw UnsupportedError(
                                           "WebCodecs does not support explicit device selection");
                                   return codecs::make_webcodecs_decoder(codec,
                                                                         options.decoder_options);
                               },
                       });
+}
+
+AvFactories webcodecs_av_factories() {
+    return {
+        .encoder = [](std::string_view codec, const ColumnCreateOptions& options) -> Encoder {
+            if (options.device && options.device->type != DeviceType::Auto)
+                throw UnsupportedError("WebCodecs cannot enforce a codec execution device");
+            // The current MPDS WebCodecs encoder bridge emits AVC configuration
+            // records. Do not claim support for HEVC or AV1 encoding until their
+            // corresponding sample descriptions are emitted correctly.
+            if (codec != "avc1")
+                throw UnsupportedError("MPDS WebCodecs encoding is currently limited to H.264");
+            return make_webcodecs_encoder("avc1.4d001f", options.encoder_options);
+        },
+        .decoder = [](const ColumnOpenOptions& options) -> Decoder {
+            if (options.device && options.device->type != DeviceType::Auto)
+                throw UnsupportedError("WebCodecs cannot enforce a codec execution device");
+            return make_webcodecs_decoder({}, options.decoder_options);
+        },
+    };
 }
 
 } // namespace mpds::codecs

@@ -1,5 +1,6 @@
 #include "mpds/dataset.hpp"
 #include "mpds/dataset/codec_registry.hpp"
+#include "../av/av.hpp"
 #include <optional>
 #include <string>
 #include <string_view>
@@ -2359,7 +2360,11 @@ std::string select_device_plugin(std::string plugin, std::optional<Device> devic
         throw std::invalid_argument("device index must be nonnegative");
     const auto backend = nvidia_backend(plugin);
     if (device->type == DeviceType::CPU) {
-        if (device->index != 0 || backend != NvidiaBackend::None)
+        std::unique_ptr<GstElementFactory, decltype(&gst_object_unref)> factory(
+            gst_element_factory_find(plugin.c_str()), gst_object_unref);
+        if (device->index != 0 || backend != NvidiaBackend::None ||
+            (factory && gst_element_factory_list_is_type(
+                            factory.get(), GST_ELEMENT_FACTORY_TYPE_HARDWARE)))
             throw std::invalid_argument("CPU device requires a software codec");
         return plugin;
     }
@@ -2759,17 +2764,28 @@ GStreamerPipeline decoder_pipeline(const VideoConfig& config,
 }
 } // namespace
 
-std::unique_ptr<VideoEncoder> make_gstreamer_encoder(std::string_view plugin,
-                                                     GStreamerEncoderOptions options,
-                                                     utils::Schedule schedule) {
+namespace {
+std::unique_ptr<VideoEncoder> make_gstreamer_encoder_for_codec(
+    std::string_view plugin, std::string_view codec_id, GStreamerEncoderOptions options,
+    utils::Schedule schedule = {}) {
+    if (options.device && options.device->type == DeviceType::Auto)
+        options.device.reset();
     return gstreamer_detail::make_encoder(
-        std::move(schedule),
-        [options = std::move(options), plugin = std::string(plugin)](const VideoConfig& config) {
+        std::move(schedule), [options = std::move(options), plugin = std::string(plugin),
+                              codec = std::string(codec_id)](const VideoConfig& config) {
             auto negotiated = config;
+            if (!codec.empty()) {
+                if (!negotiated.codec_id.empty() && negotiated.codec_id != codec)
+                    throw std::invalid_argument("requested video codec conflicts with encoder facade");
+                negotiated.codec_id = codec;
+            }
             auto selected = plugin;
+            if (selected.empty())
+                selected = select_factory(
+                    negotiated.codec_id.empty() ? std::string_view{}
+                                                : encoded_media_type(negotiated.codec_id),
+                    true, options.device, negotiated);
             if (negotiated.codec_id.empty()) {
-                if (selected.empty())
-                    selected = select_factory({}, true, options.device, negotiated);
                 negotiated.codec_id = gstreamer_encoder_codec(selected);
             }
             auto pipeline = encoder_pipeline(negotiated, options, selected);
@@ -2778,9 +2794,43 @@ std::unique_ptr<VideoEncoder> make_gstreamer_encoder(std::string_view plugin,
         });
 }
 
+GStreamerEncoderOptions encoder_settings(const ColumnCreateOptions& options) {
+    GStreamerEncoderOptions settings{.properties = options.encoder_options,
+                                     .device = options.device};
+    if (auto found = settings.properties.find("pixel_format");
+        found != settings.properties.end()) {
+        settings.pixel_format = std::move(found->second);
+        settings.properties.erase(found);
+    }
+    if (auto found = settings.properties.find("framerate");
+        found != settings.properties.end()) {
+        initialize();
+        GValue value = G_VALUE_INIT;
+        g_value_init(&value, GST_TYPE_FRACTION);
+        const bool parsed = gst_value_deserialize(&value, found->second.c_str());
+        const auto num = parsed ? gst_value_get_fraction_numerator(&value) : -1;
+        const auto den = parsed ? gst_value_get_fraction_denominator(&value) : 0;
+        g_value_unset(&value);
+        if (!parsed || num < 0 || den <= 0)
+            throw std::invalid_argument("invalid GStreamer encoder framerate");
+        settings.framerate = std::pair{num, den};
+        settings.properties.erase(found);
+    }
+    return settings;
+}
+} // namespace
+
+std::unique_ptr<VideoEncoder> make_gstreamer_encoder(std::string_view plugin,
+                                                     GStreamerEncoderOptions options,
+                                                     utils::Schedule schedule) {
+    return make_gstreamer_encoder_for_codec(plugin, {}, std::move(options), std::move(schedule));
+}
+
 std::unique_ptr<VideoDecoder> make_gstreamer_decoder(std::string_view plugin,
                                                      GStreamerDecoderOptions options,
                                                      utils::Schedule schedule) {
+    if (options.device && options.device->type == DeviceType::Auto)
+        options.device.reset();
     return gstreamer_detail::make_decoder(
         std::move(schedule), [options = std::move(options), plugin = std::string(plugin)](
                                  const VideoConfig& config, ImageFormat mode) {
@@ -2797,28 +2847,7 @@ void register_av_gstreamer(DatasetCodecRegistry& registry) {
         EncoderRegistration{
             .codecs = codecs,
             .factory = [](std::string_view plugin, const ColumnCreateOptions& options) {
-                GStreamerEncoderOptions settings{.properties = options.encoder_options,
-                                                 .device = options.device};
-                if (auto found = settings.properties.find("pixel_format");
-                    found != settings.properties.end()) {
-                    settings.pixel_format = std::move(found->second);
-                    settings.properties.erase(found);
-                }
-                if (auto found = settings.properties.find("framerate");
-                    found != settings.properties.end()) {
-                    initialize();
-                    GValue value = G_VALUE_INIT;
-                    g_value_init(&value, GST_TYPE_FRACTION);
-                    const bool parsed = gst_value_deserialize(&value, found->second.c_str());
-                    const auto num = parsed ? gst_value_get_fraction_numerator(&value) : -1;
-                    const auto den = parsed ? gst_value_get_fraction_denominator(&value) : 0;
-                    g_value_unset(&value);
-                    if (!parsed || num < 0 || den <= 0)
-                        throw std::invalid_argument("invalid GStreamer encoder framerate");
-                    settings.framerate = std::pair{num, den};
-                    settings.properties.erase(found);
-                }
-                return make_gstreamer_encoder(plugin, std::move(settings));
+                return make_gstreamer_encoder(plugin, encoder_settings(options));
             },
         });
     registry.register_decoder(
@@ -2832,6 +2861,18 @@ void register_av_gstreamer(DatasetCodecRegistry& registry) {
         });
     registry.register_default_encoder(DataType::Image, "gstreamer:");
     registry.register_default_decoder(DataType::Image, "gstreamer:");
+}
+
+AvFactories gstreamer_av_factories() {
+    return {
+        .encoder = [](std::string_view codec, const ColumnCreateOptions& options) -> Encoder {
+            return make_gstreamer_encoder_for_codec({}, codec, encoder_settings(options));
+        },
+        .decoder = [](const ColumnOpenOptions& options) -> Decoder {
+            return make_gstreamer_decoder(
+                {}, {.properties = options.decoder_options, .device = options.device});
+        },
+    };
 }
 
 std::shared_ptr<GStreamerCudaContext> make_gstreamer_cuda_context(unsigned int device_id) {

@@ -179,10 +179,12 @@ GStreamer, WebCodecs, JSON and ArrayCodec each own their named public header,
 implementation, factories and registration function. Backend internals remain
 under `src/codecs`. Packet/sample envelopes belong to `container/common.hpp`.
 
-CreateOptions/OpenOptions hold native runtime options and an optional shared
-codec registry. Per-column options contain explicit selectors, codec properties,
-devices and (for creation) timescales. Backend modules interpret their own
-options. Schema describes logical data, not runtime codec/provider policy.
+CreateOptions/OpenOptions hold native runtime options, a dataset-wide default
+codec execution device and an optional shared codec registry. Per-column
+options contain selectors, codec properties, device overrides and (for creation)
+time bases. The internal AV facade registers format selectors (h264, h265/hevc,
+av1) once and delegates construction to the selected backend, which interprets
+its own options. Schema describes logical data, not runtime codec/provider policy.
 An empty registry may be populated by chosen modules; default construction
 composes built-ins. Python plugin policy can choose different serializers and
 defaults without duplicating native Dataset or storage behavior.

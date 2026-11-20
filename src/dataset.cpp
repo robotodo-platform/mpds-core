@@ -157,12 +157,13 @@ void Dataset::open_column(const std::string& name, const DataSpec& dtype, std::s
     ColumnOpenOptions setting{};
     if (const auto found = options.column_options.find(name); found != options.column_options.end())
         setting = found->second;
+    if (!setting.device)
+        setting.device = options.device;
 
     std::optional<ImageFormat> format;
     if (const auto* image = std::get_if<ImageSpec>(&dtype))
         format = image->format;
-    auto make_decoder = [setting, dtype, format,
-                         registry](const codecs::CodecConfig& config) {
+    auto make_decoder = [setting, dtype, format, registry](const codecs::CodecConfig& config) {
         auto decoder = registry->make_decoder(dtype, config, setting);
         if (format)
             if (auto* video = std::get_if<std::unique_ptr<codecs::VideoDecoder>>(&decoder))
@@ -237,8 +238,7 @@ utils::Task<std::unique_ptr<Dataset>> Dataset::create(std::shared_ptr<utils::Fil
         if (entry == options.spec.v2().columns.end())
             throw std::invalid_argument("unknown MPDS column option: " + name);
         if (setting.time_base &&
-            (setting.time_base->numerator() <= 0 ||
-             setting.time_base->denominator() > UINT32_MAX))
+            (setting.time_base->numerator() <= 0 || setting.time_base->denominator() > UINT32_MAX))
             throw std::invalid_argument("invalid MPDS column time_base: " + name);
     }
     auto spec = std::move(options.spec);
@@ -247,7 +247,7 @@ utils::Task<std::unique_ptr<Dataset>> Dataset::create(std::shared_ptr<utils::Fil
         std::move(file), container::MP4Container::Mode::Write);
     const auto registry =
         options.codec_registry ? options.codec_registry : DatasetCodecRegistry::defaults();
-    dataset->initialize(std::move(spec), options.column_options, *registry);
+    dataset->initialize(std::move(spec), options.column_options, options.device, *registry);
     co_return dataset;
 }
 
@@ -382,8 +382,8 @@ Dataset::index_bounds(std::optional<Timestamp> begin, std::optional<Timestamp> e
         const auto count = this->storage_->count_samples(track);
         std::size_t first = 0;
         std::size_t last = count;
-        const bool empty = begin && end &&
-                           (*end < *begin || (*begin == *end && (!include_begin || !include_end)));
+        const bool empty =
+            begin && end && (*end < *begin || (*begin == *end && (!include_begin || !include_end)));
         if (empty) {
             last = 0;
         } else {
@@ -413,10 +413,10 @@ Dataset::index_bounds(std::optional<Timestamp> begin, std::optional<Timestamp> e
     return result;
 }
 
-std::map<std::string, std::size_t>
-Dataset::count(std::optional<Timestamp> begin, std::optional<Timestamp> end,
-               bool include_begin, bool include_end,
-               std::optional<std::vector<std::string>> columns) {
+std::map<std::string, std::size_t> Dataset::count(std::optional<Timestamp> begin,
+                                                  std::optional<Timestamp> end, bool include_begin,
+                                                  bool include_end,
+                                                  std::optional<std::vector<std::string>> columns) {
     this->begin_operation();
     utils::ScopeExit operation([this] { this->finish_operation(); });
     std::map<std::string, std::size_t> result;
@@ -438,9 +438,9 @@ Dataset::get_coord_range(std::optional<Timestamp> begin, std::optional<Timestamp
         if (bounds.first == bounds.second)
             continue;
         const auto track = this->readers_.at(name)->track_index();
-        result.emplace(
-            name, std::pair{this->storage_->presentation_time_at(track, bounds.first),
-                            this->storage_->presentation_time_at(track, bounds.second - 1)});
+        result.emplace(name,
+                       std::pair{this->storage_->presentation_time_at(track, bounds.first),
+                                 this->storage_->presentation_time_at(track, bounds.second - 1)});
     }
     return result;
 }
@@ -543,7 +543,7 @@ utils::Task<std::vector<Row>> Dataset::read_batch(std::vector<Timestamp> timesta
 
 void Dataset::initialize(DatasetSpec spec,
                          const std::map<std::string, ColumnCreateOptions>& options,
-                         const DatasetCodecRegistry& registry) {
+                         std::optional<Device> device, const DatasetCodecRegistry& registry) {
     if (this->closed_ || this->writer_failed_ ||
         this->storage_->mode() != container::MP4Container::Mode::Write)
         throw std::logic_error("dataset is not writable");
@@ -559,6 +559,8 @@ void Dataset::initialize(DatasetSpec spec,
                 const auto& [column_name, column_options] = *found;
                 setting = column_options;
             }
+            if (!setting.device)
+                setting.device = device;
             const auto time_base = setting.time_base.value_or(Timestamp(1, 1'000'000));
             // The selected encoder determines storage media kind, not the schema.
             auto encoder = registry.make_encoder(dtype, setting);
@@ -578,8 +580,9 @@ void Dataset::initialize(DatasetSpec spec,
                 .kind = kind,
                 .timescale = static_cast<std::uint32_t>(time_base.denominator()),
             });
-            this->writers_.emplace(name, std::make_unique<container::MP4TrackEncoder>(
-                                             *this->storage_, track, std::move(encoder), time_base));
+            this->writers_.emplace(
+                name, std::make_unique<container::MP4TrackEncoder>(*this->storage_, track,
+                                                                   std::move(encoder), time_base));
         }
         this->storage_->set_metadata("mpds_metadata", this->spec_.serialize());
     } catch (...) {

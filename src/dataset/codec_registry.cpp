@@ -1,4 +1,5 @@
 #include "mpds/dataset/codec_registry.hpp"
+#include "../codecs/av/av.hpp"
 #include "mpds/codecs/data_arraycodec.hpp"
 #include "mpds/codecs/data_json.hpp"
 #include "mpds/dataset.hpp"
@@ -25,8 +26,7 @@ DataType spec_type(const DataSpec& spec) {
 
 template <class Registration>
 std::optional<std::pair<Registration, std::string>>
-find_registration(const std::map<std::string, Registration>& entries,
-                  std::string_view selector) {
+find_registration(const std::map<std::string, Registration>& entries, std::string_view selector) {
     if (auto exact = entries.find(std::string(selector)); exact != entries.end()) {
         return std::pair{exact->second, std::string{}};
     }
@@ -40,8 +40,7 @@ find_registration(const std::map<std::string, Registration>& entries,
     return std::nullopt;
 }
 
-bool matches_codec(const std::vector<std::string>& supported, std::string_view codec,
-                   bool video) {
+bool matches_codec(const std::vector<std::string>& supported, std::string_view codec, bool video) {
     const auto separator = codec.find('.');
     return std::any_of(supported.begin(), supported.end(), [&](const auto& entry) {
         return entry == codec ||
@@ -52,8 +51,8 @@ bool matches_codec(const std::vector<std::string>& supported, std::string_view c
 
 template <class Registration>
 std::optional<std::pair<Registration, std::string>>
-find_matching_codec(const std::map<std::string, Registration>& entries,
-                    std::string_view codec, bool video) {
+find_matching_codec(const std::map<std::string, Registration>& entries, std::string_view codec,
+                    bool video) {
     for (const auto& [name, registration] : entries)
         if (matches_codec(registration.codecs, codec, video))
             return std::pair{registration, std::string{}};
@@ -80,9 +79,11 @@ DatasetCodecRegistry::DatasetCodecRegistry(bool register_builtins) {
     codecs::register_data_json(*this);
 #ifdef MPDS_WITH_GSTREAMER
     codecs::register_av_gstreamer(*this);
+    codecs::register_av(*this, codecs::gstreamer_av_factories());
 #endif
 #ifdef __EMSCRIPTEN__
     codecs::register_av_webcodecs(*this);
+    codecs::register_av(*this, codecs::webcodecs_av_factories());
 #endif
 }
 
@@ -139,16 +140,15 @@ codecs::Decoder DatasetCodecRegistry::make_decoder(const ColumnOpenOptions& opti
 }
 
 codecs::Decoder DatasetCodecRegistry::make_decoder(const codecs::CodecConfig& config,
-                                                  const ColumnOpenOptions& options) const {
+                                                   const ColumnOpenOptions& options) const {
     const bool video = std::holds_alternative<codecs::VideoConfig>(config);
     const auto& codec = video ? std::get<codecs::VideoConfig>(config).codec_id
                               : std::get<codecs::DataConfig>(config).codec_uri;
     std::optional<std::pair<DecoderRegistration, std::string>> registration;
     {
         std::shared_lock lock(this->mutex_);
-        registration = !options.decoder
-                           ? find_matching_codec(this->decoders_, codec, video)
-                           : find_registration(this->decoders_, *options.decoder);
+        registration = !options.decoder ? find_matching_codec(this->decoders_, codec, video)
+                                        : find_registration(this->decoders_, *options.decoder);
     }
     if (!registration || !matches_codec(registration->first.codecs, codec, video))
         throw UnsupportedError("no compatible decoder for codec: " + codec);
@@ -161,8 +161,8 @@ codecs::Decoder DatasetCodecRegistry::make_decoder(const codecs::CodecConfig& co
 }
 
 codecs::Decoder DatasetCodecRegistry::make_decoder(const DataSpec& type,
-                                                  const codecs::CodecConfig& config,
-                                                  ColumnOpenOptions options) const {
+                                                   const codecs::CodecConfig& config,
+                                                   ColumnOpenOptions options) const {
     if (!options.decoder) {
         std::shared_lock lock(this->mutex_);
         if (const auto preferred = this->default_decoders_.find(spec_type(type));

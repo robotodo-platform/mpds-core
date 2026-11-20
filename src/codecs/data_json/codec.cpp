@@ -125,7 +125,9 @@ void register_data_json(DatasetCodecRegistry& registry) {
                     .codecs = {std::string(JsonCodecUri)},
                     .factory =
                         [](std::string_view, const ColumnCreateOptions& options) {
-                            if (!options.encoder_options.empty() || options.device)
+                            if (!options.encoder_options.empty() ||
+                                (options.device && options.device->type != DeviceType::CPU &&
+                                 options.device->type != DeviceType::Auto))
                                 throw std::invalid_argument(
                                     "JSON encoder does not support options or device selection");
                             return std::make_unique<codecs::JsonEncoder>();
@@ -136,7 +138,9 @@ void register_data_json(DatasetCodecRegistry& registry) {
                     .codecs = {std::string(JsonCodecUri)},
                     .factory =
                         [](std::string_view, const ColumnOpenOptions& options) {
-                            if (!options.decoder_options.empty() || options.device)
+                            if (!options.decoder_options.empty() ||
+                                (options.device && options.device->type != DeviceType::CPU &&
+                                 options.device->type != DeviceType::Auto))
                                 throw std::invalid_argument(
                                     "JSON decoder does not support options or device selection");
                             return std::make_unique<codecs::JsonDecoder>();
