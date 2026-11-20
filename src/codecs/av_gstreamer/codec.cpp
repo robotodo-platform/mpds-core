@@ -1,6 +1,5 @@
 #include "mpds/dataset.hpp"
 #include "mpds/dataset/codec_registry.hpp"
-#include "../av/av.hpp"
 #include <optional>
 #include <string>
 #include <string_view>
@@ -2840,12 +2839,10 @@ std::unique_ptr<VideoDecoder> make_gstreamer_decoder(std::string_view plugin,
 }
 
 void register_av_gstreamer(DatasetCodecRegistry& registry) {
-    constexpr std::array<std::string_view, 6> formats{"avc1", "avc3", "hvc1", "hev1", "av01", "mp4v.6C"};
-    const std::vector<std::string> codecs(formats.begin(), formats.end());
     registry.register_encoder(
         "gstreamer:",
         EncoderRegistration{
-            .codecs = codecs,
+            .codecs = {"avc1", "avc3", "hvc1", "hev1", "av01", "mp4v.6C"},
             .factory = [](std::string_view plugin, const ColumnCreateOptions& options) {
                 return make_gstreamer_encoder(plugin, encoder_settings(options));
             },
@@ -2853,26 +2850,38 @@ void register_av_gstreamer(DatasetCodecRegistry& registry) {
     registry.register_decoder(
         "gstreamer:",
         DecoderRegistration{
-            .codecs = codecs,
+            .codecs = {"avc1", "avc3", "hvc1", "hev1", "av01", "mp4v.6C"},
             .factory = [](std::string_view plugin, const ColumnOpenOptions& options) {
                 return make_gstreamer_decoder(
                     plugin, {.properties = options.decoder_options, .device = options.device});
             },
         });
+    const auto register_format = [&registry](std::string name, std::string codec,
+                                             std::vector<std::string> identifiers) {
+        registry.register_encoder(
+            name,
+            EncoderRegistration{
+                .codecs = identifiers,
+                .factory = [codec = std::move(codec)](
+                               std::string_view, const ColumnCreateOptions& options) -> Encoder {
+                    return make_gstreamer_encoder_for_codec({}, codec, encoder_settings(options));
+                },
+            });
+        registry.register_decoder(
+            name, DecoderRegistration{
+                      .codecs = std::move(identifiers),
+                      .factory = [](std::string_view, const ColumnOpenOptions& options) -> Decoder {
+                          return make_gstreamer_decoder({}, {.properties = options.decoder_options,
+                                                             .device = options.device});
+                      },
+                  });
+    };
+    register_format("h264", "avc1", {"avc1", "avc3"});
+    register_format("h265", "hvc1", {"hvc1", "hev1"});
+    register_format("av1", "av01", {"av01"});
+    register_format("jpeg", "mp4v.6C", {"mp4v.6C"});
     registry.register_default_encoder(DataType::Image, "gstreamer:");
     registry.register_default_decoder(DataType::Image, "gstreamer:");
-}
-
-AvFactories gstreamer_av_factories() {
-    return {
-        .encoder = [](std::string_view codec, const ColumnCreateOptions& options) -> Encoder {
-            return make_gstreamer_encoder_for_codec({}, codec, encoder_settings(options));
-        },
-        .decoder = [](const ColumnOpenOptions& options) -> Decoder {
-            return make_gstreamer_decoder(
-                {}, {.properties = options.decoder_options, .device = options.device});
-        },
-    };
 }
 
 std::shared_ptr<GStreamerCudaContext> make_gstreamer_cuda_context(unsigned int device_id) {

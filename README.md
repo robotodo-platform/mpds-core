@@ -28,8 +28,10 @@ it within the formats supported by the MP4 container. Explicit factory selectors
 remain authoritative. GStreamer's rank settings control automatic preference;
 rank-zero factories are available only through explicit selectors.
 
-For video columns, `encoder = "h264"`, `"h265"` (or `"hevc"`), and `"av1"`
+For video columns, `encoder = "h264"`, `"h265"` (HEVC), and `"av1"`
 request an encoded format without choosing a particular encoder implementation.
+Native GStreamer also supports `encoder = "jpeg"` for JPEG frames; the
+WebCodecs video bridge does not provide JPEG encoding.
 `encoder = "gstreamer:x264enc"` still selects a specific implementation.
 On read, the stored codec determines the decoder format automatically;
 `decoder = "h264"` can constrain it explicitly.

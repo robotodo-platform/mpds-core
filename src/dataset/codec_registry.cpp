@@ -1,5 +1,4 @@
 #include "mpds/dataset/codec_registry.hpp"
-#include "../codecs/av/av.hpp"
 #include "mpds/codecs/data_arraycodec.hpp"
 #include "mpds/codecs/data_json.hpp"
 #include "mpds/dataset.hpp"
@@ -79,11 +78,9 @@ DatasetCodecRegistry::DatasetCodecRegistry(bool register_builtins) {
     codecs::register_data_json(*this);
 #ifdef MPDS_WITH_GSTREAMER
     codecs::register_av_gstreamer(*this);
-    codecs::register_av(*this, codecs::gstreamer_av_factories());
 #endif
 #ifdef __EMSCRIPTEN__
     codecs::register_av_webcodecs(*this);
-    codecs::register_av(*this, codecs::webcodecs_av_factories());
 #endif
 }
 

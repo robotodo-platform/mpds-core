@@ -1,5 +1,4 @@
 #include "../../utils/async_event.hpp"
-#include "../av/av.hpp"
 #include "mpds/codecs/av_webcodecs.hpp"
 #include "mpds/dataset.hpp"
 #include "mpds/dataset/codec_registry.hpp"
@@ -1280,26 +1279,37 @@ void register_av_webcodecs(DatasetCodecRegistry& registry) {
                                                                         options.decoder_options);
                               },
                       });
-}
-
-AvFactories webcodecs_av_factories() {
-    return {
-        .encoder = [](std::string_view codec, const ColumnCreateOptions& options) -> Encoder {
-            if (options.device && options.device->type != DeviceType::Auto)
-                throw UnsupportedError("WebCodecs cannot enforce a codec execution device");
-            // The current MPDS WebCodecs encoder bridge emits AVC configuration
-            // records. Do not claim support for HEVC or AV1 encoding until their
-            // corresponding sample descriptions are emitted correctly.
-            if (codec != "avc1")
-                throw UnsupportedError("MPDS WebCodecs encoding is currently limited to H.264");
-            return make_webcodecs_encoder("avc1.4d001f", options.encoder_options);
-        },
-        .decoder = [](const ColumnOpenOptions& options) -> Decoder {
-            if (options.device && options.device->type != DeviceType::Auto)
-                throw UnsupportedError("WebCodecs cannot enforce a codec execution device");
-            return make_webcodecs_decoder({}, options.decoder_options);
-        },
+    const auto register_format = [&registry](std::string name, std::string codec,
+                                             std::vector<std::string> identifiers) {
+        registry.register_encoder(
+            name,
+            EncoderRegistration{
+                .codecs = identifiers,
+                .factory = [codec = std::move(codec)](
+                               std::string_view, const ColumnCreateOptions& options) -> Encoder {
+                    if (options.device && options.device->type != DeviceType::Auto)
+                        throw UnsupportedError("WebCodecs cannot enforce a codec execution device");
+                    // The MPDS WebCodecs encoder currently emits only AVC configuration.
+                    if (codec != "avc1")
+                        throw UnsupportedError(
+                            "MPDS WebCodecs encoding is currently limited to H.264");
+                    return make_webcodecs_encoder("avc1.4d001f", options.encoder_options);
+                },
+            });
+        registry.register_decoder(
+            name,
+            DecoderRegistration{
+                .codecs = std::move(identifiers),
+                .factory = [](std::string_view, const ColumnOpenOptions& options) -> Decoder {
+                    if (options.device && options.device->type != DeviceType::Auto)
+                        throw UnsupportedError("WebCodecs cannot enforce a codec execution device");
+                    return make_webcodecs_decoder({}, options.decoder_options);
+                },
+            });
     };
+    register_format("h264", "avc1", {"avc1", "avc3"});
+    register_format("h265", "hvc1", {"hvc1", "hev1"});
+    register_format("av1", "av01", {"av01"});
 }
 
 } // namespace mpds::codecs

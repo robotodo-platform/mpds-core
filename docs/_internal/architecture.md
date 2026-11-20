@@ -182,9 +182,9 @@ under `src/codecs`. Packet/sample envelopes belong to `container/common.hpp`.
 CreateOptions/OpenOptions hold native runtime options, a dataset-wide default
 codec execution device and an optional shared codec registry. Per-column
 options contain selectors, codec properties, device overrides and (for creation)
-time bases. The internal AV facade registers format selectors (h264, h265/hevc,
-av1) once and delegates construction to the selected backend, which interprets
-its own options. Schema describes logical data, not runtime codec/provider policy.
+time bases. Each AV backend registers its supported format selectors (h264,
+h265, av1; plus jpeg in GStreamer) alongside its implementation selector.
+Schema describes logical data, not runtime codec/provider policy.
 An empty registry may be populated by chosen modules; default construction
 composes built-ins. Python plugin policy can choose different serializers and
 defaults without duplicating native Dataset or storage behavior.

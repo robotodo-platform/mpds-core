@@ -215,7 +215,7 @@ void test_main(int, char**) {
         reader->close().get();
 
         OpenOptions incompatible;
-        incompatible.column_options["camera"].decoder = "hevc";
+        incompatible.column_options["camera"].decoder = "h265";
         auto other = open_dataset(storage, std::move(incompatible));
         rejects([&] { (void)other->read(Timestamp(0, 25)).get(); });
         other->close().get();
@@ -264,14 +264,29 @@ void test_main(int, char**) {
     {
         auto storage = std::make_shared<utils::MemoryFile>();
         auto options = video_create_options();
-        options.spec = video_schema({"h265", "hevc", "av1"});
-        for (const auto& name : {"h265", "hevc", "av1"})
+        options.spec = video_schema({"h265", "av1", "jpeg"});
+        for (const auto& name : {"h265", "av1", "jpeg"})
             options.column_options[name].encoder = name;
         auto writer = create_dataset(storage, std::move(options));
         writer->close().get();
         auto reader = open_dataset(storage);
         assert(reader->count() ==
-               (std::map<std::string, std::size_t>{{"h265", 0}, {"hevc", 0}, {"av1", 0}}));
+               (std::map<std::string, std::size_t>{{"h265", 0}, {"av1", 0}, {"jpeg", 0}}));
+        reader->close().get();
+    }
+    // JPEG uses the same Dataset protocol as the other AV format selectors.
+    {
+        auto storage = std::make_shared<utils::MemoryFile>();
+        auto options = video_create_options();
+        options.spec = video_schema({"image"});
+        options.column_options["image"].encoder = "jpeg";
+        auto writer = create_dataset(storage, std::move(options));
+        writer->write(Timestamp(0, 25), {{"image", video_frame(80)}}).get();
+        writer->close().get();
+        OpenOptions open;
+        open.column_options["image"].decoder = "jpeg";
+        auto reader = open_dataset(storage, std::move(open));
+        check_pixel(reader->read(Timestamp(0, 25)).get().at("image"), 80);
         reader->close().get();
     }
 }
