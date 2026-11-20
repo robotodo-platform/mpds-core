@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #include "mpds/dataset/spec.hpp"
 #include "mpds/errors.hpp"
 #include <charconv>
@@ -308,6 +309,16 @@ DatasetSpec DatasetSpec::normalize_v2() const {
     DatasetSpec result;
     result.data = std::get<DatasetSpecV1>(this->data).to_v2();
     return result;
+}
+
+std::optional<DataType> DatasetSpec::column_type(const std::string& column) const {
+    const auto* spec = std::get_if<DatasetSpecV2>(&this->data);
+    if (!spec)
+        return std::nullopt;
+    const auto found = spec->columns.find(column);
+    if (found == spec->columns.end())
+        return std::nullopt;
+    return data_type(found->second);
 }
 
 } // namespace mpds

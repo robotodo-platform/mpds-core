@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #include "mpds/datatypes/tensor.hpp"
 #include "mpds/datatypes/common.hpp"
 #include "mpds/datatypes/image.hpp"
@@ -156,8 +157,9 @@ void validate(const DLTensor& t) {
             throw std::invalid_argument("negative DLPack strides unsupported");
 }
 
-std::shared_ptr<DLManagedTensorVersioned> adopt(DLManagedTensorVersioned* ptr) {
-    return {ptr, [](DLManagedTensorVersioned* p) {
+template <typename Handle>
+std::shared_ptr<Handle> adopt(Handle* ptr) {
+    return {ptr, [](Handle* p) {
                 if (p && p->deleter)
                     p->deleter(p);
             }};
@@ -294,6 +296,41 @@ std::shared_ptr<const Tensor> Tensor::from_dlpack(DLManagedTensorVersioned* hand
     if (handle->version.major != DLPACK_MAJOR_VERSION)
         throw std::invalid_argument("incompatible DLPack major version");
     return std::make_shared<DLPackTensor>(std::move(owner), std::move(stream));
+}
+
+std::shared_ptr<const Tensor>
+Tensor::from_dlpack(DLManagedTensor* handle, std::optional<CudaStream> stream) {
+    if (!handle)
+        throw std::invalid_argument("null legacy DLPack managed tensor");
+    auto source = adopt(handle);
+    struct Import {
+        DLManagedTensorVersioned handle{};
+        std::shared_ptr<DLManagedTensor> source;
+    };
+    auto owner = std::make_unique<Import>();
+    owner->source = std::move(source);
+    owner->handle.version = {DLPACK_MAJOR_VERSION, DLPACK_MINOR_VERSION};
+    owner->handle.dl_tensor = owner->source->dl_tensor;
+    owner->handle.manager_ctx = owner.get();
+    owner->handle.deleter = [](DLManagedTensorVersioned* value) {
+        delete static_cast<Import*>(value->manager_ctx);
+    };
+    return from_dlpack(&owner.release()->handle, std::move(stream));
+}
+
+DLManagedTensor* Tensor::to_legacy_dlpack() const {
+    struct LegacyExport {
+        DLManagedTensor handle{};
+        std::shared_ptr<DLManagedTensorVersioned> source;
+    };
+    auto owner = std::make_unique<LegacyExport>();
+    owner->source = adopt(this->to_dlpack());
+    owner->handle.dl_tensor = owner->source->dl_tensor;
+    owner->handle.manager_ctx = owner.get();
+    owner->handle.deleter = [](DLManagedTensor* value) {
+        delete static_cast<LegacyExport*>(value->manager_ctx);
+    };
+    return &owner.release()->handle;
 }
 
 DLManagedTensorVersioned* DLPackTensor::to_dlpack() const {

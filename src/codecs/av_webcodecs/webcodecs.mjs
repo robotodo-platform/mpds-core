@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // Real browser VideoDecoder ↔ Emscripten/MPDS typed video codec transport.
 // Usage: installMPDSWebCodecs(wasmModule) before constructing a browser
 // codec session. The module must export _malloc, _free and the three

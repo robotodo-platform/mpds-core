@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 #include "mpds/datatypes/image.hpp"
@@ -16,6 +17,10 @@
 namespace mpds {
 
 using DataSpec = std::variant<ScalarSpec, TensorSpec, ImageSpec>;
+
+inline DataType data_type(const DataSpec& spec) {
+    return std::visit([](const auto& value) { return value.type; }, spec);
+}
 
 enum class IndexType { Fraction, Int, Datetime, Timedelta };
 
@@ -76,6 +81,8 @@ struct DatasetSpec {
     std::string serialize() const;
     static DatasetSpec parse(std::string_view);
     DatasetSpec normalize_v2() const;
+    // A V1 schema has no canonical column map until it is normalized.
+    std::optional<DataType> column_type(const std::string& column) const;
 };
 
 } // namespace mpds

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #include "mpds/datatypes/image.hpp"
 #include "mpds/datatypes/common.hpp"
 #include "mpds/datatypes/tensor.hpp"

@@ -9,6 +9,7 @@
 !/pixi.toml
 !/pixi.lock
 !/README.md
+!/LICENSE.txt
 
 # Source and documentation directories (each has its own allowlist)
 !/benchmarks/

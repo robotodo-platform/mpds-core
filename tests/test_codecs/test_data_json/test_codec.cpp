@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #include "mpds/codecs/data_json.hpp"
 
 #include <array>

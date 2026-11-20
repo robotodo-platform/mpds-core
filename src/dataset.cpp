@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #include "mpds/dataset.hpp"
 #include "container/mp4_track_decoder.hpp"
 #include "container/mp4_track_encoder.hpp"
@@ -305,7 +306,7 @@ utils::Task<void> Dataset::write(Timestamp timestamp, Row values) {
             throw std::logic_error("Dataset runtime column has no schema");
         const auto& [column_name, type] = *entry;
         const auto& [writer_name, track_writer] = *writer;
-        const auto logical_type = std::visit([](const auto& spec) { return spec.type; }, type);
+        const auto logical_type = data_type(type);
         value = cast_value(logical_type, std::move(value));
         validate_value(type, value);
         track_writer->validate_timestamp(timestamp);

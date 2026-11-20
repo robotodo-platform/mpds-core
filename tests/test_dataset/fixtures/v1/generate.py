@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Regenerate the historical V1 golden file using the pinned mpds-python v0 writer.
 
 Run through the environment defined by pixi.toml; never use current mpds-python.

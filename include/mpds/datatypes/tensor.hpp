@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 #include "mpds/datatypes/buffer.hpp"
@@ -25,6 +26,7 @@ class Tensor {
     virtual const std::optional<CudaStream>& stream() const noexcept = 0;
     // Export independently owned DLPack descriptor, caller invokes its deleter.
     virtual DLManagedTensorVersioned* to_dlpack() const = 0;
+    DLManagedTensor* to_legacy_dlpack() const;
 
     std::shared_ptr<const Tensor> to_cpu() const;
 
@@ -34,6 +36,9 @@ class Tensor {
                 std::size_t byte_offset = 0);
     static std::shared_ptr<const Tensor>
     from_dlpack(DLManagedTensorVersioned* handle, std::optional<CudaStream> stream = std::nullopt);
+    // Take ownership and call the producer's deleter when released.
+    static std::shared_ptr<const Tensor>
+    from_dlpack(DLManagedTensor* handle, std::optional<CudaStream> stream = std::nullopt);
 
     static std::shared_ptr<const Tensor> cast(std::shared_ptr<const Tensor> tensor);
     static const Tensor& cast(const Tensor& tensor) noexcept;

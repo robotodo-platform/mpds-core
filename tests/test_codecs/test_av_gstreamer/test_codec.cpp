@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #include "../../support/codec_collector.hpp"
 #include "../../support/dataset_fixture.hpp"
 #include "../../support/test_executor.hpp"

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #include "../../../src/codecs/av_gstreamer/contexts.hpp"
 #include <future>
 #include <stdexcept>

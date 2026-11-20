@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // Browser-side MP4 Dataset fixture. The runner drives a real WebCodecs decoder through the
 // production Dataset API and asynchronously decodes/looks up samples.
 // No native threads and no mock codec sessions.

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 cmake_minimum_required(VERSION 3.26)
 project(mpds_core VERSION 0.1.0 LANGUAGES C CXX)
 
@@ -92,6 +93,7 @@ else()
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
   install(FILES thirdparty/dlpack/include/dlpack/dlpack.h
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/dlpack")
+  install(FILES LICENSE.txt DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/mpds-core")
   if(NOT BUILD_SHARED_LIBS)
     install(FILES "${GPAC_PREFIX}/lib/libgpac_static.a" "${ZLIB_STATIC_LIBRARY}"
       DESTINATION "${CMAKE_INSTALL_LIBDIR}")
