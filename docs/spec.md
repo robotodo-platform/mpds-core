@@ -74,7 +74,7 @@ For `image`, `shape` and `format` are independently optional. If `shape` is prov
 
 Without `format`, `shape` **MAY** be `[height, width]` or `[height, width, 3]`.
 
-For `tensor`, `shape` is an optional array of nonnegative integer dimensions (`[]` specifies a rank-zero tensor). `dtype` is optional and declares the element type: `bool`, signed or unsigned integer, or floating-point type from the table above. Omitted constraints impose no restrictions.
+For `tensor`, `shape` is an optional array of nonnegative integer dimensions (`[]` specifies a rank-zero tensor). `dtype` is optional and declares the element type: `bool`, signed or unsigned integer, floating-point, `fraction`, `string`, or `bytes`. `object`, `image`, and `tensor` are not element types. Omitted constraints impose no restrictions. The logical tensor schema does not mandate a particular storage or interchange interface.
 
 Codec and track options are separate from the logical schema.
 

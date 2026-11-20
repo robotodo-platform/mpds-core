@@ -21,13 +21,13 @@ using ExpectedFrames = std::map<Fraction, std::uint8_t>;
 constexpr int frame_count = 32;
 
 Fraction a_time(int i) {
-    // Nonzero origin and a regular clock.
-    return Fraction(i + 5, 25);
+    // Fractional-rate video with a two-frame origin and a non-unit numerator.
+    return Fraction(1001 * (i + 2), 30000);
 }
 
 Fraction b_time(int i) {
-    // Starts at zero (so reordered DTS can be negative), with irregular gaps.
-    return Fraction(2 * i + i / 6, 50);
+    // Another rational clock: irregular gaps, earlier origin, and B-frames.
+    return Fraction(7 * (2 * i + i / 6 + 1), 150);
 }
 
 std::uint8_t a_pixel(int i) {
@@ -91,12 +91,12 @@ void test_main(int, char**) {
         options.column_options["a"].encoder = "gstreamer:x264enc";
         options.column_options["a"].encoder_options = {
             {"bframes", "0"}, {"key-int-max", "5"}, {"pixel_format", "I420"}};
-        options.column_options["a"].timescale = 25'000;
+        options.column_options["a"].time_base = Fraction(1001, 30000);
 
         options.column_options["b"].encoder = "gstreamer:x264enc";
         options.column_options["b"].encoder_options = {
             {"bframes", "2"}, {"key-int-max", "9"}, {"option-string", "open-gop=1:scenecut=0"}};
-        options.column_options["b"].timescale = 30'000;
+        options.column_options["b"].time_base = Fraction(7, 150);
 
         auto writer = create_dataset(file, std::move(options));
         for (int i = 0; i < frame_count; ++i) {
@@ -113,17 +113,23 @@ void test_main(int, char**) {
     // Assert decoded frames and their timestamps, not MP4 packets, GOP
     // selection or decoder internals.
     auto reader = open_dataset(file);
+    const auto origins = reader->get_coord_range();
+    require(origins.at("a").first == a_time(0) && origins.at("b").first == b_time(0) &&
+                origins.at("a").first > Fraction{} && origins.at("b").first > Fraction{} &&
+                origins.at("a").first != origins.at("b").first,
+            "Dataset did not preserve distinct nonzero column origins");
     std::vector<Fraction> queries;
     for (const auto& [timestamp, value] : a)
         queries.push_back(timestamp);
     for (const auto& [timestamp, value] : b)
         queries.push_back(timestamp);
-    queries.push_back(Fraction(1, 100));                     // Before track A starts.
-    queries.push_back(Fraction(1, 1000));                    // Between track B frames.
+    queries.push_back(Fraction(1, 100));                      // Before both tracks.
+    queries.push_back(b_time(0) + Fraction(1, 1000));         // Between track B frames.
+    queries.push_back(a_time(0) - Fraction(1, 100));          // Before A, after B.
     const auto& [last_a, last_a_value] = *a.rbegin();
     const auto& [last_b, last_b_value] = *b.rbegin();
     queries.push_back(last_a + Fraction(1, 100)); // Missing exact sample.
-    queries.push_back(last_b + Fraction(1, 25));  // Beyond both tracks.
+    queries.push_back(std::max(last_a, last_b) + Fraction(1, 25)); // Beyond both tracks.
     for (int i = 0; i < frame_count; ++i)
         queries.push_back(b_time(i) + Fraction(1, 100)); // Interior gaps.
     std::sort(queries.begin(), queries.end());

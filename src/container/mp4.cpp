@@ -394,6 +394,14 @@ Timestamp checked_timestamp(__int128 value) {
     return static_cast<Timestamp>(value);
 }
 
+Timestamp to_mp4_ticks(utils::Fraction value, std::uint32_t timescale) {
+    const auto scaled = static_cast<__int128>(value.numerator()) * timescale;
+    const auto denominator = value.denominator();
+    if (scaled % denominator)
+        throw std::invalid_argument("timestamp is not exactly representable on MP4 track clock");
+    return checked_timestamp(scaled / denominator);
+}
+
 Timestamp sample_time(u64 dts, s32 cts_offset, Timestamp origin) {
     return checked_timestamp(static_cast<__int128>(dts) + origin + cts_offset);
 }
@@ -710,6 +718,7 @@ TrackIndex MP4Container::add_track(const TrackInfo& info) {
     active_sample_descriptions_.push_back(0);
     indices_.emplace_back();
     last_dts_.emplace_back();
+    last_decode_duration_.emplace_back();
     origins_.push_back(0);
     sorted_indices_.push_back(false);
     sync_indices_.emplace_back();
@@ -748,7 +757,7 @@ void MP4Container::validate_timestamp(TrackIndex index, utils::Fraction timestam
     std::lock_guard lock(mutex_);
     if (index >= infos_.size())
         throw std::out_of_range("unknown track index");
-    (void)timestamp.ticks_exact(infos_[index].timescale);
+    (void)to_mp4_ticks(timestamp, infos_[index].timescale);
 }
 
 void MP4Container::write(TrackIndex track_index, codecs::EncodedSample sample) {
@@ -763,9 +772,9 @@ void MP4Container::write(TrackIndex track_index, codecs::EncodedSample sample) {
     // Reject invalid clocks before persisting a new description.
     if (sample.packet) {
         const auto scale = infos_[track_index].timescale;
-        (void)sample.packet->timestamp.ticks_exact(scale);
+        (void)to_mp4_ticks(sample.packet->timestamp, scale);
         if (sample.packet->decode_timestamp)
-            (void)sample.packet->decode_timestamp->ticks_exact(scale);
+            (void)to_mp4_ticks(*sample.packet->decode_timestamp, scale);
     }
     if (sample.config)
         configure_track(track_index, *sample.config);
@@ -844,18 +853,25 @@ void MP4Container::write_sample(TrackIndex index, Packet s, u32 description) {
     const auto i = static_cast<std::size_t>(track - 1);
     if (s.data.size() > UINT32_MAX)
         throw std::invalid_argument("invalid sample");
+    if (s.duration)
+        throw std::invalid_argument(
+            "MP4 cannot store an independent per-sample presentation duration");
     GF_ISOSample sample{};
-    const auto pts = s.timestamp.ticks_exact(infos_[i].timescale);
-    const auto dts = s.decode_timestamp.value_or(s.timestamp).ticks_exact(infos_[i].timescale);
+    const auto pts = to_mp4_ticks(s.timestamp, infos_[i].timescale);
+    const auto dts = to_mp4_ticks(s.decode_timestamp.value_or(s.timestamp), infos_[i].timescale);
     std::optional<u32> duration;
-    if (s.duration) {
-        const auto ticks = s.duration->ticks_exact(infos_[i].timescale);
+    // ISO BMFF stts stores decode-time increments, not presentation durations.
+    if (s.decode_duration) {
+        const auto ticks = to_mp4_ticks(*s.decode_duration, infos_[i].timescale);
         if (ticks < 0 || ticks > UINT32_MAX)
-            throw std::invalid_argument("invalid MP4 sample duration");
+            throw std::invalid_argument("invalid MP4 sample decode duration");
         duration = static_cast<u32>(ticks);
     }
     if (last_dts_[i].has_value() && dts < last_dts_[i].value())
         throw std::invalid_argument("DTS must be ordered");
+    if (last_dts_[i] && last_decode_duration_[i] &&
+        static_cast<__int128>(dts) - *last_dts_[i] != *last_decode_duration_[i])
+        throw std::invalid_argument("MP4 decode duration conflicts with next DTS");
     if (pts < 0)
         throw std::invalid_argument("negative presentation time is not supported");
     const auto origin = last_dts_[i].has_value() ? origins_[i] : dts;
@@ -880,6 +896,7 @@ void MP4Container::write_sample(TrackIndex index, Packet s, u32 description) {
     indices_[i].emplace_back(pts, static_cast<u32>(indices_[i].size() + 1));
     origins_[i] = origin;
     last_dts_[i] = dts;
+    last_decode_duration_[i] = duration;
     sorted_indices_[i] = false;
     sync_index_ready_[i] = false;
 }
@@ -914,63 +931,32 @@ void MP4Container::ensure_pts_index(TrackIndex index) {
     }
 }
 
-std::optional<std::size_t> MP4Container::find_sample_index(TrackIndex index, Timestamp ts,
-                                                           SearchMode mode) {
-    std::lock_guard lock(mutex_);
-    ensure_pts_index(index);
-    const auto& entries = shared_index_ ? shared_index_->pts[index] : indices_[index];
-    if (mode == SearchMode::Before) {
-        const auto found = std::upper_bound(entries.begin(), entries.end(),
-                                            std::pair<Timestamp, u32>{ts, UINT32_MAX});
-        if (found == entries.begin())
-            return std::nullopt;
-        const auto& [timestamp, sample_index] = *std::prev(found);
-        return sample_index - 1;
-    }
-    const auto found =
-        std::lower_bound(entries.begin(), entries.end(), std::pair<Timestamp, u32>{ts, 0});
-    if (found == entries.end())
-        return std::nullopt;
-    const auto& [timestamp, sample_index] = *found;
-    if (mode == SearchMode::Exact && timestamp != ts)
-        return std::nullopt;
-    return sample_index - 1;
-}
-
 std::optional<std::size_t>
 MP4Container::find_sample_index(TrackIndex index, utils::Fraction timestamp, SearchMode mode) {
     std::lock_guard lock(mutex_);
     if (index >= infos_.size())
         throw std::out_of_range("unknown track index");
+    ensure_pts_index(index);
+    const auto& entries = shared_index_ ? shared_index_->pts[index] : indices_[index];
     const auto scale = infos_[index].timescale;
-    if (mode == SearchMode::Exact) {
-        try {
-            return find_sample_index(index, timestamp.ticks_exact(scale), mode);
-        } catch (const std::invalid_argument&) {
-            return std::nullopt;
-        } catch (const std::overflow_error&) {
-            return std::nullopt;
-        }
+    if (mode == SearchMode::Before) {
+        const auto found = std::upper_bound(
+            entries.begin(), entries.end(), timestamp,
+            [scale](utils::Fraction value, const auto& entry) {
+                return value < utils::Fraction(entry.first, scale);
+            });
+        return found == entries.begin() ? std::nullopt
+                                        : std::optional{std::prev(found)->second - 1};
     }
-    try {
-        const auto floor = timestamp.ticks_floor(scale);
-        if (mode == SearchMode::Before)
-            return find_sample_index(index, floor, mode);
-        if (timestamp == utils::Fraction::from_ticks(floor, scale))
-            return find_sample_index(index, floor, mode);
-        if (floor == INT64_MAX)
-            return std::nullopt;
-        return find_sample_index(index, floor + 1, mode);
-    } catch (const std::overflow_error&) {
-        if (timestamp.numerator() < 0) {
-            if (mode == SearchMode::After)
-                return find_sample_index(index, INT64_MIN, SearchMode::After);
-            return std::nullopt;
-        }
-        if (mode == SearchMode::Before)
-            return find_sample_index(index, INT64_MAX, SearchMode::Before);
+    const auto found = std::lower_bound(
+        entries.begin(), entries.end(), timestamp,
+        [scale](const auto& entry, utils::Fraction value) {
+            return utils::Fraction(entry.first, scale) < value;
+        });
+    if (found == entries.end() ||
+        (mode == SearchMode::Exact && utils::Fraction(found->first, scale) != timestamp))
         return std::nullopt;
-    }
+    return found->second - 1;
 }
 
 utils::Fraction MP4Container::presentation_time(TrackIndex track, std::size_t sample_index) const {
@@ -982,8 +968,8 @@ utils::Fraction MP4Container::presentation_time(TrackIndex track, std::size_t sa
     if (!gf_isom_get_sample_info_ex(backend_->file, static_cast<u32>(track + 1),
                                     static_cast<u32>(sample_index + 1), nullptr, nullptr, &info))
         throw std::runtime_error("MP4 sample info failed");
-    return utils::Fraction::from_ticks(sample_time(info.DTS, info.CTS_Offset, origins_[track]),
-                                       infos_[track].timescale);
+    return utils::Fraction(sample_time(info.DTS, info.CTS_Offset, origins_[track]),
+                           infos_[track].timescale);
 }
 
 utils::Fraction MP4Container::presentation_time_at(TrackIndex track,
@@ -994,7 +980,7 @@ utils::Fraction MP4Container::presentation_time_at(TrackIndex track,
     if (presentation_index >= entries.size())
         throw std::out_of_range("MP4 presentation-order index");
     const auto& [timestamp, sample_index] = entries[presentation_index];
-    return utils::Fraction::from_ticks(timestamp, infos_[track].timescale);
+    return utils::Fraction(timestamp, infos_[track].timescale);
 }
 
 std::size_t MP4Container::lower_bound_presentation_index(TrackIndex track,
@@ -1006,7 +992,7 @@ std::size_t MP4Container::lower_bound_presentation_index(TrackIndex track,
     return std::lower_bound(entries.begin(), entries.end(), timestamp,
                             [scale](const auto& entry, utils::Fraction value) {
                                 const auto& [timestamp, sample_index] = entry;
-                                return utils::Fraction::from_ticks(timestamp, scale) < value;
+                                return utils::Fraction(timestamp, scale) < value;
                             }) -
            entries.begin();
 }
@@ -1018,7 +1004,7 @@ std::vector<utils::Fraction> MP4Container::presentation_times(TrackIndex track) 
     std::vector<utils::Fraction> result;
     result.reserve(entries.size());
     for (const auto& [pts, sample_index] : entries)
-        result.push_back(utils::Fraction::from_ticks(pts, infos_[track].timescale));
+        result.emplace_back(pts, infos_[track].timescale);
     return result;
 }
 
@@ -1070,13 +1056,15 @@ MP4Container::StoredSample MP4Container::read_sample(TrackIndex track_index,
         const auto scale = infos_[track_index].timescale;
         Packet result{
             .data = std::move(payload),
-            .timestamp = utils::Fraction::from_ticks(pts, scale),
-            .duration = utils::Fraction::from_ticks(
+            .timestamp = utils::Fraction(pts, scale),
+            // MP4 has no general per-sample presentation-duration field.
+            .duration = std::nullopt,
+            .type = sample->IsRAP != 0 ? PacketType::Key : PacketType::Delta,
+            .decode_timestamp = utils::Fraction(dts, scale),
+            .decode_duration = utils::Fraction(
                 gf_isom_get_sample_duration(backend_->file, track,
                                             static_cast<u32>(sample_index + 1)),
                 scale),
-            .type = sample->IsRAP != 0 ? PacketType::Key : PacketType::Delta,
-            .decode_timestamp = utils::Fraction::from_ticks(dts, scale),
         };
         gf_isom_sample_del(&sample);
         return {.packet = std::move(result), .description_index = description};
@@ -1208,10 +1196,40 @@ void MP4Container::finalize() {
     std::lock_guard lock(mutex_);
     if (finalized_)
         return;
-    if (mode_ == Mode::Write)
-        for (std::size_t i = 0; i < infos_.size(); ++i)
-            if (!track_configured(i))
-                throw std::logic_error("cannot finalize an unconfigured MP4 track");
+    if (mode_ == Mode::Write &&
+        std::none_of(last_dts_.begin(), last_dts_.end(),
+                     [](const auto& value) { return value.has_value(); })) {
+        // GPAC's capture mode initializes its output on the first sample.
+        // For a sample-free movie, use GPAC's edit writer instead, retaining
+        // the declared tracks and movie metadata without inventing packets.
+        auto* empty = gf_isom_open("_gpac_isobmff_redirect", GF_ISOM_WRITE_EDIT, nullptr);
+        if (!empty)
+            throw std::runtime_error("MP4 empty movie creation failed");
+        try {
+            if (gf_isom_set_write_callback(empty, IOContext::block_out, IOContext::block_patch,
+                                           nullptr, &backend_->io, 65536) != GF_OK ||
+                gf_isom_set_timescale(empty, movie_timescale_) != GF_OK)
+                throw std::runtime_error("MP4 empty movie setup failed");
+            for (u32 track = 1; track <= infos_.size(); ++track) {
+                u32 cloned = 0;
+                if (gf_isom_clone_track(backend_->file, track, empty, GF_ISOM_CLONE_RESET_DURATION,
+                                        &cloned) != GF_OK || cloned != track)
+                    throw std::runtime_error("MP4 empty track clone failed");
+            }
+            for (u32 index = 0;; ++index) {
+                GF_QT_UDTAKey key{};
+                if (gf_isom_enum_udta_keys(backend_->file, index, &key) != GF_OK)
+                    break;
+                if (gf_isom_set_qt_key(empty, &key) != GF_OK)
+                    throw std::runtime_error("MP4 empty movie metadata copy failed");
+            }
+        } catch (...) {
+            gf_isom_delete(empty);
+            throw;
+        }
+        gf_isom_delete(backend_->file);
+        backend_->file = empty;
+    }
     if (backend_->file) {
         if (mode_ == Mode::Write) {
             if (gf_isom_set_timescale(backend_->file, movie_timescale_) != GF_OK)

@@ -61,7 +61,8 @@ struct ColumnCreateOptions {
     // currently recognizes "key_frame_interval".
     std::map<std::string, std::string> encoder_options;
     std::optional<Device> device;
-    std::optional<std::uint32_t> timescale;
+    // Timestamp unit in seconds; MP4's integer track timescale is derived internally.
+    std::optional<utils::Fraction> time_base;
 };
 
 struct CreateOptions {

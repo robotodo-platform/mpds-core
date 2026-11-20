@@ -364,7 +364,7 @@ std::optional<utils::Fraction> from_gst(GstClockTime t) {
         return std::nullopt;
     if (t > INT64_MAX)
         throw std::overflow_error("GStreamer timestamp exceeds signed range");
-    return utils::Fraction::nanoseconds(static_cast<std::int64_t>(t));
+    return utils::Fraction(static_cast<std::int64_t>(t), 1'000'000'000);
 }
 
 std::optional<utils::Fraction> stream_timestamp(const GstSegment* segment, GstClockTime t) {
@@ -379,7 +379,7 @@ std::optional<utils::Fraction> stream_timestamp(const GstSegment* segment, GstCl
     if (magnitude > INT64_MAX)
         throw std::overflow_error("GStreamer stream time exceeds signed range");
     const auto ticks = static_cast<std::int64_t>(magnitude);
-    return utils::Fraction::nanoseconds(sign < 0 ? -ticks : ticks);
+    return utils::Fraction(sign < 0 ? -ticks : ticks, 1'000'000'000);
 }
 
 GstVideoFormat gst_pixel_format(mpds::ImageFormat format) {

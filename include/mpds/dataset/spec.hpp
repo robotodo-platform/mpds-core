@@ -17,6 +17,20 @@ namespace mpds {
 
 using DataSpec = std::variant<ScalarSpec, TensorSpec, ImageSpec>;
 
+enum class IndexType { Fraction, Int, Datetime, Timedelta };
+
+struct IndexSpec {
+    IndexType type = IndexType::Fraction;
+    std::optional<std::string> precision;
+    std::optional<jsoncons::ojson> user_data;
+
+    static IndexSpec parse(const jsoncons::ojson&);
+    jsoncons::ojson serialize() const;
+    void validate() const;
+
+    bool operator==(const IndexSpec&) const = default;
+};
+
 struct DatasetVersion {
     unsigned major = 2;
     unsigned minor = 0;
@@ -45,7 +59,7 @@ struct DatasetSpecV1 {
 
 // Canonical V2 column descriptions. Runtime codec configuration is separate.
 struct DatasetSpecV2 {
-    ScalarSpec index{DataType::Fraction};
+    IndexSpec index;
     std::map<std::string, DataSpec> columns;
     std::optional<jsoncons::ojson> user_data;
 

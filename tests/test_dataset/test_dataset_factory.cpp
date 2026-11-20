@@ -14,7 +14,7 @@ utils::Task<void> event_loop_round_trip(utils::Schedule schedule,
     co_await utils::schedule_on(schedule);
 
     auto options = video_create_options();
-    options.column_options["video"].timescale = 25;
+    options.column_options["video"].time_base = Timestamp(1, 25);
     auto spec = video_schema({"video"});
     CreateOptions create_options{.spec = std::move(spec),
                                  .column_options = std::move(options.column_options)};

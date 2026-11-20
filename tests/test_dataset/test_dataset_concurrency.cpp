@@ -137,8 +137,8 @@ void test_main(int, char**) {
 
     CreateOptions create;
     create.spec = video_schema({"front", "rear"});
-    create.column_options["front"].timescale = 25;
-    create.column_options["rear"].timescale = 25;
+    create.column_options["front"].time_base = Timestamp(1, 25);
+    create.column_options["rear"].time_base = Timestamp(1, 25);
     auto writer = Dataset::create(file, std::move(create)).get();
 
     // Cancel an actual waiter while a previous write owns the FIFO row gate.

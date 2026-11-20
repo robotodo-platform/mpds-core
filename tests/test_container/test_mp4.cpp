@@ -17,7 +17,7 @@ using namespace mpds::codecs;
 namespace {
 
 utils::Fraction ticks(std::int64_t value, std::uint32_t timescale = 1000) {
-    return utils::Fraction::from_ticks(value, timescale);
+    return utils::Fraction(value, timescale);
 }
 
 Packet packet(std::int64_t pts, Bytes data, std::uint32_t scale = 1000, bool key = true,
@@ -100,8 +100,8 @@ void test_main(int, char**) {
     const codecs::CodecConfig first = data_config("urn:example:array:v1", {0, 1, 255});
     const codecs::CodecConfig second = data_config("urn:example:array:v2", {3, 4, 5});
 
-    // The final packet's explicit duration must survive, including a
-    // single-sample track where no next DTS exists to infer its duration.
+    // The MP4 stts sample delta is a decode duration, not a presentation
+    // duration. The final decode duration survives without a following DTS.
     for (const int count : {1, 3}) {
         auto timed = std::make_shared<utils::MemoryFile>();
         {
@@ -109,13 +109,25 @@ void test_main(int, char**) {
             const auto track = add_data_track(writer, 1000, "duration");
             for (int i = 0; i < count; ++i) {
                 auto sample = packet(i * 40, {static_cast<std::uint8_t>(i)});
-                sample.duration = ticks(13 + i);
+                sample.decode_duration = ticks(i + 1 == count ? 13 + i : 40);
                 writer.write(track, {.config = first, .packet = std::move(sample)});
+            }
+            {
+                auto sample = packet(count * 40, {0xfd});
+                sample.decode_duration = ticks(20);
+                rejects([&] { writer.write(track, {.packet = sample}); });
+                assert(writer.count_samples(track) == static_cast<std::size_t>(count));
+            }
+            {
+                auto sample = packet(count * 40, {0xfe});
+                sample.duration = ticks(20);
+                rejects([&] { writer.write(track, {.packet = sample}); });
+                assert(writer.count_samples(track) == static_cast<std::size_t>(count));
             }
             for (const auto invalid : {utils::Fraction(-1, 1000), utils::Fraction(1, 3000),
                                        utils::Fraction(std::int64_t(UINT32_MAX) + 1, 1000)}) {
                 auto sample = packet(count * 40, {0xff});
-                sample.duration = invalid;
+                sample.decode_duration = invalid;
                 rejects([&] { writer.write(track, {.packet = sample}); });
                 assert(writer.count_samples(track) == static_cast<std::size_t>(count));
             }
@@ -125,7 +137,8 @@ void test_main(int, char**) {
         for (int i = 0; i < count; ++i) {
             const auto sample = reader.read(0, i).packet;
             assert(sample->timestamp == ticks(i * 40));
-            assert(sample->duration == ticks(i + 1 == count ? 13 + i : 40));
+            assert(!sample->duration);
+            assert(sample->decode_duration == ticks(i + 1 == count ? 13 + i : 40));
         }
     }
 
@@ -402,7 +415,12 @@ void test_main(int, char**) {
         auto unconfigured = std::make_shared<utils::MemoryFile>();
         MP4Container writer(unconfigured, MP4Container::Mode::Write);
         (void)add_data_track(writer, 1000, "empty");
-        rejects([&] { writer.finalize(); });
+        writer.finalize();
+        MP4Container check(unconfigured);
+        assert(check.tracks().size() == 1);
+        assert(check.tracks()[0].title == "empty");
+        assert(check.count_samples(0) == 0);
+        assert(check.presentation_times(0).empty());
     }
 
     // FileIO errors still propagate through the supported read API.

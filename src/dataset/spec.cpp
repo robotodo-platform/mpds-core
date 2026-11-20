@@ -66,6 +66,61 @@ ImageSpec legacy_image_spec(const Json& feature) {
 
 } // namespace
 
+IndexSpec IndexSpec::parse(const Json& value) {
+    const auto name = string_field(value, "type");
+    IndexSpec spec;
+    if (name == "fraction")
+        spec.type = IndexType::Fraction;
+    else if (name == "int")
+        spec.type = IndexType::Int;
+    else if (name == "datetime")
+        spec.type = IndexType::Datetime;
+    else if (name == "timedelta")
+        spec.type = IndexType::Timedelta;
+    else
+        throw std::invalid_argument("invalid MPDS index type: " + name);
+    if (value.contains("precision"))
+        spec.precision = string_field(value, "precision");
+    if (value.contains("user_data"))
+        spec.user_data = value.at("user_data");
+    spec.validate();
+    return spec;
+}
+
+void IndexSpec::validate() const {
+    switch (type) {
+    case IndexType::Fraction:
+    case IndexType::Int:
+        if (precision)
+            throw std::invalid_argument("MPDS index precision requires datetime or timedelta");
+        break;
+    case IndexType::Datetime:
+    case IndexType::Timedelta:
+        if (!precision || (*precision != "s" && *precision != "ms" && *precision != "us" &&
+                           *precision != "ns"))
+            throw std::invalid_argument("invalid MPDS index precision");
+        break;
+    default:
+        throw std::invalid_argument("invalid MPDS index type");
+    }
+}
+
+Json IndexSpec::serialize() const {
+    validate();
+    Json result = Json::object();
+    switch (type) {
+    case IndexType::Fraction: result["type"] = "fraction"; break;
+    case IndexType::Int: result["type"] = "int"; break;
+    case IndexType::Datetime: result["type"] = "datetime"; break;
+    case IndexType::Timedelta: result["type"] = "timedelta"; break;
+    }
+    if (precision)
+        result["precision"] = *precision;
+    if (user_data)
+        result["user_data"] = *user_data;
+    return result;
+}
+
 DatasetSpecV2 DatasetSpecV1::to_v2() const {
     const auto& features = field(this->fields, "features");
     if (!features.is_object())
@@ -119,8 +174,6 @@ std::map<std::string, LegacyColumnOptions> DatasetSpecV1::resolve_legacy_column_
 }
 
 void DatasetSpecV2::validate() const {
-    if (this->index.type != DataType::Fraction)
-        throw std::invalid_argument("unsupported MPDS index type");
     this->index.validate();
     for (const auto& column : this->columns)
         std::visit([](const auto& type) { type.validate(); }, column.second);
@@ -170,9 +223,7 @@ std::string DatasetSpec::serialize() const {
 namespace {
 DatasetSpecV2 parse_v2(const Json& document) {
     const auto& index = field(document, "index");
-    const auto index_spec = ScalarSpec::parse(index);
-    if (index_spec.type != DataType::Fraction)
-        throw std::invalid_argument("only fraction indexes are supported");
+    const auto index_spec = IndexSpec::parse(index);
 
     const auto& columns = field(document, "columns");
     if (!columns.is_object())

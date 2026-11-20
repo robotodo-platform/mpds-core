@@ -9,10 +9,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <exception>
-#include <future>
 #include <numeric>
 #include <stdexcept>
-#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -22,10 +20,16 @@ using utils::Fraction;
 
 namespace {
 
+void require_supported_index(const DatasetSpec& spec) {
+    if (spec.version.major == 2 && spec.v2().index.type != IndexType::Fraction)
+        throw UnsupportedError("MPDS Dataset index type is not implemented: " +
+                               spec.v2().index.serialize().at("type").as<std::string>());
+}
+
 void validate_value(const DataSpec& spec, const Value& value) {
     // Extension values are opaque here. The selected codec owns their contract.
     // TODO: Codec-specific opaque tensor representations cannot be checked by
-    // TensorSpec; standard Python DLPack inputs use native Tensor validation.
+    // TensorSpec; native Tensor values use their available type metadata.
     // See docs/_internal/todos/opaque-tensor-validation.md.
     if (std::holds_alternative<std::any>(value))
         return;
@@ -213,6 +217,8 @@ void Dataset::_open_v2(const DatasetSpecV2& spec, const OpenOptions& options,
 
 utils::Task<std::unique_ptr<Dataset>> Dataset::create(const std::filesystem::path& path,
                                                       CreateOptions options) {
+    options.spec.validate();
+    require_supported_index(options.spec);
     auto file = std::make_shared<utils::DiskFile>(path, utils::DiskFile::Mode::Create);
     return create(std::move(file), std::move(options));
 }
@@ -224,13 +230,16 @@ utils::Task<std::unique_ptr<Dataset>> Dataset::create(std::shared_ptr<utils::Fil
     options.spec.validate();
     if (options.spec.version.major != 2)
         throw UnsupportedError("V1 dataset schemas are import-only");
+    require_supported_index(options.spec);
     // Validate every option before creating an MP4 track.
     for (const auto& [name, setting] : options.column_options) {
         const auto entry = options.spec.v2().columns.find(name);
         if (entry == options.spec.v2().columns.end())
             throw std::invalid_argument("unknown MPDS column option: " + name);
-        if (setting.timescale && *setting.timescale == 0)
-            throw std::invalid_argument("MP4 track timescale must be positive");
+        if (setting.time_base &&
+            (setting.time_base->numerator() <= 0 ||
+             setting.time_base->denominator() > UINT32_MAX))
+            throw std::invalid_argument("invalid MPDS column time_base: " + name);
     }
     auto spec = std::move(options.spec);
     auto dataset = std::unique_ptr<Dataset>(new Dataset());
@@ -260,6 +269,7 @@ utils::Task<std::unique_ptr<Dataset>> Dataset::open(std::shared_ptr<utils::FileI
     if (!raw)
         throw std::invalid_argument("file is not an MPDS dataset");
     auto spec = DatasetSpec::parse(*raw);
+    require_supported_index(spec);
     dataset->set_schema(std::move(spec));
     const auto registry =
         options.codec_registry ? options.codec_registry : DatasetCodecRegistry::defaults();
@@ -332,53 +342,25 @@ utils::Task<Row> Dataset::read_impl(Timestamp timestamp,
                 throw std::out_of_range("unknown column: " + name);
     const auto search = mode == ReadMode::Exact ? container::MP4Container::SearchMode::Exact
                                                 : container::MP4Container::SearchMode::Before;
-    Row result;
     const auto selected = [&](const std::string& name) {
         return !columns || std::find(columns->begin(), columns->end(), name) != columns->end();
     };
-    const auto video_count =
-        std::count_if(this->columns_.begin(), this->columns_.end(), [&](const auto& column) {
-            return selected(column.first) && std::holds_alternative<ImageSpec>(column.second);
-        });
-    const auto max_video_workers = std::min<std::size_t>(
-        video_count ? video_count - 1 : 0, std::max(1u, std::thread::hardware_concurrency()) - 1);
-    // Start independent video decoders together. GPAC sample access is
-    // serialized by MP4Container, while each track has its own codec context.
-    // Keep a decoder on the caller thread to avoid one unnecessary worker.
-    std::vector<std::pair<std::string, std::future<std::optional<Value>>>> pending;
-    std::size_t launched = 0;
+    std::vector<std::string> names;
+    std::vector<utils::Task<std::optional<Value>>> tasks;
     for (const auto& [name, dtype] : this->columns_) {
         if (!selected(name))
             continue;
-        if (std::holds_alternative<ImageSpec>(dtype) && launched < max_video_workers) {
-            auto* reader = this->readers_.at(name).get();
-            pending.emplace_back(name, std::async(std::launch::async, [reader, timestamp, search] {
-                                     return reader->read(timestamp, search).get();
-                                 }));
-            ++launched;
-            continue;
-        }
-        if (auto value = co_await this->readers_.at(name)->read(timestamp, search)) {
-            validate_value(dtype, *value);
-            result.emplace(name, std::move(*value));
+        names.push_back(name);
+        tasks.emplace_back(this->readers_.at(name)->read(timestamp, search));
+    }
+    auto values = co_await utils::when_all(std::move(tasks));
+    Row result;
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        if (auto& value = values[i]) {
+            validate_value(this->columns_.at(names[i]), *value);
+            result.emplace(names[i], std::move(*value));
         }
     }
-    // Always join all workers, even if a decoder fails. Their futures own
-    // completion and must not outlive the Dataset operation/track readers.
-    std::exception_ptr failure;
-    for (auto& [name, future] : pending) {
-        try {
-            if (auto value = future.get()) {
-                validate_value(this->columns_.at(name), *value);
-                result.emplace(name, std::move(*value));
-            }
-        } catch (...) {
-            if (!failure)
-                failure = std::current_exception();
-        }
-    }
-    if (failure)
-        std::rethrow_exception(failure);
     co_return result;
 }
 
@@ -577,6 +559,7 @@ void Dataset::initialize(DatasetSpec spec,
                 const auto& [column_name, column_options] = *found;
                 setting = column_options;
             }
+            const auto time_base = setting.time_base.value_or(Timestamp(1, 1'000'000));
             // The selected encoder determines storage media kind, not the schema.
             auto encoder = registry.make_encoder(dtype, setting);
             if (auto* data = std::get_if<std::unique_ptr<codecs::DataEncoder>>(&encoder))
@@ -593,10 +576,10 @@ void Dataset::initialize(DatasetSpec spec,
             const auto track = this->storage_->add_track({
                 .title = name,
                 .kind = kind,
-                .timescale = setting.timescale.value_or(container::MP4Container::DefaultTimescale),
+                .timescale = static_cast<std::uint32_t>(time_base.denominator()),
             });
             this->writers_.emplace(name, std::make_unique<container::MP4TrackEncoder>(
-                                             *this->storage_, track, std::move(encoder)));
+                                             *this->storage_, track, std::move(encoder), time_base));
         }
         this->storage_->set_metadata("mpds_metadata", this->spec_.serialize());
     } catch (...) {
@@ -664,10 +647,6 @@ utils::Task<void> Dataset::close() {
         if (this->storage_->mode() == container::MP4Container::Mode::Write) {
             for (auto& [name, writer] : this->writers_)
                 co_await writer->flush();
-            for (const auto& [name, dtype] : this->columns_) {
-                if (!this->writers_.at(name)->configured())
-                    throw std::runtime_error("encoder did not produce a decoder configuration");
-            }
             this->storage_->finalize();
         }
         for (auto& [name, writer] : this->writers_)

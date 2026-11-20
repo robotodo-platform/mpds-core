@@ -3,6 +3,7 @@
 #include <array>
 #include <cassert>
 #include <cmath>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -30,8 +31,8 @@ void test_main(int, char**) {
     auto file = std::make_shared<utils::MemoryFile>();
     const auto spec = video_schema({"a", "b"});
     auto options = video_create_options();
-    options.column_options["a"].timescale = 25;
-    options.column_options["b"].timescale = 25;
+    options.column_options["a"].time_base = Timestamp(1, 25);
+    options.column_options["b"].time_base = Timestamp(1, 25);
     options.spec = spec;
     auto writer = create_dataset(file, std::move(options));
 
@@ -137,4 +138,62 @@ void test_main(int, char**) {
 
     reader->close().get();
     rejects([&] { reader->read(Timestamp(1, 25)).get(); });
+
+    // An empty schema is a valid dataset, not a missing dataset.
+    {
+        auto storage = std::make_shared<utils::MemoryFile>();
+        const auto schema = video_schema({});
+        auto writer = create_dataset(storage, {.spec = schema});
+        writer->close().get();
+        auto reader = open_dataset(storage);
+        assert(reader->spec().serialize() == schema.serialize());
+        assert(reader->count().empty());
+        assert(reader->get_coord_range().empty());
+        assert(reader->read(Timestamp(0, 25)).get().empty());
+        assert(!reader->read_range().next().get());
+        reader->close().get();
+    }
+
+    // Declared columns survive a round-trip even when no samples were written.
+    {
+        auto storage = std::make_shared<utils::MemoryFile>();
+        auto schema = video_schema({"idle"});
+        schema.v2().columns.emplace("tensor", TensorSpec{});
+        auto writer = create_dataset(storage, {.spec = schema});
+        writer->close().get();
+        auto reader = open_dataset(storage);
+        assert(reader->spec().serialize() == schema.serialize());
+        assert(reader->count() ==
+               (std::map<std::string, std::size_t>{{"idle", 0}, {"tensor", 0}}));
+        assert(reader->get_coord_range().empty());
+        assert(reader->read(Timestamp(0, 25)).get().empty());
+        assert(reader->read(Timestamp(0, 25), std::nullopt, ReadMode::Previous).get().empty());
+        assert(!reader->read_range().next().get());
+        reader->close().get();
+    }
+
+    // An unused column must not affect a populated column's samples or index.
+    {
+        auto storage = std::make_shared<utils::MemoryFile>();
+        const auto schema = video_schema({"active", "idle"});
+        auto writer = create_dataset(storage, {.spec = schema});
+        writer->write(Timestamp(0, 25), {{"active", video_frame(64)}}).get();
+        writer->close().get();
+        auto reader = open_dataset(storage);
+        assert(reader->spec().serialize() == schema.serialize());
+        assert(reader->count() ==
+               (std::map<std::string, std::size_t>{{"active", 1}, {"idle", 0}}));
+        assert(reader->get_coord_range().size() == 1);
+        assert(reader->get_coord_range().at("active") ==
+               (std::pair{Timestamp(0, 25), Timestamp(0, 25)}));
+        const auto row = reader->read(Timestamp(0, 25)).get();
+        assert(row.size() == 1 && row.contains("active"));
+        check_pixel(row.at("active"), 64);
+        assert(reader->read(Timestamp(0, 25), std::vector<std::string>{"idle"}).get().empty());
+        auto samples = reader->read_range();
+        const auto sample = samples.next().get();
+        assert(sample && sample->key == "active" && sample->timestamp == Timestamp(0, 25));
+        assert(!samples.next().get());
+        reader->close().get();
+    }
 }

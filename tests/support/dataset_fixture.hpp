@@ -62,7 +62,7 @@ class DatasetFixture {
         spec.v2().columns.emplace(name, ImageSpec{.shape = std::move(shape), .format = mode});
         schema_ = std::move(spec);
         auto& column = options_.column_options[name];
-        column.timescale = info.timescale;
+        column.time_base = utils::Fraction(1, info.timescale);
         column.encoder = codec->dataset_selector();
         column.encoder_options = codec_options(*codec);
         encoders_.emplace(std::move(name), std::move(codec));

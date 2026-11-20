@@ -147,27 +147,6 @@ Fraction Fraction::from_double(double value) {
     return {(bits >> 63) ? -n : n, d};
 }
 
-std::int64_t Fraction::ticks_exact(std::int64_t scale) const {
-    validate();
-    if (scale <= 0)
-        throw std::invalid_argument("timescale must be positive");
-    const __int128 n = static_cast<__int128>(numerator_) * scale;
-    if (n % denominator_)
-        throw std::invalid_argument("timestamp is not exactly representable on target timebase");
-    return checked(n / denominator_);
-}
-
-std::int64_t Fraction::ticks_floor(std::int64_t scale) const {
-    validate();
-    if (scale <= 0)
-        throw std::invalid_argument("timescale must be positive");
-    const __int128 n = static_cast<__int128>(numerator_) * scale;
-    __int128 result = n / denominator_;
-    if (n % denominator_ < 0)
-        --result;
-    return checked(result);
-}
-
 std::strong_ordering Fraction::operator<=>(const Fraction& other) const {
     validate();
     other.validate();

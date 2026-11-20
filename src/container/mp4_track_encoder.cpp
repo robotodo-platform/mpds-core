@@ -3,7 +3,14 @@
 #include "../utils/async_event.hpp"
 #include "../utils/scope_exit.hpp"
 
+#ifdef __EMSCRIPTEN__
+// GPAC's headers reference Emscripten types; include SDK C++ headers first.
+#include <emscripten/emscripten.h>
+#endif
+#include <gpac/tools.h>
+#include <cstdint>
 #include <exception>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -13,9 +20,33 @@ using codecs::CodecState;
 using codecs::VideoConfig;
 using codecs::VideoEncoder;
 
+namespace {
+
+utils::Fraction rescale_codec_time(utils::Fraction value, std::int64_t timescale) {
+    const auto numerator = value.numerator();
+    const auto denominator = value.denominator();
+    const auto magnitude = numerator < 0 ? static_cast<std::uint64_t>(-static_cast<__int128>(numerator))
+                                         : static_cast<std::uint64_t>(numerator);
+    const auto product = static_cast<__int128>(magnitude) * timescale;
+    // GPAC rescaling truncates; codec transport clocks require nearest-tick
+    // conversion. Its documented source-timescale limit is 32 bits.
+    const auto truncated = denominator <= UINT32_MAX
+                               ? static_cast<__int128>(gf_timestamp_rescale(
+                                     magnitude, denominator, timescale))
+                               : product / denominator;
+    const auto ticks = truncated + (2 * (product - truncated * denominator) >= denominator);
+    if (ticks > static_cast<__int128>(std::numeric_limits<std::int64_t>::max()) +
+                    (numerator < 0))
+        throw std::overflow_error("encoded decode timestamp exceeds MP4 track clock");
+    return utils::Fraction(static_cast<std::int64_t>(numerator < 0 ? -ticks : ticks), timescale);
+}
+
+} // namespace
+
 MP4TrackEncoder::MP4TrackEncoder(MP4Container& container, TrackIndex track_index,
-                                 codecs::Encoder encoder)
+                                 codecs::Encoder encoder, utils::Fraction time_base)
     : container_(container), track_index_(track_index), encoder_(std::move(encoder)),
+      time_base_(time_base),
       state_changed_(std::make_shared<utils::AsyncEvent>()) {
     std::visit(
         [](const auto& encoder) {
@@ -64,6 +95,9 @@ void MP4TrackEncoder::validate_timestamp_value_locked(utils::Fraction timestamp)
         throw std::logic_error("track encoder is not writable");
     if (this->last_written_ && timestamp <= *this->last_written_)
         throw std::invalid_argument("MPDS column timestamps must be strictly increasing");
+    if ((static_cast<__int128>(timestamp.numerator()) * this->time_base_.denominator()) %
+        (static_cast<__int128>(timestamp.denominator()) * this->time_base_.numerator()))
+        throw std::invalid_argument("timestamp is not an integer multiple of column time_base");
     this->container_.validate_timestamp(this->track_index_, timestamp);
 }
 
@@ -111,6 +145,17 @@ void MP4TrackEncoder::write_outputs_locked() {
     std::visit(
         [this](auto& encoder) {
             while (auto sample = encoder->try_receive()) {
+                // Dataset writes timestamps only. Codec-generated presentation
+                // durations are not independent timing fields in ISO BMFF.
+                if (sample->packet) {
+                    sample->packet->duration.reset();
+                    if (sample->packet->decode_timestamp)
+                        sample->packet->decode_timestamp = rescale_codec_time(
+                            *sample->packet->decode_timestamp, this->time_base_.denominator());
+                    if (sample->packet->decode_duration)
+                        sample->packet->decode_duration = rescale_codec_time(
+                            *sample->packet->decode_duration, this->time_base_.denominator());
+                }
                 this->container_.write(
                     this->track_index_,
                     {
@@ -190,10 +235,18 @@ utils::Task<void> MP4TrackEncoder::flush() {
         co_await this->state_changed_->wait(observed);
     }
 
-    co_await std::visit([](auto& encoder) { return encoder->flush(); }, this->encoder_);
+    // A never-used encoder has no pending samples or output configuration.
+    const bool configured = std::visit(
+        [](const auto& encoder) { return encoder->state() != CodecState::Unconfigured; },
+        this->encoder_);
+    if (configured)
+        co_await std::visit([](auto& encoder) { return encoder->flush(); }, this->encoder_);
     {
         std::lock_guard lock(this->mutex_);
-        this->write_outputs_locked();
+        if (configured)
+            this->write_outputs_locked();
+        if (this->last_written_ && !this->container_.track_configured(this->track_index_))
+            throw std::runtime_error("encoder did not produce a decoder configuration");
         this->flushing_ = false;
     }
     failed.dismiss();

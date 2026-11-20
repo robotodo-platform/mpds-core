@@ -14,13 +14,12 @@ a CPU decoder validation, not a new Jetson hardware result.
   pictures still reach the decoder. `drain_filtered()` retains exact
   rational PTS association and remains the final correctness check.
   On a new target, stale mappings for discarded frames are pruned.
-- In `Dataset::read_impl()`, selected **independent video tracks** are
-  read concurrently using bounded standard-library async workers (up
-  to hardware concurrency minus the caller). One selected track remains
-  on the caller; data tracks and single-column requests retain their
-  existing path. `MP4Container` still protects the shared GPAC handle;
-  each video track retains its own decoder contexts. All spawned
-  workers are joined before returning, including on errors.
+- **Current, uncommitted revision:** `Dataset::read_impl()` starts **all
+  selected columns** with a generic `utils::when_all()` coroutine
+  primitive, irrespective of dtype. There is no Dataset-managed
+  `std::async`, new thread or CPU-count policy. Tasks are all started
+  before awaiting results, and exceptions are propagated after awaiting
+  each operation. The codec/backend determines actual CPU concurrency.
 - No public API, decoder defaults, Python-specific threading, persistent
   decoder cache or Dataset-owned worker pool was introduced.
 
@@ -62,6 +61,25 @@ H.264 process CPU time at roughly **2.2 effective cores**. Full episode
 iteration remains approximately one-core and did not regress. These
 measurements distinguish total CPU work from wall latency; they do not
 imply any global one-CPU restriction on decoders.
+
+### Correction: coroutine-only implementation (uncommitted)
+
+The **2.62/2.60 ms** results in the historical table above were measured
+with the subsequently rejected `std::async(std::launch::async)`
+per-request workers. They **do not apply** to the current generic
+coroutine-only implementation. A later three-round Release measurement
+of the same point reads gave **5.17 ms AV1** and **5.34 ms H.264**,
+approximately **one effective core**. Full episodes gave **197.8 ms
+AV1** and **206.3 ms H.264**, also approximately one core.
+
+The cause is the GStreamer direct decoder path: only the **encoder**
+pipeline installs a `queue`; a normal decoder has no pump task.
+`Codec::send()` calls `Pipeline::submit()` synchronously, which calls
+`gst_pad_push()` and runs decoder/conversion work on the caller before
+the task reaches a suspension point. Coroutine fan-out therefore
+permits asynchronous backends to overlap, but does not force the
+present direct backend to run on multiple cores. This is an intentional
+backend policy boundary, not a Dataset concern.
 
 CPU single-frame encoding, other platform distributions, production
 decoder-default comparisons and NVIDIA EOS B-frame loss are independent

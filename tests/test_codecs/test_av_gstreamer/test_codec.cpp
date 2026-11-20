@@ -260,7 +260,9 @@ void test_typed_ordered_reconfigure() {
     std::array<bool, 12> seen{};
     std::size_t decoded = 0;
     while (auto frame = decoder->try_receive()) {
-        const auto index = frame->timestamp.ticks_exact(25);
+        int index = 0;
+        while (index < 12 && frame->timestamp != mpds::utils::Fraction(index, 25))
+            ++index;
         if (index < 0 || index >= 12 || seen[static_cast<std::size_t>(index)])
             throw std::runtime_error("reconfigured decoder changed timestamps");
         seen[static_cast<std::size_t>(index)] = true;
@@ -337,6 +339,7 @@ void test_native_nv12_input() {
             encoder->encode({
                 .image = mpds::test::image_from_luma(64, 64, mpds::Bytes(64 * 64, i * 11)),
                 .timestamp = mpds::utils::Fraction(i, 30),
+                .duration = mpds::utils::Fraction(i + 1, 300),
             });
         encoder->flush().get();
         std::vector<VideoSample> samples;
@@ -345,16 +348,18 @@ void test_native_nv12_input() {
         if (samples.size() != 8 || !samples[0].config)
             throw std::runtime_error("requested encoder input format failed");
         auto decoder = make_gstreamer_decoder({}, {}, test_schedule());
+        int index = 0;
         for (auto& sample : samples) {
-            if (!sample.packet || sample.packet->duration != mpds::utils::Fraction(1, 30))
-                throw std::runtime_error("encoder lost exact nominal frame duration");
+            if (!sample.packet ||
+                sample.packet->duration != mpds::utils::Fraction(++index, 300))
+                throw std::runtime_error("encoder lost exact presentation duration");
             decoder->decode(std::move(sample));
         }
         decoder->flush().get();
         int received = 0;
         while (auto frame = decoder->try_receive()) {
             if (frame->timestamp != mpds::utils::Fraction(received, 30) ||
-                frame->duration != mpds::utils::Fraction(1, 30))
+                frame->duration != mpds::utils::Fraction(received + 1, 300))
                 throw std::runtime_error("decoder lost exact frame timing");
             if (!frame->image || frame->image->format() != mpds::ImageFormat::RGB)
                 throw std::runtime_error("decoder did not return RGB logical Image");
@@ -896,7 +901,9 @@ void test_gstreamer_codec_backend() {
     std::array<bool, 3> seen{};
     std::size_t decoded = 0;
     while (auto frame = decoder->try_receive()) {
-        const auto i = frame->timestamp.ticks_exact(25);
+        int i = 0;
+        while (i < 3 && frame->timestamp != mpds::utils::Fraction(i, 25))
+            ++i;
         if (i < 0 || i >= 3 || seen[static_cast<std::size_t>(i)])
             throw std::runtime_error("GStreamer decoder returned an unexpected frame");
         seen[static_cast<std::size_t>(i)] = true;

@@ -93,10 +93,6 @@ class MP4Container final {
 
     void write_sample(TrackIndex, Packet, std::uint32_t description_index);
     StoredSample read_sample(TrackIndex, std::size_t);
-    // MP4 timescale ticks are strictly internal; callers use rational seconds.
-    std::optional<std::size_t> find_sample_index(TrackIndex track_index, Timestamp timestamp,
-                                                 SearchMode mode);
-
     struct ReadIndex {
         std::vector<TrackInfo> tracks;
         std::vector<Timestamp> origins;
@@ -119,6 +115,7 @@ class MP4Container final {
     std::vector<std::vector<std::pair<Timestamp, std::uint32_t>>> indices_;
     std::vector<TrackInfo> infos_;
     std::vector<std::optional<Timestamp>> last_dts_;
+    std::vector<std::optional<std::uint32_t>> last_decode_duration_;
     std::vector<bool> sorted_indices_;
     mutable std::vector<std::vector<std::size_t>> sync_indices_;
     mutable std::vector<bool> sync_index_ready_;

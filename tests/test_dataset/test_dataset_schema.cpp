@@ -30,7 +30,7 @@ void check_pixel(const mpds::Value& image, std::uint8_t expected) {
 void test_main(int, char**) {
     // Track identity comes from column names, not physical track positions.
     auto spec = video_schema({"second", "first"});
-    spec.v2().index = ScalarSpec{DataType::Fraction};
+    spec.v2().index = IndexSpec{IndexType::Fraction};
     auto file = std::make_shared<utils::MemoryFile>();
     auto options = video_create_options();
     {
@@ -177,7 +177,7 @@ void test_main(int, char**) {
     {
         auto file = std::make_shared<utils::MemoryFile>();
         auto options = video_create_options();
-        options.column_options["a"].timescale = 30000;
+        options.column_options["a"].time_base = Timestamp(1, 30000);
         options.spec = video_schema({"a"});
         auto writer = create_dataset(file, std::move(options));
         writer->write(Timestamp(1, 25), {{"a", video_frame(96)}}).get();
@@ -246,7 +246,7 @@ void test_main(int, char**) {
     });
     rejects([&] {
         auto invalid = video_create_options();
-        invalid.column_options["missing"].timescale = 1000;
+        invalid.column_options["missing"].time_base = Timestamp(1, 1000);
         invalid.spec = video_schema({"a"});
         Dataset::create(std::make_shared<utils::MemoryFile>(), std::move(invalid)).get();
     });

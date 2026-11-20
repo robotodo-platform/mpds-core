@@ -21,7 +21,8 @@ namespace mpds::container {
 // Calls are thread-safe; Dataset orders submissions and each track checks timestamps.
 class MP4TrackEncoder final {
   public:
-    MP4TrackEncoder(MP4Container& container, TrackIndex track_index, codecs::Encoder encoder);
+    MP4TrackEncoder(MP4Container& container, TrackIndex track_index, codecs::Encoder encoder,
+                    utils::Fraction time_base);
     ~MP4TrackEncoder();
 
     MP4TrackEncoder(const MP4TrackEncoder&) = delete;
@@ -50,6 +51,7 @@ class MP4TrackEncoder final {
     MP4Container& container_;
     TrackIndex track_index_;
     codecs::Encoder encoder_;
+    utils::Fraction time_base_;
 
     mutable std::mutex mutex_;
     std::optional<utils::Fraction> last_written_;

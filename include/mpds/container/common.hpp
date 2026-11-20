@@ -13,10 +13,13 @@ enum class PacketType { Key, Delta };
 
 struct Packet {
     Bytes data{};
+    // Presentation timestamp and optional presentation duration.
     utils::Fraction timestamp;
     std::optional<utils::Fraction> duration;
     PacketType type = PacketType::Key;
+    // Decode timing is independent of presentation timing (e.g. B-frames).
     std::optional<utils::Fraction> decode_timestamp{};
+    std::optional<utils::Fraction> decode_duration{};
 };
 
 // Both video and data codecs publish configuration before packets. A

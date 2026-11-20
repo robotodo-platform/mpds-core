@@ -22,7 +22,7 @@ void test_main(int, char**) {
 
     DatasetSpec spec{
         .data = DatasetSpecV2{
-            .index = ScalarSpec{DataType::Fraction},
+            .index = IndexSpec{IndexType::Fraction},
             .columns =
                 {
                     {"", ScalarSpec{DataType::Object}},
@@ -56,10 +56,19 @@ void test_main(int, char**) {
     assert(!columns.at("any_tensor").contains("shape"));
     assert(!columns.at("any_tensor").contains("dtype"));
     const auto parsed = DatasetSpec::parse(json);
-    assert(parsed.v2().index.type == DataType::Fraction);
+    assert(parsed.v2().index.type == IndexType::Fraction);
     assert(parsed.v2().columns == spec.v2().columns);
     assert(parsed.version == DatasetVersion::parse("2.0.0"));
     assert(parsed.version.to_string() == "2.0.0");
+    // All standard index declarations are valid schema, regardless of which
+    // logical index domains the Dataset runtime currently implements.
+    for (const auto& index : {R"({"type":"fraction"})", R"({"type":"int"})",
+                              R"({"type":"datetime","precision":"ms"})",
+                              R"({"type":"timedelta","precision":"ns","user_data":{}})"}) {
+        const auto schema = DatasetSpec::parse(
+            std::string(R"({"version":"2.0.0","index":)") + index + R"(,"columns":{}})");
+        assert(DatasetSpec::parse(schema.serialize()).v2().index == schema.v2().index);
+    }
     assert(
         DatasetSpec::parse(
             R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"shape_only":{"type":"tensor","shape":[3]},"dtype_only":{"type":"tensor","dtype":"float32"}}})")

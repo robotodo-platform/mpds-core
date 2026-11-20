@@ -38,7 +38,6 @@ void test_main(int, char**) {
     constexpr Fraction deferred_invalid(1, 0);
     static_assert(noexcept(Fraction(1, 0)));
     rejects([&] { (void)(deferred_invalid == Fraction{}); });
-    rejects([&] { (void)deferred_invalid.ticks_exact(1); });
     rejects([&] { (void)(Fraction(1, -2) + Fraction{}); });
     assert(Fraction(2, 6).numerator() == 1);
     assert(Fraction(2, 6).denominator() == 3);
@@ -47,15 +46,11 @@ void test_main(int, char**) {
     assert(Fraction(2, 6) == Fraction(1, 3));
     assert(Fraction(-2, 6) == Fraction(-1, 3));
     assert(Fraction(0, 99) == Fraction{});
-    assert(Fraction(1001, 30000).ticks_exact(30000) == 1001);
-    assert(Fraction(-1001, 30000).ticks_exact(30000) == -1001);
-    assert(Fraction(3, 2).ticks_floor(1) == 1);
-    assert(Fraction(-3, 2).ticks_floor(1) == -2);
     assert(Fraction(1, 3) + Fraction(1, 6) == Fraction(1, 2));
     assert(Fraction(1, 3) - Fraction(2, 3) == Fraction(-1, 3));
     assert(Fraction(1001, 30000) + Fraction(1001, 30000) == Fraction(1001, 15000));
     assert(Fraction(1, 2000000000) < Fraction(1, 1000000000));
-    assert(Fraction(2, 69) > Fraction::nanoseconds(28'985'507));
+    assert(Fraction(2, 69) > Fraction(28'985'507, 1'000'000'000));
     assert(Fraction::parse("1001/30000") == Fraction(1001, 30000));
     assert(Fraction::parse("0.01") == Fraction(1, 100));
     assert(Fraction::parse("1e-3") == Fraction(1, 1000));
@@ -75,10 +70,6 @@ void test_main(int, char**) {
     rejects([] { (void)Fraction::from_double(std::numeric_limits<double>::infinity()); });
     rejects([] { (void)Fraction(1, 0).numerator(); });
     rejects([] { (void)Fraction(1, -2).denominator(); });
-    rejects([] { (void)Fraction(1, 3).ticks_exact(1000000000); });
-    rejects([] { (void)Fraction(1, 2000000000).ticks_exact(1000000000); });
-    rejects([] { (void)Fraction(1, 3).ticks_floor(0); });
-    rejects([] { (void)Fraction(INT64_MAX, 1).ticks_exact(1000000000); });
     rejects([] { (void)(Fraction(INT64_MAX, 1) + Fraction(1, 1)); });
     rejects([] { (void)(Fraction(INT64_MIN, 1) - Fraction(1, 1)); });
 
@@ -87,11 +78,11 @@ void test_main(int, char**) {
     auto file = std::make_shared<mpds::utils::MemoryFile>();
     {
         auto options = video_create_options();
-        options.column_options["frames"].timescale = 30000;
+        options.column_options["frames"].time_base = Fraction(1001, 30000);
         options.spec = video_schema({"frames"});
         auto writer = create_dataset(file, std::move(options));
         rejects([&] {
-            writer->write(Fraction::nanoseconds(33'366'667), {{"frames", video_frame(200)}}).get();
+            writer->write(Fraction(33'366'667, 1'000'000'000), {{"frames", video_frame(200)}}).get();
         });
         writer->write(Fraction(1001, 30000), {{"frames", video_frame(32)}}).get();
         writer->write(Fraction(2002, 30000), {{"frames", video_frame(96)}}).get();
@@ -103,7 +94,7 @@ void test_main(int, char**) {
         auto reader = open_dataset(file);
         check_pixel(reader->read(Fraction(1001, 30000)).get().at("frames"), 32);
         check_pixel(reader->read(Fraction(2002, 30000)).get().at("frames"), 96);
-        assert(reader->read(Fraction::nanoseconds(33'366'667)).get().empty());
+        assert(reader->read(Fraction(33'366'667, 1'000'000'000)).get().empty());
         check_pixel(reader->read(Fraction(1001, 30000), std::nullopt, mpds::ReadMode::Previous)
                         .get()
                         .at("frames"),
@@ -158,8 +149,8 @@ void test_main(int, char**) {
     file = std::make_shared<mpds::utils::MemoryFile>();
     {
         auto options = video_create_options();
-        options.column_options["a"].timescale = 1000;
-        options.column_options["b"].timescale = 30000;
+        options.column_options["a"].time_base = Fraction(1, 1000);
+        options.column_options["b"].time_base = Fraction(1, 30000);
         options.spec = video_schema({"a", "b"});
         auto writer = create_dataset(file, std::move(options));
         writer->write(Fraction(1, 25), {{"a", video_frame(32)}}).get();

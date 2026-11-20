@@ -6,8 +6,7 @@
 
 namespace mpds::utils {
 
-// Exact rational seconds, reduced only when components are requested. No implicit int, datetime or
-// floating timestamp conversions are provided at the Dataset boundary.
+// Exact rational number, reduced only when components are requested.
 class Fraction {
   public:
     constexpr Fraction() noexcept = default;
@@ -24,19 +23,6 @@ class Fraction {
     std::int64_t numerator() const;
 
     std::int64_t denominator() const;
-
-    static Fraction from_ticks(std::int64_t ticks, std::int64_t timescale) {
-        return Fraction(ticks, timescale);
-    }
-
-    static Fraction nanoseconds(std::int64_t ticks) {
-        return Fraction(ticks, 1'000'000'000);
-    }
-
-    // Throws if the rational time is not exactly representable on this clock.
-    std::int64_t ticks_exact(std::int64_t timescale) const;
-    // Exact floor for lookup, not rounding the stored/query coordinate.
-    std::int64_t ticks_floor(std::int64_t timescale) const;
 
     std::strong_ordering operator<=>(const Fraction& other) const;
     bool operator==(const Fraction& other) const;

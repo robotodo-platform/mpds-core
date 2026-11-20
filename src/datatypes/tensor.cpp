@@ -1,6 +1,7 @@
 #include "mpds/datatypes/tensor.hpp"
 #include "mpds/datatypes/common.hpp"
 #include "mpds/datatypes/image.hpp"
+#include "mpds/errors.hpp"
 #ifdef MPDS_HAS_GSTREAMER_CUDA
 #include "../utils/cuda_sync.hpp"
 #endif
@@ -99,7 +100,8 @@ void TensorSpec::validate(const Tensor& tensor) const {
         expected = {kDLFloat, 64, 1};
         break;
     default:
-        throw std::invalid_argument("tensor dtype is not representable in DLPack");
+        throw UnsupportedError("native tensor dtype is not implemented: " +
+                               std::string(data_type_name(*dtype)));
     }
     if (view.dtype.code != expected.code || view.dtype.bits != expected.bits ||
         view.dtype.lanes != expected.lanes)

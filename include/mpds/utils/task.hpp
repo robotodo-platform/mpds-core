@@ -10,6 +10,7 @@
 #include <optional>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace mpds::utils {
 
@@ -65,10 +66,11 @@ class TaskPromiseBase {
         template <class P>
         std::coroutine_handle<> await_suspend(std::coroutine_handle<P> h) const noexcept {
             auto& p = h.promise();
-            const auto next = p.continuation;
+            std::coroutine_handle<> next;
             {
                 std::lock_guard lock(p.mutex);
                 p.completed = true;
+                next = p.continuation;
             }
             p.completed_cv.notify_all();
             return next ? next : std::noop_coroutine();
@@ -169,11 +171,15 @@ template <class T> class Task {
     }
 
     template <class P> std::coroutine_handle<> await_suspend(std::coroutine_handle<P> parent) {
-        handle_.promise().continuation = parent;
-        if constexpr (requires(P& p) { p.execution_gate(); })
-            handle_.promise().gate = parent.promise().execution_gate();
+        auto& promise = handle_.promise();
+        std::lock_guard lock(promise.mutex);
+        if (promise.completed)
+            return parent;
+        promise.continuation = parent;
         if (std::exchange(started_, true))
             return std::noop_coroutine();
+        if constexpr (requires(P& p) { p.execution_gate(); })
+            promise.gate = parent.promise().execution_gate();
         return handle_;
     }
 
@@ -246,11 +252,15 @@ template <> class Task<void> {
     }
 
     template <class P> std::coroutine_handle<> await_suspend(std::coroutine_handle<P> parent) {
-        handle_.promise().continuation = parent;
-        if constexpr (requires(P& p) { p.execution_gate(); })
-            handle_.promise().gate = parent.promise().execution_gate();
+        auto& promise = handle_.promise();
+        std::lock_guard lock(promise.mutex);
+        if (promise.completed)
+            return parent;
+        promise.continuation = parent;
         if (std::exchange(started_, true))
             return std::noop_coroutine();
+        if constexpr (requires(P& p) { p.execution_gate(); })
+            promise.gate = parent.promise().execution_gate();
         return handle_;
     }
 
@@ -284,5 +294,26 @@ template <> class Task<void> {
     Handle handle_;
     bool started_ = false;
 };
+
+// Start all operations before awaiting any of them. No threads or executors
+// are created here; individual backends control where their work resumes.
+template <class T> Task<std::vector<T>> when_all(std::vector<Task<T>> tasks) {
+    for (auto& task : tasks)
+        task.start();
+    std::vector<T> results;
+    results.reserve(tasks.size());
+    std::exception_ptr failure;
+    for (auto& task : tasks) {
+        try {
+            results.push_back(co_await task);
+        } catch (...) {
+            if (!failure)
+                failure = std::current_exception();
+        }
+    }
+    if (failure)
+        std::rethrow_exception(failure);
+    co_return results;
+}
 
 } // namespace mpds::utils

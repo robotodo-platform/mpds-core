@@ -199,7 +199,7 @@ void test_main(int, char**) {
     constexpr std::size_t dataset_frames = 40;
     {
         auto options = mpds::test::video_create_options();
-        options.column_options["video"].timescale = 25;
+        options.column_options["video"].time_base = mpds::Timestamp(1, 25);
         options.spec = mpds::test::video_schema({"video"});
         auto writer = mpds::test::create_dataset(dataset_memory, std::move(options));
         for (std::size_t i = 0; i < dataset_frames; ++i)

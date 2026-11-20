@@ -327,11 +327,16 @@ EM_JS(int, wc_encoder_submit, (unsigned id, const void* data, int size, double t
           }
       });
 
+struct PresentationTiming {
+    utils::Fraction timestamp;
+    std::optional<utils::Fraction> duration;
+};
+
 class WebCodecsDecoderState {
   public:
     ImageFormat output_format = ImageFormat::RGB;
     unsigned id = 0;
-    std::unordered_map<std::int64_t, utils::Fraction> submitted;
+    std::unordered_map<std::int64_t, PresentationTiming> submitted;
     std::function<void(CodecOutput<VideoFrame>)> emit;
     std::function<void()> flush_done;
     std::function<void(std::string)> on_error;
@@ -355,7 +360,7 @@ class WebCodecsEncoderState {
   public:
     unsigned id = 0;
     WebCodecsEncoderConfig config;
-    std::unordered_map<std::int64_t, utils::Fraction> submitted;
+    std::unordered_map<std::int64_t, PresentationTiming> submitted;
     std::function<void(CodecOutput<Packet>)> emit;
     std::function<void()> flush_done;
     std::function<void(std::string)> on_error;
@@ -435,15 +440,14 @@ EMSCRIPTEN_KEEPALIVE void mpds_wc_decoded(unsigned id, const std::uint8_t* bytes
         const auto it = state->submitted.find(time);
         if (it == state->submitted.end())
             throw std::runtime_error("decoded picture timestamp has no matching MPDS input");
-        const auto& [submitted_time, presentation_time] = *it;
-        auto pts = presentation_time;
+        const auto timing = it->second;
         state->submitted.erase(it);
         if (state->emit) {
             auto owned = std::make_shared<Bytes>(bytes, bytes + size);
             state->emit(VideoFrame{.image = std::make_shared<WebCodecsImage>(
                                        std::move(owned), width, height, state->output_format),
-                                   .timestamp = pts,
-                                   .duration = {}});
+                                   .timestamp = timing.timestamp,
+                                   .duration = timing.duration});
         }
     } catch (const std::exception& e) {
         state->error(e.what());
@@ -511,13 +515,13 @@ EMSCRIPTEN_KEEPALIVE void mpds_wc_encoded(unsigned id, const std::uint8_t* bytes
         const auto it = state->submitted.find(time);
         if (it == state->submitted.end())
             throw std::runtime_error("WebCodecs encoded packet timestamp has no matching input");
-        const auto [submitted_time, pts] = *it;
+        const auto timing = it->second;
         const auto dts = state->decoding_clock.next_dts();
         state->submitted.erase(it);
         if (state->emit)
             state->emit(Packet{.data = Bytes(bytes, bytes + size),
-                               .timestamp = pts,
-                               .duration = std::nullopt,
+                               .timestamp = timing.timestamp,
+                               .duration = timing.duration,
                                .type = key ? PacketType::Key : PacketType::Delta,
                                .decode_timestamp = dts});
     } catch (const std::exception& e) {
@@ -566,7 +570,8 @@ make_webcodecs_decoder_session(ImageFormat mode) {
         if (input.data.size() > INT32_MAX)
             throw std::overflow_error("WebCodecs encoded frame is too large");
         const auto timestamp = to_microseconds(input.timestamp);
-        auto [it, inserted] = state->submitted.emplace(timestamp, input.timestamp);
+        auto [it, inserted] = state->submitted.emplace(
+            timestamp, PresentationTiming{input.timestamp, input.duration});
         if (!inserted)
             throw std::invalid_argument(
                 "MPDS presentation timestamps collide at WebCodecs microsecond precision");
@@ -642,7 +647,8 @@ make_webcodecs_encoder_session(WebCodecsEncoderConfig config) {
         const auto time = to_microseconds(input.frame.timestamp);
         if (state->last_input_pts && time <= *state->last_input_pts)
             throw std::invalid_argument("WebCodecs encoder requires increasing PTS");
-        auto [it, inserted] = state->submitted.emplace(time, input.frame.timestamp);
+        auto [it, inserted] = state->submitted.emplace(
+            time, PresentationTiming{input.frame.timestamp, input.frame.duration});
         if (!inserted)
             throw std::invalid_argument("WebCodecs encoder timestamp collision");
         state->decoding_clock.submit(input.frame.timestamp);

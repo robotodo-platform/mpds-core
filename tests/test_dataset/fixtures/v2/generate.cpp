@@ -95,9 +95,9 @@ int main(int argc, char** argv) {
             {"speed-preset", "medium"},
             {"option-string", "open-gop=1:b-adapt=0:bframes=3:keyint=8:min-keyint=8:scenecut=0"},
         },
-        .timescale = 1000000,
+        .time_base = mpds::Timestamp(1, 1000000),
     };
-    options.column_options["sample_data"].timescale = 10000;
+    options.column_options["sample_data"].time_base = mpds::Timestamp(1, 10000);
 
     auto writer = mpds::Dataset::create(output, std::move(options)).get();
     for (auto& sample : samples)

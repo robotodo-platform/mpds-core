@@ -38,12 +38,14 @@ using EncodedDataSample = ::mpds::EncodedSample<DataConfig>;
 
 struct VideoFrame {
     std::shared_ptr<const Image> image;
+    // Presentation timing; duration is optional and independent of framerate.
     utils::Fraction timestamp;
     std::optional<utils::Fraction> duration;
 };
 
 struct DataSample {
     Value value;
+    // Presentation timing; duration is optional.
     utils::Fraction timestamp;
     std::optional<utils::Fraction> duration;
 };

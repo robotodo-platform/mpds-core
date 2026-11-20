@@ -399,8 +399,9 @@ acceptance tests: [P1.5 interop enhancement review](reports/image-tensor-interop
   using a GStreamer pad probe before `videoconvert`; continue decoding
   reference frames. Existing exact rational timestamp filtering is retained.
   **19 November:** Restore this optimization after its accidental removal in
-  `8b24efa`, with segment-aware comparison; multi-column video reads now
-  run independently. See
+  `8b24efa`, with segment-aware comparison. Dataset now expresses
+  concurrent reads for all selected columns with `utils::when_all()`;
+  actual CPU execution remains backend-controlled. See
   [CPU decoder follow-up](reports/cpu-decoder-preroll-concurrency-2026-11-19.md).
   One-thread random-seek latency improved ~18% at 64x64 and ~71% on a
   synthetic 1280x720 H.264 MPDS fixture (67.2 ms vs 63.8 ms TorchCodec).

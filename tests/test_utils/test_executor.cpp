@@ -12,6 +12,23 @@ using mpds::utils::AsyncEvent;
 using mpds::utils::Schedule;
 using mpds::utils::Task;
 
+Task<int> immediate_value(int value) {
+    co_return value;
+}
+
+Task<int> wait_for_value(std::shared_ptr<AsyncEvent> event, std::atomic<int>& started,
+                         int value) {
+    const auto observed = event->version();
+    ++started;
+    co_await event->wait(observed);
+    co_return value;
+}
+
+Task<int> failed_value() {
+    throw std::runtime_error("test failure");
+    co_return 0;
+}
+
 Task<void> observe_event(std::shared_ptr<AsyncEvent> event, Schedule executor,
                          std::atomic<int>& completed, std::thread::id* resumed_on = nullptr) {
     const auto before = event->version();
@@ -33,6 +50,40 @@ Task<void> scheduled_start(Schedule executor, std::atomic<int>& entered) {
 
 void test_main(int, char**) {
     auto executor = test_schedule();
+    {
+        std::vector<Task<int>> tasks;
+        tasks.emplace_back(immediate_value(3));
+        tasks.emplace_back(immediate_value(5));
+        assert((mpds::utils::when_all(std::move(tasks)).get() == std::vector<int>{3, 5}));
+    }
+    {
+        auto event = std::make_shared<AsyncEvent>();
+        std::atomic<int> started{0};
+        std::vector<Task<int>> tasks;
+        tasks.emplace_back(wait_for_value(event, started, 7));
+        tasks.emplace_back(wait_for_value(event, started, 11));
+        auto joined = mpds::utils::when_all(std::move(tasks));
+        joined.start();
+        assert(started == 2);
+        event->signal();
+        assert((joined.get() == std::vector<int>{7, 11}));
+    }
+    {
+        auto event = std::make_shared<AsyncEvent>();
+        std::atomic<int> started{0};
+        std::vector<Task<int>> tasks;
+        tasks.emplace_back(failed_value());
+        tasks.emplace_back(wait_for_value(event, started, 13));
+        auto joined = mpds::utils::when_all(std::move(tasks));
+        joined.start();
+        assert(started == 1);
+        event->signal();
+        try {
+            (void)joined.get();
+            assert(false && "when_all must propagate failures");
+        } catch (const std::runtime_error&) {
+        }
+    }
     {
         // Dataset coordination has no dispatcher: signalling resumes waiters
         // after releasing the event mutex, on the signalling thread.

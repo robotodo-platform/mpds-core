@@ -58,7 +58,8 @@ void test_main(int, char**) {
         create_dataset(std::make_shared<utils::MemoryFile>(), std::move(invalid_codec));
     rejects([&] { invalid_writer->write(Timestamp(0, 25), {{"video", video_frame(64)}}).get(); });
 
-    // A schema image column cannot silently bind to an MP4 metadata/data track.
+    // An unused image column has no samples to decode; its physical track kind
+    // does not constrain the schema (a data codec may encode image values).
     {
         auto data_track_file = std::make_shared<utils::MemoryFile>();
         container::MP4Container container(data_track_file, container::MP4Container::Mode::Write);
@@ -76,6 +77,9 @@ void test_main(int, char**) {
                                });
         container.set_metadata("mpds_metadata", video_schema({"video"}).serialize());
         container.finalize();
-        rejects([&] { Dataset::open(data_track_file).get(); });
+        auto reader = Dataset::open(data_track_file).get();
+        assert(reader->count().at("video") == 0);
+        assert(reader->read(Timestamp(0, 25)).get().empty());
+        reader->close().get();
     }
 }
