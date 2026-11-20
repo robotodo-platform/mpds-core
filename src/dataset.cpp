@@ -158,7 +158,7 @@ void Dataset::open_column(const std::string& name, const DataSpec& dtype, std::s
     if (const auto found = options.column_options.find(name); found != options.column_options.end())
         setting = found->second;
     if (!setting.device)
-        setting.device = options.device;
+        setting.device = options.default_device;
 
     std::optional<ImageFormat> format;
     if (const auto* image = std::get_if<ImageSpec>(&dtype))
@@ -247,7 +247,7 @@ utils::Task<std::unique_ptr<Dataset>> Dataset::create(std::shared_ptr<utils::Fil
         std::move(file), container::MP4Container::Mode::Write);
     const auto registry =
         options.codec_registry ? options.codec_registry : DatasetCodecRegistry::defaults();
-    dataset->initialize(std::move(spec), options.column_options, options.device, *registry);
+    dataset->initialize(std::move(spec), options.column_options, options.default_device, *registry);
     co_return dataset;
 }
 

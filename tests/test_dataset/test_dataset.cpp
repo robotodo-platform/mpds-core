@@ -155,12 +155,12 @@ void test_main(int, char**) {
         schema.v2().columns.emplace("tensor", TensorSpec{});
         auto options = video_create_options();
         options.spec = schema;
-        options.device = Device{DeviceType::CPU};
+        options.default_device = Device{DeviceType::CPU};
         options.column_options["tensor"].device = Device{DeviceType::Auto};
         auto writer = create_dataset(storage, std::move(options));
         writer->close().get();
         OpenOptions open;
-        open.device = Device{DeviceType::CPU};
+        open.default_device = Device{DeviceType::CPU};
         auto reader = open_dataset(storage, std::move(open));
         assert(reader->spec().serialize() == schema.serialize());
         assert(reader->count() == (std::map<std::string, std::size_t>{{"idle", 0}, {"tensor", 0}}));
@@ -202,13 +202,13 @@ void test_main(int, char**) {
         auto options = video_create_options();
         options.spec = video_schema({"camera"});
         options.column_options["camera"].encoder = "h264";
-        options.device = Device{DeviceType::CPU};
+        options.default_device = Device{DeviceType::CPU};
         auto writer = create_dataset(storage, std::move(options));
         writer->write(Timestamp(0, 25), {{"camera", video_frame(72)}}).get();
         writer->close().get();
 
         OpenOptions open;
-        open.device = Device{DeviceType::CPU};
+        open.default_device = Device{DeviceType::CPU};
         open.column_options["camera"].decoder = "h264";
         auto reader = open_dataset(storage, std::move(open));
         check_pixel(reader->read(Timestamp(0, 25)).get().at("camera"), 72);
@@ -227,7 +227,7 @@ void test_main(int, char**) {
         auto storage = std::make_shared<utils::MemoryFile>();
         auto options = video_create_options();
         options.spec = video_schema({"camera"});
-        options.device = Device{DeviceType::CUDA};
+        options.default_device = Device{DeviceType::CUDA};
         options.column_options["camera"].encoder = "gstreamer:x264enc";
         options.column_options["camera"].device = Device{DeviceType::CPU};
         auto writer = create_dataset(storage, std::move(options));
@@ -235,7 +235,7 @@ void test_main(int, char**) {
         writer->close().get();
 
         OpenOptions open;
-        open.device = Device{DeviceType::CUDA};
+        open.default_device = Device{DeviceType::CUDA};
         open.column_options["camera"].device = Device{DeviceType::CPU};
         auto reader = open_dataset(storage, std::move(open));
         check_pixel(reader->read(Timestamp(0, 25)).get().at("camera"), 84);
@@ -244,7 +244,7 @@ void test_main(int, char**) {
         // Explicit Auto also overrides an inherited CUDA requirement.
         auto automatic = video_create_options();
         automatic.spec = video_schema({"camera"});
-        automatic.device = Device{DeviceType::CUDA};
+        automatic.default_device = Device{DeviceType::CUDA};
         automatic.column_options["camera"].encoder = "gstreamer:x264enc";
         automatic.column_options["camera"].device = Device{DeviceType::Auto};
         auto selected = create_dataset(std::make_shared<utils::MemoryFile>(),
@@ -254,7 +254,7 @@ void test_main(int, char**) {
 
         auto invalid = video_create_options();
         invalid.spec = video_schema({"camera"});
-        invalid.device = Device{DeviceType::CUDA};
+        invalid.default_device = Device{DeviceType::CUDA};
         invalid.column_options["camera"].encoder = "gstreamer:x264enc";
         auto rejected = create_dataset(std::make_shared<utils::MemoryFile>(), std::move(invalid));
         rejects([&] { rejected->write(Timestamp(0, 25), {{"camera", video_frame(8)}}).get(); });

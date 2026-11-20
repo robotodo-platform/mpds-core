@@ -36,7 +36,7 @@ WebCodecs video bridge does not provide JPEG encoding.
 On read, the stored codec determines the decoder format automatically;
 `decoder = "h264"` can constrain it explicitly.
 
-`CreateOptions::device` and `OpenOptions::device` specify dataset-wide codec
+`CreateOptions::default_device` and `OpenOptions::default_device` specify dataset-wide codec
 execution defaults; per-column `device` takes precedence. Omitted device or
 `DeviceType::Auto` lets the backend select. An explicit CPU/CUDA requirement
 must be supported by the chosen codec implementation. The execution device
