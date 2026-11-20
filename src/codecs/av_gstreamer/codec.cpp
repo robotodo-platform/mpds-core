@@ -633,6 +633,47 @@ std::optional<VideoConfig> output_config_from_caps(const GstCaps* caps, std::str
 
     return description;
 }
+
+// AV1 obu-stream caps do not necessarily carry codec_data. The sequence-header
+// OBU supplies the AV1CodecConfigurationRecord required by MP4.
+Bytes av1_config_from_packet(const std::uint8_t* data, std::size_t size) {
+    if (size > G_MAXUINT32)
+        throw std::invalid_argument("AV1 encoded sample exceeds parser size limit");
+    auto parser = std::unique_ptr<GstAV1Parser, decltype(&gst_av1_parser_free)>(
+        gst_av1_parser_new(), gst_av1_parser_free);
+    std::size_t offset = 0;
+    while (offset < size) {
+        GstAV1OBU obu{};
+        guint32 consumed = 0;
+        if (gst_av1_parser_identify_one_obu(parser.get(), data + offset,
+                                            static_cast<guint32>(size - offset), &obu,
+                                            &consumed) != GST_AV1_PARSER_OK ||
+            consumed == 0)
+            throw std::invalid_argument("invalid AV1 encoded OBU stream");
+        if (obu.obu_type == GST_AV1_OBU_SEQUENCE_HEADER) {
+            GstAV1SequenceHeaderOBU header{};
+            if (gst_av1_parser_parse_sequence_header_obu(parser.get(), &obu, &header) !=
+                GST_AV1_PARSER_OK)
+                throw std::invalid_argument("invalid AV1 sequence header");
+            const auto& color = header.color_config;
+            Bytes config{
+                0x81,
+                static_cast<std::uint8_t>((header.seq_profile << 5) |
+                                          header.operating_points[0].seq_level_idx),
+                static_cast<std::uint8_t>((header.operating_points[0].seq_tier << 7) |
+                                          (color.high_bitdepth << 6) | (color.twelve_bit << 5) |
+                                          (color.mono_chrome << 4) | (color.subsampling_x << 3) |
+                                          (color.subsampling_y << 2) |
+                                          color.chroma_sample_position),
+                0,
+            };
+            config.insert(config.end(), data + offset, data + offset + consumed);
+            return config;
+        }
+        offset += consumed;
+    }
+    throw std::invalid_argument("AV1 encoded sample lacks sequence header OBU");
+}
 } // namespace
 
 namespace gstreamer_detail {
@@ -1347,6 +1388,11 @@ drain_filtered(std::optional<utils::Fraction> min_pts) {
                 throw std::runtime_error("GStreamer map failed");
             auto unmap = [&map](GstBuffer* b) { gst_buffer_unmap(b, &map); };
             std::unique_ptr<GstBuffer, decltype(unmap)> mapped(buffer, unmap);
+            if (encoder_codec.starts_with("av01")) {
+                std::lock_guard lock(description_mutex);
+                if (output_config_ && output_config_->codec_privdata.empty())
+                    output_config_->codec_privdata = av1_config_from_packet(map.data, map.size);
+            }
             return Packet{.data = Bytes(map.data, map.data + map.size),
                           .timestamp = *pts,
                           .duration = duration,

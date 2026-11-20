@@ -67,6 +67,9 @@ foreach(source IN LISTS MPDS_TEST_SOURCES)
       AND (NOT MPDS_WITH_GSTREAMER_CUDA OR NOT MPDS_TEST_NVIDIA))
     continue()
   endif()
+  if(relative STREQUAL "test_dataset/test_dataset_av1.cpp" AND NOT MPDS_TEST_NVIDIA)
+    continue()
+  endif()
 
   string(REPLACE "/" "_" test_name "${relative}")
   string(REGEX REPLACE "\\.cpp$" "" test_name "${test_name}")
@@ -111,7 +114,10 @@ foreach(source IN LISTS MPDS_TEST_SOURCES)
   endif()
   set_tests_properties(${target} PROPERTIES SKIP_RETURN_CODE 77)
 
-  if(directory STREQUAL "test_codecs/test_av_gstreamer" AND
+  if(relative STREQUAL "test_dataset/test_dataset_av1.cpp")
+    set_tests_properties(${target} PROPERTIES LABELS hardware
+      ENVIRONMENT "G_DEBUG=fatal-criticals" TIMEOUT 60)
+  elseif(directory STREQUAL "test_codecs/test_av_gstreamer" AND
       relative STREQUAL "test_codecs/test_av_gstreamer/test_cuda_interop.cpp")
     set_tests_properties(${target} PROPERTIES LABELS hardware
       ENVIRONMENT "G_DEBUG=fatal-criticals" TIMEOUT 120)
