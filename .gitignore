@@ -3,7 +3,6 @@
 
 # Root configuration
 !/.gitignore
-!/.gitmodules
 !/.clang-format
 !/CMakeLists.txt
 !/pixi.toml
@@ -17,3 +16,13 @@
 !/include/
 !/src/
 !/tests/
+!/thirdparty/
+
+# Package definitions only; upstream sources are fetched by Pixi.
+/thirdparty/*
+!/thirdparty/gpac/
+/thirdparty/gpac/*
+!/thirdparty/gpac/recipe.yaml
+!/thirdparty/jsoncons/
+/thirdparty/jsoncons/*
+!/thirdparty/jsoncons/pixi.toml

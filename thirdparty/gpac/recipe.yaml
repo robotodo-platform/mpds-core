@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0
+package:
+  name: gpac
+  version: "26.8.dev0"
+
+source:
+  git: https://github.com/gpac/gpac.git
+  rev: 09c7767c91823d99d3cd0e35333f04a3520cf8f6
+  submodules: false
+
+build:
+  script: |
+    set -eu
+    ./configure \
+      --prefix="$PREFIX" \
+      --isomedia-only --enable-dasher --static-build \
+      --use-freetype=no --disable-lzma \
+      --disable-dvb4linux --disable-alsa --disable-pulseaudio \
+      --disable-jack --disable-oss --use-curl=no --use-ssl=no \
+      --use-nghttp2=no --use-ngtcp2=no --use-nghttp3=no
+    make lib
+    make install-lib
+
+requirements:
+  build:
+    - ${{ compiler('c') }}
+    - ${{ compiler('cxx') }}
+    - make
+    - pkg-config
+  host:
+    - zlib

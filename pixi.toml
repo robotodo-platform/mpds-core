@@ -4,9 +4,13 @@ channels = ["conda-forge"]
 platforms = ["linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
+[workspace.dependencies]
+jsoncons = { path = "thirdparty/jsoncons" }
+gpac = { path = "thirdparty/gpac/recipe.yaml" }
+
 [package]
 name = "mpds-core"
-version = "0.1.0"
+version = "0.0.0a0"
 
 [package.build]
 backend = { name = "pixi-build-cmake", version = "0.*" }
@@ -16,10 +20,12 @@ compilers = ["c", "cxx"]
 extra-args = ["-DBUILD_SHARED_LIBS=ON"]
 
 [package.build-dependencies]
-make = "*"
 pkg-config = "*"
 
 [package.host-dependencies]
+jsoncons = { workspace = true }
+gpac = { workspace = true }
+dlpack = "1.0.*"
 gstreamer = "*"
 gst-plugins-base = "*"
 gst-plugins-bad = "*"
@@ -27,36 +33,25 @@ glib = "*"
 zlib = "*"
 
 [package.run-dependencies]
-gstreamer = "*"
-gst-plugins-base = "*"
+jsoncons = { workspace = true }
+dlpack = "1.0.*"
 gst-plugins-good = "*"
-gst-plugins-bad = "*"
 gst-plugins-ugly = "*"
 gst-libav = "*"
 
 [dependencies]
+mpds-core = { path = "." }
 cmake = ">=3.26"
 ninja = "*"
-clang-format = "*"
 pkg-config = "*"
+clang-format = "*"
 cxx-compiler = "*"
 c-compiler = "*"
-make = "*"
-gstreamer = "*"
-gst-plugins-base = "*"
-glib = "*"
-zlib = "*"
-gst-plugins-ugly = ">=1.28.8,<2"
-gst-libav = ">=1.28.8,<2"
-gst-plugins-bad = ">=1.28.8,<2"
-gst-plugins-good = ">=1.28.8,<2"
+
+[activation.env]
+CMAKE_GENERATOR = "Ninja"
 
 [tasks]
-submodules = "git submodule update --init --recursive"
-format = "find include src tests benchmarks -type f \\( -name '*.hpp' -o -name '*.cpp' \\) -print0 | xargs -0 -r clang-format -i --style=file"
-format-check = "find include src tests benchmarks -type f \\( -name '*.hpp' -o -name '*.cpp' \\) -print0 | xargs -0 -r clang-format --dry-run --Werror --style=file"
-configure = { cmd = "PKG_CONFIG_LIBDIR=$CONDA_PREFIX/lib/pkgconfig:$CONDA_PREFIX/share/pkgconfig cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_SHARED_LIBS=ON -DCMAKE_INSTALL_PREFIX=$CONDA_PREFIX -DCMAKE_PREFIX_PATH=$CONDA_PREFIX", depends-on = ["submodules"] }
-build = { cmd = "cmake --build build -j && cmake --install build", depends-on = ["configure"] }
-test = { cmd = "PKG_CONFIG_LIBDIR=$CONDA_PREFIX/lib/pkgconfig:$CONDA_PREFIX/share/pkgconfig cmake -S tests -B build/tests -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_PREFIX_PATH=$CONDA_PREFIX && cmake --build build/tests -j && ctest --test-dir build/tests --output-on-failure", depends-on = ["submodules"] }
-
-benchmark = "cmake -S benchmarks -B build/benchmarks -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=$CONDA_PREFIX && cmake --build build/benchmarks --target mpds_dataset_multitrack_bench && ./build/benchmarks/mpds_dataset_multitrack_bench"
+format = "clang-format -i include/**/*.hpp src/**/*.hpp src/**/*.cpp tests/**/*.hpp tests/**/*.cpp benchmarks/**/*.cpp"
+test = "cmake -S tests -B build/tests -DCMAKE_BUILD_TYPE=Debug && cmake --build build/tests --parallel && ctest --test-dir build/tests --output-on-failure"
+benchmark = "cmake -S benchmarks -B build/benchmarks -DCMAKE_BUILD_TYPE=Release && cmake --build build/benchmarks --parallel && ctest --test-dir build/benchmarks -V"

@@ -34,7 +34,7 @@ std::vector<std::vector<Image>> make_frames(std::size_t tracks) {
                                 static_cast<std::uint8_t>(
                                     20 + (x / 8 + y / 16 + frame * 7 + track * 31) % 205));
             result[track].push_back(
-                std::make_shared<mpds::TensorImage>(width, height, mpds::PixelFormat::RGB24,
+                std::make_shared<mpds::TensorImage>(width, height, mpds::ImageFormat::RGB24,
                                                     mpds::Buffer::from_vector(std::move(pixels))));
         }
     }
@@ -53,11 +53,11 @@ double run_once(std::size_t tracks, int bframes) {
         const auto name = "camera" + std::to_string(track);
         options.spec.v2().columns.emplace(
             name, mpds::ImageSpec{.shape = std::vector<std::size_t>{height, width, 3},
-                                  .pixel_format = mpds::PixelFormat::RGB});
+                                  .format = mpds::ImageFormat::RGB});
         options.column_options.emplace(
             name, mpds::ColumnCreateOptions{.encoder = "gstreamer:x264enc",
                                             .encoder_options = encoder_options,
-                                            .timescale = static_cast<std::uint32_t>(fps)});
+                                            .time_base = mpds::utils::Fraction(1, fps)});
     }
 
     auto dataset = mpds::Dataset::create(file, std::move(options)).get();

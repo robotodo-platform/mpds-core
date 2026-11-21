@@ -1,23 +1,25 @@
 # Development
 
-Pixi supplies build tools and prebuilt GStreamer libraries. CMake builds GPAC
-from the pinned `thirdparty/gpac` Git submodule as an external project,
-without requiring a separate build script or system-wide installation.
+Pixi supplies build tools, GStreamer and DLPack, and builds jsoncons and GPAC
+from pinned upstream revisions. Their package definitions are in
+`thirdparty/jsoncons/pixi.toml` and `thirdparty/gpac/recipe.yaml`;
+no Git submodules are needed.
 
 ## Setup
 
 ```sh
 pixi install
-pixi run build
 ```
 
-`pixi install` creates the development environment with the native GStreamer
-toolchain. Jupyter kernel packages are not project dependencies.
-`pixi run build` initializes GPAC, builds the shared `mpds_core` library and
-installs it into the environment. Python bindings are owned by `mpds-python`.
-Build outputs stay under `build/` (`build/tests/` and `build/benchmarks/` for
-standalone tests and benchmarks). Pixi installs the library into its environment;
-ordinary CMake installations retain the platform-default prefix (`/usr/local` on Linux).
+`pixi install` creates the development environment and installs the
+`mpds-core` package with its native GStreamer dependencies.
+Jupyter kernel packages are not project dependencies.
+`pixi build` produces the distributable Conda package.
+Python bindings are owned by `mpds-python`.
+Test and benchmark executables build under `build/tests/` and
+`build/benchmarks/`, linking against the installed package.
+Ordinary CMake installations retain the platform-default prefix
+(`/usr/local` on Linux) and require native dependencies to be installed separately.
 
 The three local samples are `workspaces/python_dataset.ipynb`,
 `workspaces/python_cuda_dataset.ipynb` (NVIDIA hardware), and
@@ -33,22 +35,19 @@ never creates, copies, overwrites or limits samples. A fresh checkout does
 not contain anyone else's workspace.
 
 The core uses CMake's standard `BUILD_SHARED_LIBS` switch (static by default).
-Pixi builds the shared variant for interactive C++ kernel loading.
+Pixi packages the shared variant for interactive C++ kernel loading.
 
 `pixi run test` builds and runs CTest after setup.
 
 ```sh
 pixi run format
-pixi run format-check
+pixi run format --dry-run --Werror
 ```
 
-The root `CMakeLists.txt` defines targets, dependencies and GPAC's source build.
-Native GPAC uses a static isomedia-only configuration with unrelated network,
-audio and device integrations disabled. Its link dependencies are explicit
-CMake targets rather than a host-dependent search for optional libraries.
+The root `CMakeLists.txt` builds MPDS against installed native dependencies.
+The GPAC recipe builds the static isomedia-only library.
 `pixi.toml` defines the environment and build commands. The root `.clang-format`
 is intentionally discoverable by editors. `pixi.lock` pins development packages.
-CMake exports `compile_commands.json` under `build/`.
 
 GPAC reads seekable file-like objects through `gfio://`; its output-block
 callbacks write into the same `FileIO` abstraction.

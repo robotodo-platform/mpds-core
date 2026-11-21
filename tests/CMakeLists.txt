@@ -2,7 +2,11 @@
 cmake_minimum_required(VERSION 3.20)
 project(mpds_tests LANGUAGES C CXX)
 enable_testing()
-add_subdirectory(.. "${CMAKE_CURRENT_BINARY_DIR}/core")
+if(EMSCRIPTEN)
+  add_subdirectory(.. "${CMAKE_CURRENT_BINARY_DIR}/core")
+else()
+  find_package(mpds_core CONFIG REQUIRED)
+endif()
 if(NOT EMSCRIPTEN)
   find_package(PkgConfig REQUIRED)
   pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET
@@ -20,7 +24,7 @@ if(EMSCRIPTEN)
     # The browser harness executes these C++ tests through real WebCodecs.
     function(mpds_add_web_fixture name source output)
       add_executable(${name} "${source}")
-      target_link_libraries(${name} PRIVATE mpds_core)
+      target_link_libraries(${name} PRIVATE mpds_core::mpds_core)
       target_compile_options(${name} PRIVATE -fexceptions)
       target_link_options(${name} PRIVATE
         -fexceptions
@@ -77,7 +81,7 @@ foreach(source IN LISTS MPDS_TEST_SOURCES)
   set(target "mpds_${test_name}")
 
   add_executable(${target} "${source}" "${CMAKE_CURRENT_SOURCE_DIR}/support/main.cpp")
-  target_link_libraries(${target} PRIVATE mpds_core)
+  target_link_libraries(${target} PRIVATE mpds_core::mpds_core)
   target_compile_definitions(${target} PRIVATE
     MPDS_CONTAINER_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test_container/fixtures"
     MPDS_DATASET_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test_dataset/fixtures"
