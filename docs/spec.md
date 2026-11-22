@@ -1,12 +1,16 @@
 # MPDS Format Specification (V2)
 
+The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHALL**, **SHALL NOT**, **SHOULD**, **SHOULD NOT**, **RECOMMENDED**, **MAY**, and **OPTIONAL** in this document are to be interpreted as described in [RFC 2119](https://www.ietf.org/rfc/rfc2119.txt).
+
 ## 1. Overview
 
 MPDS stores independently indexed, multimodal data columns in an MP4 file. This specification defines MPDS-specific conventions; standard MP4 behavior is not redefined here.
+This specification is intended for developers implementing conformant MPDS readers, writers, and related tooling.
 
 ## 2. Container Layout
 
-An MPDS file **MUST** contain a UTF-8 JSON schema under the file-level `mdta` key `mpds_metadata`. Each declared column **MUST** correspond to exactly one MP4 track, identified by `trak/udta/name` rather than its track position or ID. Additional undeclared tracks **MAY** exist.
+An MPDS file **MUST** contain a UTF-8 JSON schema under the file-level `mdta` key `mpds_metadata`. 
+Each declared column **MUST** correspond to exactly one MP4 track and **MUST** be identified by `trak/udta/name`. 
 
 The `name` payload consists of four zero bytes followed by the UTF-8 column name, without a terminating NUL. Names **MAY** be empty but **MUST NOT** contain NUL; missing or ambiguous names cannot identify a column.
 
@@ -29,7 +33,8 @@ The `mpds_metadata` value **MUST** be a JSON object containing `version`, `index
 
 ### 3.1. Version
 
-`version` **MUST** be a `major.minor.patch` string. This specification defines V2.
+`version` **MUST** be a `major.minor.patch` string. 
+In this specification, `major` **MUST** be `2`.
 
 ### 3.2. Index
 
@@ -121,8 +126,8 @@ The MP4 handler (`trak/mdia/hdlr`) identifies the track kind:
 
 ## 6. File Extension
 
-The recommended filename extension is **`.mpds.mp4`**. Other extensions do not affect format conformance.
+The **RECOMMENDED** filename extension is `.mpds.mp4`. Other extensions do not affect format conformance.
 
 ## 7. Compatibility
 
-Conformant implementations **SHOULD** maintain backward compatibility with MPDS V1, but are not required to do so.
+Backward compatibility with MPDS V1 is **RECOMMENDED**, but not required for conformance.
