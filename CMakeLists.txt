@@ -36,12 +36,9 @@ if(EMSCRIPTEN)
 else()
   find_package(PkgConfig REQUIRED)
   pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET
-    gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 gstreamer-pbutils-1.0)
+    gstreamer-1.0>=1.16 gstreamer-app-1.0 gstreamer-video-1.0 gstreamer-pbutils-1.0)
   target_compile_definitions(mpds_core PRIVATE MPDS_WITH_GSTREAMER=1)
-  pkg_check_modules(GSTREAMER_CODEC_PARSERS REQUIRED IMPORTED_TARGET
-    gstreamer-codecparsers-1.0>=1.22)
-  target_compile_definitions(mpds_core PRIVATE GST_USE_UNSTABLE_API=1)
-  target_link_libraries(mpds_core PRIVATE PkgConfig::GSTREAMER PkgConfig::GSTREAMER_CODEC_PARSERS)
+  target_link_libraries(mpds_core PRIVATE PkgConfig::GSTREAMER)
 
   find_package(Threads REQUIRED)
   find_library(ZLIB_STATIC_LIBRARY NAMES libz.a REQUIRED)
@@ -87,6 +84,26 @@ include("${CMAKE_CURRENT_LIST_DIR}/mpds_coreTargets.cmake")
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/mpds_core")
   install(DIRECTORY include/mpds DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
   install(FILES LICENSE.txt DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/mpds-core")
+  option(MPDS_BUILD_STATIC_LIBRARY "Also install a static MPDS core library" OFF)
+  if(BUILD_SHARED_LIBS AND MPDS_BUILD_STATIC_LIBRARY)
+    add_library(mpds_core_objects STATIC $<TARGET_OBJECTS:mpds_core>)
+    set(static_archive "${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_STATIC_LIBRARY_PREFIX}mpds_core${CMAKE_STATIC_LIBRARY_SUFFIX}")
+    set(archive_script "${CMAKE_CURRENT_BINARY_DIR}/mpds_core.mri")
+    file(GENERATE OUTPUT "${archive_script}" CONTENT
+"CREATE ${static_archive}
+ADDLIB $<TARGET_FILE:mpds_core_objects>
+ADDLIB ${GPAC_STATIC_LIBRARY}
+ADDLIB ${ZLIB_STATIC_LIBRARY}
+SAVE
+END
+")
+    add_custom_command(OUTPUT "${static_archive}"
+      COMMAND "${CMAKE_AR}" -M < "${archive_script}"
+      DEPENDS mpds_core_objects "${GPAC_STATIC_LIBRARY}" "${ZLIB_STATIC_LIBRARY}" "${archive_script}"
+      VERBATIM)
+    add_custom_target(mpds_core_static ALL DEPENDS "${static_archive}")
+    install(FILES "${static_archive}" DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+  endif()
   if(NOT BUILD_SHARED_LIBS)
     install(FILES "${GPAC_STATIC_LIBRARY}" "${ZLIB_STATIC_LIBRARY}"
       DESTINATION "${CMAKE_INSTALL_LIBDIR}")

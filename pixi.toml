@@ -19,6 +19,9 @@ backend = { name = "pixi-build-cmake", version = "0.*" }
 compilers = ["c", "cxx"]
 extra-args = ["-DBUILD_SHARED_LIBS=ON"]
 
+[package.build.target.linux.config]
+extra-args = ["-DBUILD_SHARED_LIBS=ON", "-DMPDS_BUILD_STATIC_LIBRARY=ON"]
+
 [package.build-dependencies]
 pkg-config = "*"
 

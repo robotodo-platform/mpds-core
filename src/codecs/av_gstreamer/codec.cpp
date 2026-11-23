@@ -97,14 +97,20 @@ inline bool is_hevc(VideoSampleEntry entry) noexcept {
 } // namespace mpds::codecs::detail
 
 #include "../../utils/async_event.hpp"
+#include "../../utils/scope_exit.hpp"
 
 #include "contexts.hpp"
 #include "image.hpp"
 #include "mpds/codecs/av_gstreamer.hpp"
 #include "mpds/errors.hpp"
 #include "pipeline.hpp"
+#include <gpac/bitstream.h>
+#include <gpac/mpeg4_odf.h>
+#include <gpac/tools.h>
+extern "C" {
+#include <gpac/internal/media_dev.h>
+}
 #include <gst/app/gstappsink.h>
-#include <gst/codecparsers/gstav1bitwriter.h>
 #include <gst/gst.h>
 #include <gst/pbutils/pbutils.h>
 #include <gst/video/video.h>
@@ -192,7 +198,8 @@ std::shared_ptr<const Tensor> GStreamerImage::tensor() const {
     if (cuda)
         throw UnsupportedError("GStreamer CUDA memory support was not built");
 #endif
-    if (!gst_video_frame_map(&owner->frame, &info_, gst_sample_get_buffer(sample_.get()),
+    auto info = info_;
+    if (!gst_video_frame_map(&owner->frame, &info, gst_sample_get_buffer(sample_.get()),
                              static_cast<GstMapFlags>(GST_MAP_READ
 #ifdef MPDS_HAS_GSTREAMER_CUDA
                                                       | (cuda ? GST_MAP_CUDA : 0)
@@ -592,11 +599,14 @@ std::optional<VideoConfig> output_config_from_caps(const GstCaps* caps, std::str
     // Let GStreamer interpret the negotiated codec configuration. pbutils
     // does not preserve MP4 sample-entry variants, which are identified by
     // the negotiated stream-format field rather than the encoder request.
+    std::string identity = std::string(codec);
+#if GST_CHECK_VERSION(1, 20, 0)
     std::unique_ptr<gchar, decltype(&g_free)> discovered(
         gst_codec_utils_caps_get_mime_codec(const_cast<GstCaps*>(caps)), &g_free);
     if (!discovered)
         throw std::runtime_error("GStreamer did not negotiate a supported codec identity");
-    std::string identity = discovered.get();
+    identity = discovered.get();
+#endif
     if (requested->sample_entry == codecs::detail::VideoSampleEntry::Mp4v && identity == "mjpg")
         identity = "mp4v.6C";
     else if (const auto negotiated = codecs::detail::parse_video_codec_identifier(identity)) {
@@ -635,43 +645,40 @@ std::optional<VideoConfig> output_config_from_caps(const GstCaps* caps, std::str
     return description;
 }
 
-// AV1 obu-stream caps do not necessarily carry codec_data. The sequence-header
-// OBU supplies the AV1CodecConfigurationRecord required by MP4.
+// GStreamer need not provide an av1C record in its caps. GPAC already owns
+// AV1 bitstream parsing and MP4 decoder-configuration serialization.
 Bytes av1_config_from_packet(const std::uint8_t* data, std::size_t size) {
-    if (size > G_MAXUINT32)
-        throw std::invalid_argument("AV1 encoded sample exceeds parser size limit");
-    auto parser = std::unique_ptr<GstAV1Parser, decltype(&gst_av1_parser_free)>(
-        gst_av1_parser_new(), gst_av1_parser_free);
-    std::size_t offset = 0;
-    while (offset < size) {
-        GstAV1OBU obu{};
-        guint32 consumed = 0;
-        if (gst_av1_parser_identify_one_obu(parser.get(), data + offset,
-                                            static_cast<guint32>(size - offset), &obu,
-                                            &consumed) != GST_AV1_PARSER_OK ||
-            consumed == 0)
+    auto config = std::unique_ptr<GF_AV1Config, decltype(&gf_odf_av1_cfg_del)>(
+        gf_odf_av1_cfg_new(), &gf_odf_av1_cfg_del);
+    auto stream = std::unique_ptr<GF_BitStream, decltype(&gf_bs_del)>(
+        gf_bs_new(data, size, GF_BITSTREAM_READ), &gf_bs_del);
+    if (!config || !stream)
+        throw std::bad_alloc();
+
+    AV1State state{};
+    gf_av1_init_state(&state);
+    state.config = config.get();
+    utils::ScopeExit reset([&] { gf_av1_reset_state(&state, GF_TRUE); });
+
+    while (gf_bs_available(stream.get())) {
+        const auto offset = gf_bs_get_position(stream.get());
+        u64 length = gf_bs_available(stream.get());
+        ObuType type = OBU_RESERVED_0;
+        if (gf_av1_parse_obu(stream.get(), &type, &length, nullptr, &state) != GF_OK ||
+            !length)
             throw std::invalid_argument("invalid AV1 encoded OBU stream");
-        if (obu.obu_type == GST_AV1_OBU_SEQUENCE_HEADER) {
-            GstAV1SequenceHeaderOBU header{};
-            if (gst_av1_parser_parse_sequence_header_obu(parser.get(), &obu, &header) !=
-                GST_AV1_PARSER_OK)
-                throw std::invalid_argument("invalid AV1 sequence header");
-            const auto& color = header.color_config;
-            Bytes config{
-                0x81,
-                static_cast<std::uint8_t>((header.seq_profile << 5) |
-                                          header.operating_points[0].seq_level_idx),
-                static_cast<std::uint8_t>((header.operating_points[0].seq_tier << 7) |
-                                          (color.high_bitdepth << 6) | (color.twelve_bit << 5) |
-                                          (color.mono_chrome << 4) | (color.subsampling_x << 3) |
-                                          (color.subsampling_y << 2) |
-                                          color.chroma_sample_position),
-                0,
-            };
-            config.insert(config.end(), data + offset, data + offset + consumed);
-            return config;
-        }
-        offset += consumed;
+        if (type != OBU_SEQUENCE_HEADER)
+            continue;
+
+        u8* encoded = nullptr;
+        u32 encoded_size = 0;
+        const auto result = gf_odf_av1_cfg_write(config.get(), &encoded, &encoded_size);
+        std::unique_ptr<u8, decltype(&gf_free)> owned(encoded, &gf_free);
+        if (result != GF_OK || !owned)
+            throw std::runtime_error("GPAC failed to serialize AV1 decoder configuration");
+        Bytes bytes(owned.get(), owned.get() + encoded_size);
+        bytes.insert(bytes.end(), data + offset, data + offset + length);
+        return bytes;
     }
     throw std::invalid_argument("AV1 encoded sample lacks sequence header OBU");
 }
@@ -742,8 +749,6 @@ template <bool Encoding> class Pipeline {
     GstElement* source = nullptr;
     GstElement* sink = nullptr;
     GstCaps* sync_caps = nullptr;
-    std::unique_ptr<GstAV1Parser, decltype(&gst_av1_parser_free)> packet_parser{
-        nullptr, &gst_av1_parser_free};
     bool sync_segment_needed = true;
     bool sync_stream_started = false;
     bool sync_caps_dirty = true;
@@ -1220,39 +1225,13 @@ void submit(Input input) {
 #ifdef MPDS_HAS_GSTREAMER_CUDA
     input_context = cuda_input_.get();
 #endif
-    std::array<guint8, 16> prefix{};
-    guint prefix_size = 0;
-    if constexpr (!Encoding) {
-        const auto* structure = gst_caps_get_structure(sync_caps, 0);
-        if (!bytes->empty() && gst_structure_has_name(structure, "video/x-av1") &&
-            g_strcmp0(gst_structure_get_string(structure, "stream-format"), "obu-stream") == 0 &&
-            g_strcmp0(gst_structure_get_string(structure, "alignment"), "tu") == 0) {
-            if (!packet_parser)
-                packet_parser.reset(gst_av1_parser_new());
-            GstAV1OBU obu{};
-            guint32 consumed = 0;
-            if (bytes->size() > G_MAXUINT32 ||
-                gst_av1_parser_identify_one_obu(packet_parser.get(), bytes->data(),
-                                                static_cast<guint32>(bytes->size()), &obu,
-                                                &consumed) != GST_AV1_PARSER_OK)
-                throw std::invalid_argument("invalid AV1 temporal unit");
-            if (obu.obu_type != GST_AV1_OBU_TEMPORAL_DELIMITER) {
-                prefix_size = prefix.size();
-                if (gst_av1_bit_writer_temporal_delimiter_obu(TRUE, prefix.data(), &prefix_size) !=
-                    GST_AV1_BIT_WRITER_OK)
-                    throw std::runtime_error("GStreamer AV1 delimiter generation failed");
-            }
-        }
-    }
     auto* buffer = image ? wrap_image(*image, input_context)
-                         : gst_buffer_new_allocate(nullptr, prefix_size + bytes->size(), nullptr);
+                         : gst_buffer_new_allocate(nullptr, bytes->size(), nullptr);
     if (!buffer)
         throw std::bad_alloc();
     std::unique_ptr<GstBuffer, decltype(&gst_buffer_unref)> pending(buffer, &gst_buffer_unref);
-    if (prefix_size)
-        gst_buffer_fill(buffer, 0, prefix.data(), prefix_size);
     if (bytes && !bytes->empty())
-        gst_buffer_fill(buffer, prefix_size, bytes->data(), bytes->size());
+        gst_buffer_fill(buffer, 0, bytes->data(), bytes->size());
     GST_BUFFER_PTS(buffer) = pts;
     GST_BUFFER_DTS(buffer) = dts;
     GST_BUFFER_DURATION(buffer) = gst_duration;
@@ -1490,7 +1469,7 @@ void configure_input(const VideoConfig& source_config) {
                          ? byte_stream
                          : (!byte_stream && (!format || g_strcmp0(format, expected) == 0));
     } else if (compatible && identifier->sample_entry == codecs::detail::VideoSampleEntry::Av01) {
-        compatible = format && g_strcmp0(format, "obu-stream") == 0;
+        compatible = !format || g_strcmp0(format, "obu-stream") == 0;
     }
     if (!compatible) {
         gst_caps_unref(caps);
@@ -2408,9 +2387,11 @@ std::string select_device_plugin(std::string plugin, std::optional<Device> devic
     if (device->type == DeviceType::CPU) {
         std::unique_ptr<GstElementFactory, decltype(&gst_object_unref)> factory(
             gst_element_factory_find(plugin.c_str()), gst_object_unref);
+        const auto* klass =
+            factory ? gst_element_factory_get_metadata(factory.get(), GST_ELEMENT_METADATA_KLASS)
+                    : nullptr;
         if (device->index != 0 || backend != NvidiaBackend::None ||
-            (factory && gst_element_factory_list_is_type(
-                            factory.get(), GST_ELEMENT_FACTORY_TYPE_HARDWARE)))
+            (klass && std::strstr(klass, GST_ELEMENT_FACTORY_KLASS_HARDWARE)))
             throw std::invalid_argument("CPU device requires a software codec");
         return plugin;
     }
@@ -2476,6 +2457,7 @@ std::string select_factory(std::string_view media, bool encoding, std::optional<
                                           : std::string(media).c_str()),
                  &gst_caps_unref);
     if (!media.empty() && media != "image/jpeg") {
+#if GST_CHECK_VERSION(1, 22, 0)
         std::unique_ptr<gchar, decltype(&g_free)> discovered(nullptr, &g_free);
         if (!encoding && !config.codec_privdata.empty() &&
             (media == "video/x-h264" || media == "video/x-h265")) {
@@ -2492,6 +2474,7 @@ std::string select_factory(std::string_view media, bool encoding, std::optional<
                        &gst_caps_unref);
         if (described)
             encoded.reset(gst_caps_intersect(encoded.get(), described.get()));
+#endif
     }
     Caps raw(gst_caps_from_string("video/x-raw(ANY)"), &gst_caps_unref);
     if (config.width)
@@ -2504,9 +2487,10 @@ std::string select_factory(std::string_view media, bool encoding, std::optional<
         auto* factory = GST_ELEMENT_FACTORY(item->data);
         const auto backend = nvidia_backend(
             gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory)));
+        const auto* klass = gst_element_factory_get_metadata(factory, GST_ELEMENT_METADATA_KLASS);
+        const bool hardware = klass && std::strstr(klass, GST_ELEMENT_FACTORY_KLASS_HARDWARE);
         if (device && (device->type == DeviceType::CPU
-                ? backend != NvidiaBackend::None ||
-                  gst_element_factory_list_is_type(factory, GST_ELEMENT_FACTORY_TYPE_HARDWARE)
+                ? backend != NvidiaBackend::None || hardware
                 : backend == NvidiaBackend::None))
             continue;
         const bool accepts_encoded = encoding
@@ -2682,20 +2666,20 @@ GStreamerPipeline encoder_pipeline(const VideoConfig& config,
                                                 ? "hev1"
                                                 : "hvc1"},
                           {"alignment", "au"}};
-    } else if (media == "video/x-av1")
-        output.strings = {{"stream-format", "obu-stream"}};
-    if (media == "video/x-h264" || media == "video/x-h265") {
-        // AVC/HEVC encoders that already expose the required MP4 access units
-        // negotiate directly with the sink; a parser would duplicate framing.
-        auto required = std::unique_ptr<GstCaps, decltype(&gst_caps_unref)>(
-            build_caps(output), gst_caps_unref);
-        if (!factory || !gst_element_factory_can_src_all_caps(factory.get(), required.get()))
-            pipeline.elements.push_back(GStreamerElement{
-                .factory = media == "video/x-h264" ? "h264parse" : "h265parse"});
     } else if (media == "video/x-av1") {
-        // OBU-stream caps alone do not guarantee an AV1 configuration record.
-        pipeline.elements.push_back(GStreamerElement{.factory = "av1parse"});
+        output.strings = {{"stream-format", "obu-stream"}, {"alignment", "tu"}};
+        // GStreamer 1.16 has no av1parse; direct temporal-unit output
+        // remains supported when that plugin is unavailable.
+        std::unique_ptr<GstElementFactory, decltype(&gst_object_unref)> parser(
+            gst_element_factory_find("av1parse"), gst_object_unref);
+        if (parser)
+            pipeline.elements.push_back(GStreamerElement{.factory = "av1parse"});
     }
+    // The parser negotiates access-unit alignment and MP4 NAL framing with
+    // appsink. Its passthrough path leaves compatible encoder output unchanged.
+    if (media == "video/x-h264" || media == "video/x-h265")
+        pipeline.elements.push_back(GStreamerElement{
+            .factory = media == "video/x-h264" ? "h264parse" : "h265parse"});
     pipeline.output_caps = std::move(output);
     return pipeline;
 }
@@ -2724,8 +2708,6 @@ GStreamerPipeline decoder_pipeline(const VideoConfig& config,
                                   ? "hev1"
                                   : "hvc1"},
             {"alignment", "au"}};
-    else if (media == "video/x-av1")
-        input.strings = {{"stream-format", "obu-stream"}, {"alignment", "tu"}};
     else if (media == "image/jpeg")
         input.booleans = {{"parsed", true}};
     GStreamerPipeline pipeline{
@@ -2749,24 +2731,16 @@ GStreamerPipeline decoder_pipeline(const VideoConfig& config,
     const bool cuda_output = backend == NvidiaBackend::NvCodec &&
                              (options.device ? options.device->type == DeviceType::CUDA
                                              : native_cuda_memory);
-    initialize();
-    using Factories = std::unique_ptr<GList, decltype(&gst_plugin_feature_list_free)>;
-    std::unique_ptr<GstCaps, decltype(&gst_caps_unref)> encoded(
-        build_caps(pipeline.input_caps), &gst_caps_unref);
-    // A parser is only an adapter when the decoder cannot consume the
-    // declared packet caps itself. Do not parse already-compatible streams.
-    std::unique_ptr<GstElementFactory, decltype(&gst_object_unref)> decoder(
-        gst_element_factory_find(plugin.c_str()), gst_object_unref);
-    if (!decoder || !gst_element_factory_can_sink_all_caps(decoder.get(), encoded.get())) {
-        Factories parsers(gst_element_factory_list_get_elements(
-                              GST_ELEMENT_FACTORY_TYPE_PARSER, GST_RANK_MARGINAL),
-                          &gst_plugin_feature_list_free);
-        Factories compatible(gst_element_factory_list_filter(
-                                 parsers.get(), encoded.get(), GST_PAD_SINK, FALSE),
-                             &gst_plugin_feature_list_free);
-        if (compatible)
-            pipeline.elements.push_back(GStreamerElement{
-                .factory = gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(compatible->data))});
+    // GStreamer negotiates decoder input framing through the parser, without
+    // choosing elements from pad-template capabilities ahead of negotiation.
+    if (media == "video/x-h264" || media == "video/x-h265")
+        pipeline.elements.push_back(GStreamerElement{
+            .factory = media == "video/x-h264" ? "h264parse" : "h265parse"});
+    else if (media == "video/x-av1") {
+        std::unique_ptr<GstElementFactory, decltype(&gst_object_unref)> parser(
+            gst_element_factory_find("av1parse"), gst_object_unref);
+        if (parser)
+            pipeline.elements.push_back(GStreamerElement{.factory = "av1parse"});
     }
     if (backend == NvidiaBackend::V4L2) {
         pipeline.elements.push_back(

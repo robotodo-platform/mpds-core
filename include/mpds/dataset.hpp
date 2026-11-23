@@ -71,7 +71,7 @@ struct CreateOptions {
     std::map<std::string, ColumnCreateOptions> column_options;
     std::shared_ptr<const DatasetCodecRegistry> codec_registry;
     // Dataset-wide codec execution default; per-column device wins.
-    std::optional<Device> default_device;
+    std::optional<Device> device;
 };
 
 struct ColumnOpenOptions {
@@ -85,7 +85,7 @@ struct OpenOptions {
     std::map<std::string, ColumnOpenOptions> column_options;
     std::shared_ptr<const DatasetCodecRegistry> codec_registry;
     // Default decoder execution device, not an output memory request.
-    std::optional<Device> default_device;
+    std::optional<Device> device;
 };
 
 class Dataset {

@@ -16,7 +16,7 @@ void test_main(int, char**) {
         ImageSpec{.shape = std::vector<std::size_t>{180, 320, 3}, .format = ImageFormat::RGB24});
     options.column_options["camera"].encoder = "av1";
     options.column_options["camera"].encoder_options = {{"framerate", "25/1"}};
-    options.default_device = Device{DeviceType::CUDA};
+    options.device = Device{DeviceType::CUDA};
 
     auto writer = Dataset::create(file, std::move(options)).get();
     for (int i = 0; i < 8; ++i) {

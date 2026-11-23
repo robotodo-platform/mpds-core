@@ -221,8 +221,8 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/sysroot_linux-64-2.28-h4ee821c_9.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/wayland-protocols-1.49-hd8ed1ab_0.conda
-      - conda_source: jsoncons[cb8b7c1f] @ thirdparty/jsoncons
-      - conda_source: mpds-core[05bd3021] @ .
+      - conda_source: jsoncons[52201eb2] @ thirdparty/jsoncons
+      - conda_source: mpds-core[03d5d02c] @ .
       linux-aarch64:
       - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/_openmp_mutex-4.5-20_gnu.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/alsa-lib-1.2.16.1-h5bc82ec_1.conda
@@ -416,8 +416,8 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/packaging-26.3-pyhc364b38_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/sysroot_linux-aarch64-2.28-h585391f_9.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
-      - conda_source: jsoncons[e151ca52] @ thirdparty/jsoncons
-      - conda_source: mpds-core[b1335e4f] @ .
+      - conda_source: jsoncons[6916e280] @ thirdparty/jsoncons
+      - conda_source: mpds-core[4c59ceeb] @ .
 packages:
 - conda: https://conda.anaconda.org/conda-forge/linux-64/_openmp_mutex-4.5-20_gnu.conda
   build_number: 20
@@ -7043,15 +7043,15 @@ packages:
   - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libstdcxx-16.2.0-hef695bb_7.conda
   - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libzlib-1.3.2-hdc9db2a_3.conda
   - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/zlib-1.3.2-hdc9db2a_3.conda
-- conda_source: jsoncons[cb8b7c1f] @ thirdparty/jsoncons
+- conda_source: jsoncons[52201eb2] @ thirdparty/jsoncons
   variants:
     c_stdlib: sysroot
     c_stdlib_version: '2.28'
     target_platform: linux-64
   depends:
-  - libstdcxx >=16
-  - libgcc >=16
   - __glibc >=2.28,<3.0.a0
+  - libgcc >=16
+  - libstdcxx >=16
   source:
     git: https://github.com/danielaparker/jsoncons
     explicit_rev: true
@@ -7103,15 +7103,15 @@ packages:
   - conda: https://conda.anaconda.org/conda-forge/linux-64/libgcc-16.2.0-ha9f2e26_7.conda
   - conda: https://conda.anaconda.org/conda-forge/linux-64/libgomp-16.2.0-he0feb66_7.conda
   - conda: https://conda.anaconda.org/conda-forge/linux-64/libstdcxx-16.2.0-h934c35e_7.conda
-- conda_source: jsoncons[e151ca52] @ thirdparty/jsoncons
+- conda_source: jsoncons[6916e280] @ thirdparty/jsoncons
   variants:
     c_stdlib: sysroot
     c_stdlib_version: '2.28'
     target_platform: linux-aarch64
   depends:
-  - libstdcxx >=16
-  - libgcc >=16
   - __glibc >=2.28,<3.0.a0
+  - libgcc >=16
+  - libstdcxx >=16
   source:
     git: https://github.com/danielaparker/jsoncons
     explicit_rev: true
@@ -7163,25 +7163,25 @@ packages:
   - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libgcc-16.2.0-h205dda4_7.conda
   - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libgomp-16.2.0-h8acb6b2_7.conda
   - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libstdcxx-16.2.0-hef695bb_7.conda
-- conda_source: mpds-core[05bd3021] @ .
+- conda_source: mpds-core[03d5d02c] @ .
   variants:
     c_stdlib: sysroot
     c_stdlib_version: '2.28'
     target_platform: linux-64
   depends:
-  - jsoncons
+  - __glibc >=2.28,<3.0.a0
   - dlpack 1.0.*
+  - gst-libav
+  - gst-plugins-bad >=1.28.9,<1.29.0a0
+  - gst-plugins-base >=1.28.9,<1.29.0a0
   - gst-plugins-good
   - gst-plugins-ugly
-  - gst-libav
-  - libgcc >=16
-  - libgcc >=16
-  - libstdcxx >=16
-  - __glibc >=2.28,<3.0.a0
   - gstreamer >=1.28.9,<1.29.0a0
-  - gst-plugins-base >=1.28.9,<1.29.0a0
-  - gst-plugins-bad >=1.28.9,<1.29.0a0
+  - jsoncons
+  - libgcc >=16
+  - libgcc >=16
   - libglib >=2.90.1,<3.0a0
+  - libstdcxx >=16
   - libzlib >=1.3.2,<2.0a0
   source_depends:
     jsoncons:
@@ -7310,26 +7310,26 @@ packages:
   - conda: https://conda.anaconda.org/conda-forge/noarch/python_abi-3.15-9_cp315.conda
   - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
   - conda_source: gpac[3dbb1ed3] @ thirdparty/gpac/recipe.yaml
-  - conda_source: jsoncons[cb8b7c1f] @ thirdparty/jsoncons
-- conda_source: mpds-core[b1335e4f] @ .
+  - conda_source: jsoncons[52201eb2] @ thirdparty/jsoncons
+- conda_source: mpds-core[4c59ceeb] @ .
   variants:
     c_stdlib: sysroot
     c_stdlib_version: '2.28'
     target_platform: linux-aarch64
   depends:
-  - jsoncons
+  - __glibc >=2.28,<3.0.a0
   - dlpack 1.0.*
+  - gst-libav
+  - gst-plugins-bad >=1.28.9,<1.29.0a0
+  - gst-plugins-base >=1.28.9,<1.29.0a0
   - gst-plugins-good
   - gst-plugins-ugly
-  - gst-libav
-  - libgcc >=16
-  - libgcc >=16
-  - libstdcxx >=16
-  - __glibc >=2.28,<3.0.a0
   - gstreamer >=1.28.9,<1.29.0a0
-  - gst-plugins-base >=1.28.9,<1.29.0a0
-  - gst-plugins-bad >=1.28.9,<1.29.0a0
+  - jsoncons
+  - libgcc >=16
+  - libgcc >=16
   - libglib >=2.90.1,<3.0a0
+  - libstdcxx >=16
   - libzlib >=1.3.2,<2.0a0
   source_depends:
     jsoncons:
@@ -7458,4 +7458,4 @@ packages:
   - conda: https://conda.anaconda.org/conda-forge/noarch/python_abi-3.15-9_cp315.conda
   - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
   - conda_source: gpac[db0c6d4f] @ thirdparty/gpac/recipe.yaml
-  - conda_source: jsoncons[e151ca52] @ thirdparty/jsoncons
+  - conda_source: jsoncons[6916e280] @ thirdparty/jsoncons
