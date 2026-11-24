@@ -5,8 +5,11 @@
 !/.gitignore
 !/.clang-format
 !/CMakeLists.txt
+!/cmake/
+!/cmake/*.cmake
 !/pixi.toml
 !/pixi.lock
+!/recipe.yaml
 !/README.md
 !/LICENSE.txt
 
@@ -21,6 +24,9 @@
 # Package definitions only; upstream sources are fetched by Pixi.
 /thirdparty/*
 !/thirdparty/gpac/
+!/thirdparty/cerbero/
+/thirdparty/cerbero/*
+!/thirdparty/cerbero/recipe.yaml
 /thirdparty/gpac/*
 !/thirdparty/gpac/recipe.yaml
 !/thirdparty/jsoncons/

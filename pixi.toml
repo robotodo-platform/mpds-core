@@ -4,48 +4,51 @@ channels = ["conda-forge"]
 platforms = ["linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
+[workspace.build-variants]
+mpds_variant = ["default", "portable"]
+
 [workspace.dependencies]
 jsoncons = { path = "thirdparty/jsoncons" }
 gpac = { path = "thirdparty/gpac/recipe.yaml" }
-mpds-gst = { path = "../mpds-gst" }
+mpds-cerbero = { path = "thirdparty/cerbero/recipe.yaml" }
 
 [package]
 name = "mpds-core"
 version = "0.0.0a0"
 
 [package.build]
-backend = { name = "pixi-build-cmake", version = "0.*" }
-
-[package.build.config]
-compilers = ["c", "cxx"]
-extra-args = ["-DBUILD_SHARED_LIBS=ON"]
-
-[package.build.target.linux.config]
-extra-args = ["-DBUILD_SHARED_LIBS=ON", "-DMPDS_BUILD_STATIC_LIBRARY=ON", "-DCMAKE_SHARED_LINKER_FLAGS=-static-libstdc++"]
-
-[package.build-dependencies]
-pkg-config = "*"
+backend = { name = "pixi-build-rattler-build", version = "0.*" }
 
 [package.host-dependencies]
 jsoncons = { workspace = true }
 gpac = { workspace = true }
-dlpack = "1.0.*"
-mpds-gst = { workspace = true }
-zlib = "*"
+
+[package.host-dependencies."if(mpds_variant == 'portable')"]
+mpds-cerbero = { workspace = true }
 
 [package.run-dependencies]
 jsoncons = { workspace = true }
-dlpack = "1.0.*"
-mpds-gst = { workspace = true }
+
+[package.run-dependencies."if(mpds_variant == 'portable')"]
+mpds-cerbero = { workspace = true }
 
 [dependencies]
-mpds-core = { path = "." }
 cmake = ">=3.26"
 ninja = "*"
 pkg-config = "*"
 clang-format = "*"
 cxx-compiler = "*"
 c-compiler = "*"
+
+[feature.native.dependencies]
+mpds-core = { path = "." }
+
+[feature.portable.dependencies]
+mpds-core = { path = ".", build = "portable_*" }
+
+[environments]
+default = ["native"]
+portable = ["portable"]
 
 [activation.env]
 CMAKE_GENERATOR = "Ninja"

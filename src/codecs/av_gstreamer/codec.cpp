@@ -130,6 +130,7 @@ extern "C" {
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <filesystem>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -145,6 +146,9 @@ extern "C" {
 #include <unordered_set>
 #include <utility>
 #include <variant>
+#if defined(__linux__) || defined(__APPLE__)
+#include <dlfcn.h>
+#endif
 
 namespace mpds::codecs::detail {
 std::shared_ptr<const Tensor> GStreamerImage::tensor() const {
@@ -277,7 +281,31 @@ std::string encoded_media_type(std::string_view codec) {
 
 void initialize() {
     static std::once_flag once;
-    std::call_once(once, [] { gst_init(nullptr, nullptr); });
+    std::call_once(once, [] {
+#if defined(__linux__) || defined(__APPLE__)
+        // The portable distribution keeps its original Cerbero layout beside
+        // libmpds_core. Do not require Python (or an activated build prefix) to
+        // locate the plugins or the matching plugin scanner.
+        Dl_info module{};
+        if (dladdr(reinterpret_cast<const void*>(&initialize), &module) && module.dli_fname) {
+            const auto lib = std::filesystem::path(module.dli_fname).parent_path();
+            const auto plugins = lib / "gstreamer-1.0";
+            if (std::filesystem::is_directory(plugins)) {
+                std::string search = plugins.string();
+                if (const char* previous = g_getenv("GST_PLUGIN_PATH_1_0")) {
+                    search.push_back(G_SEARCHPATH_SEPARATOR);
+                    search += previous;
+                }
+                g_setenv("GST_PLUGIN_PATH_1_0", search.c_str(), TRUE);
+                const auto scanner = lib.parent_path() / "libexec/gstreamer-1.0/gst-plugin-scanner";
+                if (std::filesystem::is_regular_file(scanner) &&
+                    !g_getenv("GST_PLUGIN_SCANNER_1_0"))
+                    g_setenv("GST_PLUGIN_SCANNER_1_0", scanner.c_str(), FALSE);
+            }
+        }
+#endif
+        gst_init(nullptr, nullptr);
+    });
 }
 
 bool link_elements(GstElement* source, GstElement* sink) {
@@ -2489,10 +2517,14 @@ std::string select_factory(std::string_view media, bool encoding, std::optional<
             gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory)));
         const auto* klass = gst_element_factory_get_metadata(factory, GST_ELEMENT_METADATA_KLASS);
         const bool hardware = klass && std::strstr(klass, GST_ELEMENT_FACTORY_KLASS_HARDWARE);
-        if (device && (device->type == DeviceType::CPU
-                ? backend != NvidiaBackend::None || hardware
-                : backend == NvidiaBackend::None))
+        // A hardware factory can be registered even when its device cannot
+        // negotiate this stream. Use software unless CUDA was requested.
+        if (!device || device->type == DeviceType::CPU) {
+            if (backend != NvidiaBackend::None || hardware)
+                continue;
+        } else if (backend == NvidiaBackend::None) {
             continue;
+        }
         const bool accepts_encoded = encoding
             ? gst_element_factory_can_src_any_caps(factory, encoded.get())
             : gst_element_factory_can_sink_any_caps(factory, encoded.get());

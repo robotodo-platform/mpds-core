@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: Apache-2.0
+package:
+  name: mpds-core
+  version: "0.0.0a0"
+
+source:
+  path: .
+
+build:
+  number: 0
+  string: ${{ "portable_" if mpds_variant == "portable" else "" }}${{ hash }}_${{ build_number }}
+  variant:
+    down_prioritize_variant: ${{ 1 if mpds_variant == "portable" else 0 }}
+  script: |
+    cmake -S . -B build/conda -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+      -DBUILD_SHARED_LIBS=ON -DMPDS_BUILD_STATIC_LIBRARY=ON \
+      -DCMAKE_SHARED_LINKER_FLAGS=-static-libstdc++
+    cmake --build build/conda --parallel
+    cmake --install build/conda
+    if [ "${{ mpds_variant }}" = portable ]; then
+      cmake \
+        -DCERBERO_RUNTIME="$PREFIX/share/mpds-cerbero/runtime.tar.xz" \
+        -DMPDS_CORE_LIBRARY="$PREFIX/lib/libmpds_core.so" \
+        -DMPDS_LICENSE="$SRC_DIR/LICENSE.txt" \
+        -DMPDS_RUNTIME_OUTPUT="$PREFIX/share/mpds-core/portable-runtime.tar.gz" \
+        -P cmake/PortableRuntime.cmake
+    fi
+
+requirements:
+  build:
+    - ${{ compiler('c') }}
+    - ${{ compiler('cxx') }}
+    - cmake >=3.26
+    - ninja
+    - pkg-config
+  host:
+    - jsoncons
+    - gpac
+    - dlpack 1.0.*
+    - zlib
+    - if: mpds_variant == "portable"
+      then: mpds-cerbero
+      else:
+        - gstreamer
+        - gst-plugins-base
+        - gst-plugins-bad
+        - glib
+  run:
+    - jsoncons
+    - dlpack 1.0.*
+    - if: mpds_variant == "portable"
+      then: mpds-cerbero
+      else:
+        - gstreamer
+        - gst-plugins-base
+        - gst-plugins-bad
+        - gst-plugins-good
+        - gst-plugins-ugly
+        - gst-libav
