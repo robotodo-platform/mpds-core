@@ -12,18 +12,17 @@ pixi install --locked
 
 The default environment uses GStreamer from conda-forge. The `portable`
 environment uses the local `../mpds-gst` Conda package, which supplies the
-upstream Cerbero SDK and its original runtime archive:
+upstream Cerbero SDK:
 
 ```sh
 pixi shell -e portable
 ```
 
-The portable `mpds-core` Conda build combines the `mpds-gst` runtime with
-`libmpds_core` and exports a language-independent archive at
-`share/mpds-core/portable-runtime.tar.gz`. It includes runtime libraries,
-plugins, helpers, data and license files, but no development headers or static
-archives.
-The development SDK remains available through the Conda build environment.
+The portable `mpds-core` Conda package depends on `mpds-gst`. Conda installs
+both packages into the standard prefix: `include/mpds` provides the C++
+headers, `lib/libmpds_core.so` provides the shared library, and `mpds-gst`
+supplies GStreamer libraries, plugins, helpers and license files. Neither
+Conda package contains a redundant runtime tarball.
 
 The native MPDS core library configures plugin and scanner discovery relative
 to its own location; consuming languages need no GStreamer bootstrap.

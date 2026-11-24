@@ -5,8 +5,6 @@
 !/.gitignore
 !/.clang-format
 !/CMakeLists.txt
-!/cmake/
-!/cmake/*.cmake
 !/pixi.toml
 !/pixi.lock
 !/recipe.yaml

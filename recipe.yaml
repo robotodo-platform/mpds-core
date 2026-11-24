@@ -18,14 +18,6 @@ build:
       -DCMAKE_SHARED_LINKER_FLAGS=-static-libstdc++
     cmake --build build/conda --parallel
     cmake --install build/conda
-    if [ "${{ mpds_variant }}" = portable ]; then
-      cmake \
-        -DCERBERO_RUNTIME="$PREFIX/share/mpds-gst/runtime.tar.xz" \
-        -DMPDS_CORE_LIBRARY="$PREFIX/lib/libmpds_core.so" \
-        -DMPDS_LICENSE="$SRC_DIR/LICENSE.txt" \
-        -DMPDS_RUNTIME_OUTPUT="$PREFIX/share/mpds-core/portable-runtime.tar.gz" \
-        -P cmake/PortableRuntime.cmake
-    fi
 
 requirements:
   build:
