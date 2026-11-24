@@ -7,6 +7,7 @@ preview = ["pixi-build"]
 [workspace.dependencies]
 jsoncons = { path = "thirdparty/jsoncons" }
 gpac = { path = "thirdparty/gpac/recipe.yaml" }
+mpds-gst = { path = "../mpds-gst" }
 
 [package]
 name = "mpds-core"
@@ -20,7 +21,7 @@ compilers = ["c", "cxx"]
 extra-args = ["-DBUILD_SHARED_LIBS=ON"]
 
 [package.build.target.linux.config]
-extra-args = ["-DBUILD_SHARED_LIBS=ON", "-DMPDS_BUILD_STATIC_LIBRARY=ON"]
+extra-args = ["-DBUILD_SHARED_LIBS=ON", "-DMPDS_BUILD_STATIC_LIBRARY=ON", "-DCMAKE_SHARED_LINKER_FLAGS=-static-libstdc++"]
 
 [package.build-dependencies]
 pkg-config = "*"
@@ -29,18 +30,13 @@ pkg-config = "*"
 jsoncons = { workspace = true }
 gpac = { workspace = true }
 dlpack = "1.0.*"
-gstreamer = "*"
-gst-plugins-base = "*"
-gst-plugins-bad = "*"
-glib = "*"
+mpds-gst = { workspace = true }
 zlib = "*"
 
 [package.run-dependencies]
 jsoncons = { workspace = true }
 dlpack = "1.0.*"
-gst-plugins-good = "*"
-gst-plugins-ugly = "*"
-gst-libav = "*"
+mpds-gst = { workspace = true }
 
 [dependencies]
 mpds-core = { path = "." }
