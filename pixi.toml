@@ -10,7 +10,7 @@ mpds_variant = ["default", "portable"]
 [workspace.dependencies]
 jsoncons = { path = "thirdparty/jsoncons" }
 gpac = { path = "thirdparty/gpac/recipe.yaml" }
-mpds-cerbero = { path = "thirdparty/cerbero/recipe.yaml" }
+mpds-gst = { path = "../mpds-gst" }
 
 [package]
 name = "mpds-core"
@@ -24,13 +24,13 @@ jsoncons = { workspace = true }
 gpac = { workspace = true }
 
 [package.host-dependencies."if(mpds_variant == 'portable')"]
-mpds-cerbero = { workspace = true }
+mpds-gst = { workspace = true }
 
 [package.run-dependencies]
 jsoncons = { workspace = true }
 
 [package.run-dependencies."if(mpds_variant == 'portable')"]
-mpds-cerbero = { workspace = true }
+mpds-gst = { workspace = true }
 
 [dependencies]
 cmake = ">=3.26"
