@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0
+package:
+  name: jsoncons
+  version: 1.8.1
+
+source:
+  git: https://github.com/danielaparker/jsoncons.git
+  rev: d35782026b6208d7c0ed80f5a8165a7a3b868e2f
+
+build:
+  script: |
+    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX="$PREFIX" -DJSONCONS_BUILD_TESTS=OFF
+    cmake --build build --target install
+
+requirements:
+  build:
+    - ${{ compiler('cxx') }}
+    - ${{ stdlib('c') }}
+    - cmake >=3.26
+    - ninja

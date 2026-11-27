@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-64
+            runner: ubuntu-24.04
+            container: quay.io/pypa/manylinux_2_28_x86_64:latest
+          - platform: linux-aarch64
+            runner: ubuntu-24.04-arm
+            container: quay.io/pypa/manylinux_2_28_aarch64:latest
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    steps:
+      - name: Install Linux container prerequisites
+        shell: bash
+        run: |
+          dnf module enable -y nodejs:24
+          dnf install -y sudo nodejs
+
+      - uses: actions/checkout@v4
+
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: v0.83.0
+          run-install: false
+
+      - name: Build portable Conda packages
+        shell: bash
+        run: pixi run -e packaging package
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mpds-core-${{ matrix.platform }}
+          path: dist/${{ matrix.platform }}/*.conda
+          if-no-files-found: error

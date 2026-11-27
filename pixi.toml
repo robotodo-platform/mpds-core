@@ -1,36 +1,23 @@
 [workspace]
 name = "mpds-core"
-channels = ["conda-forge"]
-platforms = ["linux-64", "linux-aarch64"]
+channels = ["robotodo-platform/label/dev", "conda-forge"]
+platforms = [{ name = "linux-64-glibc228", platform = "linux-64", glibc = "2.28" }, { name = "linux-aarch64-glibc228", platform = "linux-aarch64", glibc = "2.28" }]
 preview = ["pixi-build"]
-
-[workspace.build-variants]
-mpds_variant = ["default", "portable"]
-
-[workspace.dependencies]
-jsoncons = { path = "thirdparty/jsoncons" }
-gpac = { path = "thirdparty/gpac/recipe.yaml" }
-mpds-gst = { path = "../mpds-gst" }
+build-variants-files = ["variants.yaml"]
 
 [package]
 name = "mpds-core"
-version = "0.0.0a0"
+publish = true
 
 [package.build]
-backend = { name = "pixi-build-rattler-build", version = "0.*" }
+backend = { name = "pixi-build-rattler-build", version = "0.*", channels = ["https://prefix.dev/pixi-build-backends", "conda-forge"] }
+
+[package.build.config]
+experimental = true
 
 [package.host-dependencies]
-jsoncons = { workspace = true }
-gpac = { workspace = true }
-
-[package.host-dependencies."if(mpds_variant == 'portable')"]
-mpds-gst = { workspace = true }
-
-[package.run-dependencies]
-jsoncons = { workspace = true }
-
-[package.run-dependencies."if(mpds_variant == 'portable')"]
-mpds-gst = { workspace = true }
+jsoncons = { path = "thirdparty/jsoncons/recipe.yaml" }
+gpac = { path = "thirdparty/gpac/recipe.yaml" }
 
 [dependencies]
 cmake = ">=3.26"
@@ -41,19 +28,24 @@ cxx-compiler = "*"
 c-compiler = "*"
 
 [feature.native.dependencies]
-mpds-core = { path = "." }
+mpds-core-devel = { path = "." }
 
 [feature.portable.dependencies]
-mpds-core = { path = ".", build = "portable_*" }
+mpds-core-devel = { path = ".", build = "portable_*" }
+
+[feature.packaging.dependencies]
+rattler-build = "==0.81.0"
+
+[feature.packaging.tasks]
+package-deps = "rattler-build build --experimental -r thirdparty/jsoncons/recipe.yaml -r thirdparty/gpac/recipe.yaml -m variants.yaml -c robotodo-platform/label/dev -c conda-forge --output-dir dist"
+package = { cmd = "rattler-build build --experimental -r recipe.yaml -c robotodo-platform/label/dev -c conda-forge --variant mpds_variant=portable --output-dir dist", depends-on = ["package-deps"] }
 
 [environments]
 default = ["native"]
 portable = ["portable"]
-
-[activation.env]
-CMAKE_GENERATOR = "Ninja"
+packaging = { features = ["packaging"], no-default-feature = true }
 
 [tasks]
 format = "clang-format -i include/**/*.hpp src/**/*.hpp src/**/*.cpp tests/**/*.hpp tests/**/*.cpp benchmarks/**/*.cpp"
-test = "cmake -S tests -B build/tests -DCMAKE_BUILD_TYPE=Debug && cmake --build build/tests --parallel && ctest --test-dir build/tests --output-on-failure"
-benchmark = "cmake -S benchmarks -B build/benchmarks -DCMAKE_BUILD_TYPE=Release && cmake --build build/benchmarks --parallel && ctest --test-dir build/benchmarks -V"
+test = "cmake -S tests -B build/tests -G Ninja -DCMAKE_BUILD_TYPE=Debug && cmake --build build/tests --parallel && ctest --test-dir build/tests --output-on-failure"
+benchmark = "cmake -S benchmarks -B build/benchmarks -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build/benchmarks --parallel && ctest --test-dir build/benchmarks -V"

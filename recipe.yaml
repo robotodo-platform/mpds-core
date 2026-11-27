@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-package:
+recipe:
   name: mpds-core
   version: "0.0.0a0"
 
@@ -7,46 +7,87 @@ source:
   path: .
 
 build:
-  number: 0
+  number: 6
   string: ${{ "portable_" if mpds_variant == "portable" else "" }}${{ hash }}_${{ build_number }}
   variant:
     down_prioritize_variant: ${{ 1 if mpds_variant == "portable" else 0 }}
-  script: |
-    cmake -S . -B build/conda -G Ninja \
-      -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PREFIX" \
-      -DBUILD_SHARED_LIBS=ON -DMPDS_BUILD_STATIC_LIBRARY=ON \
-      -DCMAKE_SHARED_LINKER_FLAGS=-static-libstdc++
-    cmake --build build/conda --parallel
-    cmake --install build/conda
 
-requirements:
-  build:
-    - ${{ compiler('c') }}
-    - ${{ compiler('cxx') }}
-    - cmake >=3.26
-    - ninja
-    - pkg-config
-  host:
-    - jsoncons
-    - gpac
-    - dlpack 1.0.*
-    - zlib
-    - if: mpds_variant == "portable"
-      then: mpds-gst
-      else:
-        - gstreamer
-        - gst-plugins-base
-        - gst-plugins-bad
-        - glib
-  run:
-    - jsoncons
-    - dlpack 1.0.*
-    - if: mpds_variant == "portable"
-      then: mpds-gst
-      else:
-        - gstreamer
-        - gst-plugins-base
-        - gst-plugins-bad
-        - gst-plugins-good
-        - gst-plugins-ugly
-        - gst-libav
+outputs:
+  - staging:
+      name: mpds-core-build
+    build:
+      script: |
+        cmake -S . -B build/conda -G Ninja \
+          -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+          -DBUILD_SHARED_LIBS=ON -DMPDS_BUILD_STATIC_LIBRARY=ON \
+          -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
+        cmake --build build/conda --parallel
+        cmake --install build/conda
+
+    requirements:
+      build:
+        - ${{ compiler('c') }}
+        - ${{ compiler('cxx') }}
+        - ${{ stdlib('c') }}
+        - cmake >=3.26
+        - ninja
+        - pkg-config
+      host:
+        - jsoncons
+        - gpac
+        - dlpack 1.0.*
+        - zlib
+        - if: mpds_variant == "portable"
+          then: robotodo-platform/label/dev::mpds-gst-devel
+          else:
+            - gstreamer
+            - gst-plugins-base
+            - gst-plugins-bad
+            - glib
+
+  - package:
+      name: mpds-core
+    inherit:
+      from: mpds-core-build
+      run_exports: false
+    build:
+      files:
+        - lib/libmpds_core.so*
+        - share/licenses/mpds-core/**
+      always_include_files:
+        - if: mpds_variant == "portable"
+          then:
+            - lib/**/*.so*
+            - libexec/gstreamer-1.0/**
+            - bin/gst-*
+            - share/locale/**
+            - share/licenses/**
+    requirements:
+      host:
+        - if: mpds_variant == "portable"
+          then: robotodo-platform/label/dev::mpds-gst
+      run:
+        - if: mpds_variant != "portable"
+          then:
+            - gstreamer
+            - gst-plugins-base
+            - gst-plugins-bad
+            - gst-plugins-good
+            - gst-plugins-ugly
+            - gst-libav
+
+  - package:
+      name: mpds-core-devel
+    inherit:
+      from: mpds-core-build
+      run_exports: false
+    build:
+      files:
+        - include/mpds/**
+        - lib/libmpds_core.a
+        - lib/cmake/mpds_core/**
+    requirements:
+      run:
+        - ${{ pin_subpackage('mpds-core', exact=True) }}
+        - dlpack 1.0.*
+        - jsoncons

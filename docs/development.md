@@ -2,7 +2,7 @@
 
 Pixi supplies build tools, GStreamer and DLPack, and builds jsoncons and GPAC
 from pinned upstream revisions. Their package definitions are in
-`thirdparty/jsoncons/pixi.toml` and `thirdparty/gpac/recipe.yaml`;
+`thirdparty/jsoncons/recipe.yaml` and `thirdparty/gpac/recipe.yaml`;
 no Git submodules are needed.
 
 ## Setup
@@ -14,7 +14,7 @@ pixi install
 `pixi install` creates the development environment and installs the
 `mpds-core` package with its native GStreamer dependencies.
 Jupyter kernel packages are not project dependencies.
-`pixi build` produces the distributable Conda package.
+See the [release instructions](../README.md#release) to build distributable Conda packages.
 Python bindings are owned by `mpds-python`.
 Test and benchmark executables build under `build/tests/` and
 `build/benchmarks/`, linking against the installed package.

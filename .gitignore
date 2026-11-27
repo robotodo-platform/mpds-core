@@ -8,8 +8,14 @@
 !/pixi.toml
 !/pixi.lock
 !/recipe.yaml
+!/variants.yaml
 !/README.md
 !/LICENSE.txt
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/ci.yml
 
 # Source and documentation directories (each has its own allowlist)
 !/benchmarks/
@@ -26,4 +32,4 @@
 !/thirdparty/gpac/recipe.yaml
 !/thirdparty/jsoncons/
 /thirdparty/jsoncons/*
-!/thirdparty/jsoncons/pixi.toml
+!/thirdparty/jsoncons/recipe.yaml
