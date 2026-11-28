@@ -226,8 +226,8 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/sysroot_linux-64-2.28-h4ee821c_9.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/wayland-protocols-1.50-hd8ed1ab_0.conda
-      - conda_source: jsoncons[e90e23d4] @ thirdparty/jsoncons/recipe.yaml
-      - conda_source: mpds-core-devel[d507e406] @ .
+      - conda_source: 'jsoncons[1c81e72d] @ '
+      - conda_source: mpds-core-devel[41273081] @ .
       - conda_source: 'mpds-core[4f225f23] @ '
       linux-aarch64-glibc228:
       - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/_openmp_mutex-4.5-20_gnu.conda
@@ -424,8 +424,8 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/python_abi-3.13-9_cp313.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/sysroot_linux-aarch64-2.28-h585391f_9.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
-      - conda_source: jsoncons[b70cd3d6] @ thirdparty/jsoncons/recipe.yaml
-      - conda_source: mpds-core-devel[944525ed] @ .
+      - conda_source: 'jsoncons[85d98858] @ '
+      - conda_source: mpds-core-devel[22acc86f] @ .
       - conda_source: 'mpds-core[90a4ea84] @ '
   packaging:
     channels:
@@ -506,8 +506,8 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/libstdcxx-devel_linux-64-15.3.0-hb2c5482_107.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/sysroot_linux-64-2.28-h4ee821c_9.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
-      - conda_source: jsoncons[e90e23d4] @ thirdparty/jsoncons/recipe.yaml
-      - conda_source: mpds-core-devel[540658c0] @ .
+      - conda_source: 'jsoncons[1c81e72d] @ '
+      - conda_source: mpds-core-devel[51988761] @ .
       - conda_source: 'mpds-core[b0d34ad4] @ '
       linux-aarch64-glibc228:
       - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/_openmp_mutex-4.5-20_gnu.conda
@@ -560,8 +560,8 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/libstdcxx-devel_linux-aarch64-15.3.0-h0e8df58_107.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/sysroot_linux-aarch64-2.28-h585391f_9.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
-      - conda_source: jsoncons[b70cd3d6] @ thirdparty/jsoncons/recipe.yaml
-      - conda_source: mpds-core-devel[6c4d0c6b] @ .
+      - conda_source: 'jsoncons[85d98858] @ '
+      - conda_source: mpds-core-devel[d833f693] @ .
       - conda_source: 'mpds-core[3a36f187] @ '
 packages:
 - conda: https://conda.anaconda.org/conda-forge/linux-64/_openmp_mutex-4.5-20_gnu.conda
@@ -6783,63 +6783,7 @@ packages:
   - gst-plugins-rs <0.0a0
   size: 297666288
   timestamp: 1795704580773
-- conda_source: jsoncons[b70cd3d6] @ thirdparty/jsoncons/recipe.yaml
-  variants:
-    c_stdlib: sysroot
-    c_stdlib_version: '2.28'
-    target_platform: linux-aarch64
-  depends:
-  - __glibc >=2.28,<3.0.a0
-  - libgcc >=16
-  - libstdcxx >=16
-  build_packages:
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/_openmp_mutex-4.5-20_gnu.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/binutils_impl_linux-aarch64-2.46.1-bootstrap_h7a78c10_3.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/binutils_linux-aarch64-2.46.1-bootstrap_hf1166c9_3.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/bzip2-1.0.8-h4777abc_10.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/c-ares-1.34.9-h29ee22c_0.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/cmake-4.5.1-h22eea1b_1.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/gcc_impl_linux-aarch64-16.2.0-h5425ead_7.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/gcc_linux-aarch64-16.2.0-h25cc031_4.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/gxx_impl_linux-aarch64-16.2.0-h1e3c31f_7.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/gxx_linux-aarch64-16.2.0-hf0d1358_4.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/icu-75.1-hf9b3779_0.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/keyutils-1.6.3-h5bc82ec_1.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/krb5-1.22.2-h095d8e5_2.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/ld_impl_linux-aarch64-2.46.1-bootstrap_h5389653_3.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libcurl-8.23.0-h89b859c_1.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libedit-3.1.20260512-pl5321hc48eb74_0.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libev-4.33-h80f16a2_3.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libexpat-2.11.0-h4154aff_0.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libgcc-16.2.0-h205dda4_7.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libgcc-ng-16.2.0-he9431aa_7.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libgomp-16.2.0-h8acb6b2_7.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/liblzma-5.8.3-he30d5cf_1.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libnghttp2-1.71.0-h0d23a54_0.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libpsl-0.23.1-h1324047_3.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libsanitizer-16.2.0-h73cac2c_7.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libssh2-1.11.1-h7572e3e_1.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libstdcxx-16.2.0-hef695bb_7.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libstdcxx-ng-16.2.0-hdbbeba8_7.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libuv-1.52.1-h80f16a2_1.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libzlib-1.3.2-hdc9db2a_3.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/ncurses-6.6-h2b6f883_1.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/ninja-1.13.2-hdc560ac_1.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/openssl-3.6.5-he6ad1d5_0.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/rhash-1.4.6-he30d5cf_2.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/zstd-1.6.0-hb4c5c4e_0.conda
-  - conda: https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2026.11.20-hbd8a1cb_0.conda
-  - conda: https://conda.anaconda.org/conda-forge/noarch/kernel-headers_linux-aarch64-4.18.0-h05a177a_9.conda
-  - conda: https://conda.anaconda.org/conda-forge/noarch/libgcc-devel_linux-aarch64-16.2.0-hc0c2482_107.conda
-  - conda: https://conda.anaconda.org/conda-forge/noarch/libstdcxx-devel_linux-aarch64-16.2.0-h082e5f6_107.conda
-  - conda: https://conda.anaconda.org/conda-forge/noarch/sysroot_linux-aarch64-2.28-h585391f_9.conda
-  - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
-  host_packages:
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/_openmp_mutex-4.5-20_gnu.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libgcc-16.2.0-h205dda4_7.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libgomp-16.2.0-h8acb6b2_7.conda
-  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libstdcxx-16.2.0-hef695bb_7.conda
-- conda_source: jsoncons[e90e23d4] @ thirdparty/jsoncons/recipe.yaml
+- conda_source: 'jsoncons[1c81e72d] @ '
   variants:
     c_stdlib: sysroot
     c_stdlib_version: '2.28'
@@ -6895,68 +6839,128 @@ packages:
   - conda: https://conda.anaconda.org/conda-forge/linux-64/libgcc-16.2.0-ha9f2e26_7.conda
   - conda: https://conda.anaconda.org/conda-forge/linux-64/libgomp-16.2.0-he0feb66_7.conda
   - conda: https://conda.anaconda.org/conda-forge/linux-64/libstdcxx-16.2.0-h934c35e_7.conda
-- conda_source: mpds-core-devel[540658c0] @ .
+- conda_source: 'jsoncons[85d98858] @ '
   variants:
     c_stdlib: sysroot
     c_stdlib_version: '2.28'
-    mpds-core: 0.0.0a0 portable_225a18a_6
-    mpds_variant: portable
-    target_platform: linux-64
-  depends:
-  - dlpack 1.0.*
-  - jsoncons
-  - mpds-core ==0.0.0a0 portable_225a18a_6
-  source_depends:
-    jsoncons:
-      path: thirdparty/jsoncons/recipe.yaml
-    mpds-core:
-      path: .
-- conda_source: mpds-core-devel[6c4d0c6b] @ .
-  variants:
-    c_stdlib: sysroot
-    c_stdlib_version: '2.28'
-    mpds-core: 0.0.0a0 portable_73ad15b_6
-    mpds_variant: portable
     target_platform: linux-aarch64
   depends:
-  - dlpack 1.0.*
-  - jsoncons
-  - mpds-core ==0.0.0a0 portable_73ad15b_6
-  source_depends:
-    jsoncons:
-      path: thirdparty/jsoncons/recipe.yaml
-    mpds-core:
-      path: .
-- conda_source: mpds-core-devel[944525ed] @ .
+  - __glibc >=2.28,<3.0.a0
+  - libgcc >=16
+  - libstdcxx >=16
+  build_packages:
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/_openmp_mutex-4.5-20_gnu.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/binutils_impl_linux-aarch64-2.46.1-bootstrap_h7a78c10_3.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/binutils_linux-aarch64-2.46.1-bootstrap_hf1166c9_3.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/bzip2-1.0.8-h4777abc_10.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/c-ares-1.34.9-h29ee22c_0.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/cmake-4.5.1-h22eea1b_1.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/gcc_impl_linux-aarch64-16.2.0-h5425ead_7.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/gcc_linux-aarch64-16.2.0-h25cc031_4.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/gxx_impl_linux-aarch64-16.2.0-h1e3c31f_7.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/gxx_linux-aarch64-16.2.0-hf0d1358_4.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/icu-75.1-hf9b3779_0.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/keyutils-1.6.3-h5bc82ec_1.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/krb5-1.22.2-h095d8e5_2.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/ld_impl_linux-aarch64-2.46.1-bootstrap_h5389653_3.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libcurl-8.23.0-h89b859c_1.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libedit-3.1.20260512-pl5321hc48eb74_0.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libev-4.33-h80f16a2_3.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libexpat-2.11.0-h4154aff_0.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libgcc-16.2.0-h205dda4_7.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libgcc-ng-16.2.0-he9431aa_7.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libgomp-16.2.0-h8acb6b2_7.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/liblzma-5.8.3-he30d5cf_1.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libnghttp2-1.71.0-h0d23a54_0.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libpsl-0.23.1-h1324047_3.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libsanitizer-16.2.0-h73cac2c_7.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libssh2-1.11.1-h7572e3e_1.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libstdcxx-16.2.0-hef695bb_7.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libstdcxx-ng-16.2.0-hdbbeba8_7.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libuv-1.52.1-h80f16a2_1.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libzlib-1.3.2-hdc9db2a_3.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/ncurses-6.6-h2b6f883_1.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/ninja-1.13.2-hdc560ac_1.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/openssl-3.6.5-he6ad1d5_0.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/rhash-1.4.6-he30d5cf_2.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/zstd-1.6.0-hb4c5c4e_0.conda
+  - conda: https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2026.11.20-hbd8a1cb_0.conda
+  - conda: https://conda.anaconda.org/conda-forge/noarch/kernel-headers_linux-aarch64-4.18.0-h05a177a_9.conda
+  - conda: https://conda.anaconda.org/conda-forge/noarch/libgcc-devel_linux-aarch64-16.2.0-hc0c2482_107.conda
+  - conda: https://conda.anaconda.org/conda-forge/noarch/libstdcxx-devel_linux-aarch64-16.2.0-h082e5f6_107.conda
+  - conda: https://conda.anaconda.org/conda-forge/noarch/sysroot_linux-aarch64-2.28-h585391f_9.conda
+  - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
+  host_packages:
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/_openmp_mutex-4.5-20_gnu.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libgcc-16.2.0-h205dda4_7.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libgomp-16.2.0-h8acb6b2_7.conda
+  - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libstdcxx-16.2.0-hef695bb_7.conda
+- conda_source: mpds-core-devel[22acc86f] @ .
   variants:
     c_stdlib: sysroot
     c_stdlib_version: '2.28'
+    jsoncons: 1.8.1 hb47ca2a_0
     mpds-core: 0.0.0a0 181d2c8_6
     mpds_variant: default
     target_platform: linux-aarch64
   depends:
   - dlpack 1.0.*
-  - jsoncons
+  - jsoncons ==1.8.1 hb47ca2a_0
   - mpds-core ==0.0.0a0 181d2c8_6
   source_depends:
     jsoncons:
-      path: thirdparty/jsoncons/recipe.yaml
+      path: .
     mpds-core:
       path: .
-- conda_source: mpds-core-devel[d507e406] @ .
+- conda_source: mpds-core-devel[41273081] @ .
   variants:
     c_stdlib: sysroot
     c_stdlib_version: '2.28'
+    jsoncons: 1.8.1 ha35fb5c_0
     mpds-core: 0.0.0a0 0e9c264_6
     mpds_variant: default
     target_platform: linux-64
   depends:
   - dlpack 1.0.*
-  - jsoncons
+  - jsoncons ==1.8.1 ha35fb5c_0
   - mpds-core ==0.0.0a0 0e9c264_6
   source_depends:
     jsoncons:
-      path: thirdparty/jsoncons/recipe.yaml
+      path: .
+    mpds-core:
+      path: .
+- conda_source: mpds-core-devel[51988761] @ .
+  variants:
+    c_stdlib: sysroot
+    c_stdlib_version: '2.28'
+    jsoncons: 1.8.1 ha35fb5c_0
+    mpds-core: 0.0.0a0 portable_225a18a_6
+    mpds_variant: portable
+    target_platform: linux-64
+  depends:
+  - dlpack 1.0.*
+  - jsoncons ==1.8.1 ha35fb5c_0
+  - mpds-core ==0.0.0a0 portable_225a18a_6
+  source_depends:
+    jsoncons:
+      path: .
+    mpds-core:
+      path: .
+- conda_source: mpds-core-devel[d833f693] @ .
+  variants:
+    c_stdlib: sysroot
+    c_stdlib_version: '2.28'
+    jsoncons: 1.8.1 hb47ca2a_0
+    mpds-core: 0.0.0a0 portable_73ad15b_6
+    mpds_variant: portable
+    target_platform: linux-aarch64
+  depends:
+  - dlpack 1.0.*
+  - jsoncons ==1.8.1 hb47ca2a_0
+  - mpds-core ==0.0.0a0 portable_73ad15b_6
+  source_depends:
+    jsoncons:
+      path: .
     mpds-core:
       path: .
 - conda_source: 'mpds-core[3a36f187] @ '

@@ -23,13 +23,3 @@
 !/include/
 !/src/
 !/tests/
-!/thirdparty/
-
-# Package definitions only; upstream sources are fetched by Pixi.
-/thirdparty/*
-!/thirdparty/gpac/
-/thirdparty/gpac/*
-!/thirdparty/gpac/recipe.yaml
-!/thirdparty/jsoncons/
-/thirdparty/jsoncons/*
-!/thirdparty/jsoncons/recipe.yaml

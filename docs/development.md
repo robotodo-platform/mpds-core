@@ -1,8 +1,7 @@
 # Development
 
 Pixi supplies build tools, GStreamer and DLPack, and builds jsoncons and GPAC
-from pinned upstream revisions. Their package definitions are in
-`thirdparty/jsoncons/recipe.yaml` and `thirdparty/gpac/recipe.yaml`;
+from pinned upstream revisions defined as sibling outputs in `recipe.yaml`;
 no Git submodules are needed.
 
 ## Setup
@@ -45,7 +44,7 @@ pixi run format --dry-run --Werror
 ```
 
 The root `CMakeLists.txt` builds MPDS against installed native dependencies.
-The GPAC recipe builds the static isomedia-only library.
+The GPAC output builds the static isomedia-only library.
 `pixi.toml` defines the environment and build commands. The root `.clang-format`
 is intentionally discoverable by editors. `pixi.lock` pins development packages.
 

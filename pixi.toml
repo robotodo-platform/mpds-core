@@ -15,10 +15,6 @@ backend = { name = "pixi-build-rattler-build", version = "0.*", channels = ["htt
 [package.build.config]
 experimental = true
 
-[package.host-dependencies]
-jsoncons = { path = "thirdparty/jsoncons/recipe.yaml" }
-gpac = { path = "thirdparty/gpac/recipe.yaml" }
-
 [dependencies]
 cmake = ">=3.26"
 ninja = "*"
@@ -37,8 +33,7 @@ mpds-core-devel = { path = ".", build = "portable_*" }
 rattler-build = "==0.81.0"
 
 [feature.packaging.tasks]
-package-deps = "rattler-build build --experimental -r thirdparty/jsoncons/recipe.yaml -r thirdparty/gpac/recipe.yaml -m variants.yaml -c robotodo-platform/label/dev -c conda-forge --output-dir dist"
-package = { cmd = "rattler-build build --experimental -r recipe.yaml -c robotodo-platform/label/dev -c conda-forge --variant mpds_variant=portable --output-dir dist", depends-on = ["package-deps"] }
+package = "rattler-build build --experimental -c robotodo-platform/label/dev -c conda-forge --variant mpds_variant=portable --output-dir dist"
 
 [environments]
 default = ["native"]

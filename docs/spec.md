@@ -111,8 +111,6 @@ Samples are indexed by their presentation timestamps, not decode timestamps or s
 | `1/25` | Frame B | — | — |
 | `2/25` | Frame C | `[0.3, 0.4]` | — |
 
-At `1/25`, exact lookup finds only Frame B; previous-sample lookup also returns the preceding `sample_tensor` and `sample_object` values.
-
 ## 5. Encoding
 
 Each track **MUST** identify its encoding in the MP4 sample description (`stsd`). Samples **MUST** reference the description required to decode them, including any codec configuration changes.

@@ -43,8 +43,8 @@ Build the release `.conda` packages in `dist/` without uploading them. The
 portable Linux package must be built in a manylinux 2.28 environment to
 preserve the minimum glibc version. The recipes explicitly select the 2.28
 sysroot through `variants.yaml`; this does not replace validating the final
-wheel with auditwheel. The packaging task builds the local dependency recipes
-first, then builds the two core outputs using the same indexed output directory:
+wheel with auditwheel. The recipe builds its pinned GPAC and jsoncons dependencies first, then
+builds the two core outputs using the same indexed output directory:
 
 ```sh
 pixi run -e packaging package
