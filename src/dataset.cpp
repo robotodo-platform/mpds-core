@@ -24,7 +24,7 @@ namespace {
 void require_supported_index(const DatasetSpec& spec) {
     if (spec.version.major == 2 && spec.v2().index.type != IndexType::Fraction)
         throw UnsupportedError("MPDS Dataset index type is not implemented: " +
-                               spec.v2().index.serialize().at("type").as<std::string>());
+                               spec.v2().index.serialize().at("type").get<std::string>());
 }
 
 void validate_value(const DataSpec& spec, const Value& value) {

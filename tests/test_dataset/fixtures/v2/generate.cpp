@@ -3,7 +3,7 @@
 #include "mpds/datatypes/image.hpp"
 #include "mpds/datatypes/common.hpp"
 
-#include <jsoncons/json.hpp>
+#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
@@ -16,7 +16,7 @@
 
 namespace {
 
-using Json = jsoncons::ojson;
+using Json = nlohmann::ordered_json;
 
 struct Sample {
     mpds::Timestamp time;
@@ -25,7 +25,7 @@ struct Sample {
 };
 
 mpds::Timestamp timestamp(const Json& item) {
-    const auto text = item.at("time").as<std::string>();
+    const auto text = item.at("time").get<std::string>();
     const auto slash = text.find('/');
     if (slash == std::string::npos)
         throw std::invalid_argument("invalid golden timestamp");
@@ -49,20 +49,20 @@ int main(int argc, char** argv) {
 
     const auto& description = source.at("sample_video");
     const auto& shape = description.at("shape");
-    const auto height = shape.at(0).as<std::uint32_t>();
-    const auto width = shape.at(1).as<std::uint32_t>();
-    if (shape.size() != 3 || shape.at(2).as<unsigned>() != 3)
+    const auto height = shape.at(0).get<std::uint32_t>();
+    const auto width = shape.at(1).get<std::uint32_t>();
+    if (shape.size() != 3 || shape.at(2).get<unsigned>() != 3)
         throw std::invalid_argument("golden video must be RGB24");
 
     std::vector<Sample> samples;
-    auto rng = source.at("seed").as<std::uint32_t>();
-    for (const auto& entry : description.at("samples").array_range()) {
+    auto rng = source.at("seed").get<std::uint32_t>();
+    for (const auto& entry : description.at("samples")) {
         mpds::Bytes pixels(static_cast<std::size_t>(width) * height * 3);
         for (auto& pixel : pixels) {
             rng = rng * 1664525u + 1013904223u;
             pixel = static_cast<std::uint8_t>(rng >> 24);
         }
-        const auto marker = entry.at("marker").as<std::uint8_t>();
+        const auto marker = entry.at("marker").get<std::uint8_t>();
         for (std::size_t y = 12; y < 28; ++y)
             for (std::size_t x = 12; x < 28; ++x)
                 for (std::size_t channel = 0; channel < 3; ++channel)
@@ -73,7 +73,7 @@ int main(int argc, char** argv) {
         samples.push_back({.time = timestamp(entry), .column = "sample_video",
                            .value = std::shared_ptr<const mpds::Image>(std::move(image))});
     }
-    for (const auto& entry : source.at("sample_data").at("samples").array_range())
+    for (const auto& entry : source.at("sample_data").at("samples"))
         samples.push_back({.time = timestamp(entry), .column = "sample_data",
                            .value = mpds::Object(entry.at("json"))});
     std::sort(samples.begin(), samples.end(), [](const Sample& a, const Sample& b) {

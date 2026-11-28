@@ -70,7 +70,7 @@ struct CreateOptions {
     DatasetSpec spec;
     std::map<std::string, ColumnCreateOptions> column_options;
     std::shared_ptr<const DatasetCodecRegistry> codec_registry;
-    // Dataset-wide codec execution default; per-column device wins.
+    // Default data placement device; per-column device wins.
     std::optional<Device> device;
 };
 
@@ -84,7 +84,7 @@ struct ColumnOpenOptions {
 struct OpenOptions {
     std::map<std::string, ColumnOpenOptions> column_options;
     std::shared_ptr<const DatasetCodecRegistry> codec_registry;
-    // Default decoder execution device, not an output memory request.
+    // Default device for decoded data placement; per-column device wins.
     std::optional<Device> device;
 };
 

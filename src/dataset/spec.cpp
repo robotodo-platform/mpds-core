@@ -12,7 +12,7 @@
 namespace mpds {
 namespace {
 
-using Json = jsoncons::ojson;
+using Json = nlohmann::ordered_json;
 
 const Json& field(const Json& object, const char* key) {
     if (!object.is_object() || !object.contains(key))
@@ -24,7 +24,7 @@ std::string string_field(const Json& object, const char* key) {
     const auto& value = field(object, key);
     if (!value.is_string())
         throw std::invalid_argument(std::string("invalid MPDS field: ") + key);
-    return value.as<std::string>();
+    return value.get<std::string>();
 }
 
 Json encode_dtype(const DataSpec& spec) {
@@ -42,10 +42,10 @@ DataSpec decode_dtype(const Json& value) {
 
 std::size_t legacy_track_index(const Json& feature) {
     const auto& value = field(feature, "index");
-    if ((!value.is_uint64() && !value.is_int64()) ||
-        (value.is_int64() && value.as<std::int64_t>() < 0))
+    if (!value.is_number_integer() ||
+        (!value.is_number_unsigned() && value.get<std::int64_t>() < 0))
         throw std::invalid_argument("legacy MPDS track index must be a nonnegative integer");
-    const auto index = value.as<std::uint64_t>();
+    const auto index = value.get<std::uint64_t>();
     if (index > std::numeric_limits<std::size_t>::max())
         throw std::invalid_argument("legacy MPDS track index is out of range");
     return static_cast<std::size_t>(index);
@@ -127,7 +127,7 @@ DatasetSpecV2 DatasetSpecV1::to_v2() const {
     if (!features.is_object())
         throw std::invalid_argument("legacy MPDS features must be an object");
     DatasetSpecV2 result;
-    for (const auto& entry : features.object_range()) {
+    for (const auto& entry : features.items()) {
         const auto name = std::string(entry.key());
         const auto& feature = entry.value();
         const auto type = string_field(feature, "type");
@@ -153,7 +153,7 @@ std::map<std::string, LegacyColumnOptions> DatasetSpecV1::resolve_legacy_column_
         throw std::invalid_argument("legacy MPDS features must be an object");
     std::map<std::string, LegacyColumnOptions> result;
     std::unordered_set<std::size_t> assigned;
-    for (const auto& entry : features.object_range()) {
+    for (const auto& entry : features.items()) {
         const auto name = std::string(entry.key());
         const auto& feature = entry.value();
         const auto index = legacy_track_index(feature);
@@ -206,7 +206,7 @@ std::string DatasetSpec::serialize() const {
     if (const auto* v1 = std::get_if<DatasetSpecV1>(&this->data)) {
         Json document = v1->fields;
         document["version"] = this->version.to_string();
-        return document.to_string();
+        return document.dump();
     }
 
     const auto& spec = this->v2();
@@ -218,7 +218,7 @@ std::string DatasetSpec::serialize() const {
         document["columns"][name] = encode_dtype(type);
     if (spec.user_data)
         document["user_data"] = *spec.user_data;
-    return document.to_string();
+    return document.dump();
 }
 
 namespace {
@@ -233,7 +233,7 @@ DatasetSpecV2 parse_v2(const Json& document) {
     spec.index = index_spec;
     if (document.contains("user_data"))
         spec.user_data = document.at("user_data");
-    for (const auto& column : columns.object_range()) {
+    for (const auto& column : columns.items()) {
         auto name = std::string(column.key());
         spec.columns.emplace(std::move(name), decode_dtype(column.value()));
     }

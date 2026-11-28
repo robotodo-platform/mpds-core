@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include <jsoncons/json.hpp>
+#include <nlohmann/json.hpp>
 
 namespace mpds {
 
-using Object = jsoncons::ojson;
+using Object = nlohmann::ordered_json;
 
 } // namespace mpds

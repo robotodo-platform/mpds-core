@@ -7,7 +7,6 @@
 #include "mpds/datatypes/tensor.hpp"
 #include <any>
 #include <cstddef>
-#include <jsoncons/json.hpp>
 #include <memory>
 #include <variant>
 #include <vector>
@@ -15,8 +14,8 @@
 namespace mpds {
 
 // Shape serialization is shared by TensorSpec and ImageSpec.
-std::vector<std::size_t> parse_shape(const jsoncons::ojson&);
-jsoncons::ojson serialize_shape(const std::vector<std::size_t>&);
+std::vector<std::size_t> parse_shape(const nlohmann::ordered_json&);
+nlohmann::ordered_json serialize_shape(const std::vector<std::size_t>&);
 
 // Dataset/codec runtime transport. Tensor and Image are abstract contracts.
 using Value = std::variant<Scalar, std::shared_ptr<const Tensor>, std::shared_ptr<const Image>,

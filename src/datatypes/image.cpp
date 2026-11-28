@@ -18,9 +18,9 @@ constexpr std::array formats{
 };
 } // namespace
 
-ImageSpec ImageSpec::parse(const jsoncons::ojson& value) {
+ImageSpec ImageSpec::parse(const nlohmann::ordered_json& value) {
     if (!value.is_object() || !value.contains("type") || !value.at("type").is_string() ||
-        parse_data_type(value.at("type").as<std::string>()) != DataType::Image)
+        parse_data_type(value.at("type").get<std::string>()) != DataType::Image)
         throw std::invalid_argument("invalid MPDS image specification");
     ImageSpec spec;
     if (value.contains("user_data"))
@@ -33,7 +33,7 @@ ImageSpec ImageSpec::parse(const jsoncons::ojson& value) {
         const auto& format = value.at("format");
         if (!format.is_string())
             throw std::invalid_argument("invalid MPDS image format");
-        const auto name = format.as<std::string>();
+        const auto name = format.get<std::string>();
         bool matched = false;
         for (const auto& [item, text] : formats) {
             if (name == text) {
@@ -49,9 +49,9 @@ ImageSpec ImageSpec::parse(const jsoncons::ojson& value) {
     return spec;
 }
 
-jsoncons::ojson ImageSpec::serialize() const {
+nlohmann::ordered_json ImageSpec::serialize() const {
     validate();
-    jsoncons::ojson result = jsoncons::ojson::object();
+    auto result = nlohmann::ordered_json::object();
     result["type"] = "image";
     if (user_data)
         result["user_data"] = *user_data;

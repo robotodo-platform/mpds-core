@@ -1,0 +1,53 @@
+name: Publish Conda packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      ci-run-id:
+        description: Successful CI run on main containing the packages to publish
+        required: true
+        type: string
+      channel:
+        description: Anaconda label
+        required: true
+        type: choice
+        options: [dev, main]
+        default: dev
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: conda-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    environment: conda
+    steps:
+      - name: Verify successful CI run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CI_RUN_ID: ${{ inputs.ci-run-id }}
+        run: |
+          gh run view "$CI_RUN_ID" --json conclusion,workflowName,headBranch,event \
+            --jq '.conclusion == "success" and .workflowName == "CI" and .headBranch == "main" and (.event == "push" or .event == "workflow_dispatch")' | grep -qx true
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: v0.83.0
+          run-install: false
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.ci-run-id }}
+          pattern: mpds-core-*
+          path: dist
+      - name: Publish tested packages
+        env:
+          ANACONDA_OWNER: ${{ vars.ANACONDA_OWNER }}
+          ANACONDA_CHANNEL: ${{ inputs.channel }}
+          ANACONDA_API_KEY: ${{ secrets.ANACONDA_API_KEY }}
+        run: pixi upload anaconda dist/*/mpds-core-*.conda

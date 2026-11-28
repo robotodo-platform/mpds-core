@@ -4,30 +4,10 @@ recipe:
   version: "0.0.0a0"
 
 context:
-  core_build_number: 6
+  core_build_number: 8
+  json_version: "3.12.0"
 
 outputs:
-  - package:
-      name: jsoncons
-      version: 1.8.1
-
-    source:
-      git: https://github.com/danielaparker/jsoncons.git
-      rev: d35782026b6208d7c0ed80f5a8165a7a3b868e2f
-
-    build:
-      script: |
-        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-          -DCMAKE_INSTALL_PREFIX="$PREFIX" -DJSONCONS_BUILD_TESTS=OFF
-        cmake --build build --target install
-
-    requirements:
-      build:
-        - ${{ compiler('cxx') }}
-        - ${{ stdlib('c') }}
-        - cmake >=3.26
-        - ninja
-
   - package:
       name: gpac
       version: "26.8.dev0"
@@ -82,7 +62,8 @@ outputs:
         - ninja
         - pkg-config
       host:
-        - ${{ pin_subpackage('jsoncons', exact=True) }}
+        - nlohmann_json ==${{ json_version }}
+        - msgpack-cxx >=7,<8
         - ${{ pin_subpackage('gpac', exact=True) }}
         - dlpack 1.0.*
         - zlib
@@ -96,9 +77,7 @@ outputs:
 
   - package:
       name: mpds-core
-    inherit:
-      from: mpds-core-build
-      run_exports: false
+    inherit: mpds-core-build
     build:
       number: ${{ core_build_number }}
       string: ${{ "portable_" if mpds_variant == "portable" else "" }}${{ hash }}_${{ build_number }}
@@ -116,6 +95,15 @@ outputs:
             - share/locale/**
             - share/licenses/**
     requirements:
+      ignore_run_exports:
+        by_name:
+          - libgcc
+          - libstdcxx
+          - libzlib
+        from_package:
+          - msgpack-cxx
+          - mpds-gst
+          - mpds-gst-devel
       host:
         - if: mpds_variant == "portable"
           then: robotodo-platform/label/dev::mpds-gst
@@ -128,6 +116,14 @@ outputs:
             - gst-plugins-good
             - gst-plugins-ugly
             - gst-libav
+      run_constraints:
+        - nlohmann_json-abi ==${{ json_version }}
+    tests:
+      - script:
+          - python -c 'import ctypes, pathlib, sys; ctypes.CDLL(str(pathlib.Path(sys.prefix) / "lib/libmpds_core.so"))'
+        requirements:
+          run:
+            - python
 
   - package:
       name: mpds-core-devel
@@ -147,4 +143,25 @@ outputs:
       run:
         - ${{ pin_subpackage('mpds-core', exact=True) }}
         - dlpack 1.0.*
-        - ${{ pin_subpackage('jsoncons', exact=True) }}
+        - nlohmann_json ==${{ json_version }}
+    tests:
+      - script:
+          - cmake -S tests -B build/tests -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PREFIX"
+          - cmake --build build/tests --parallel
+          - ctest --test-dir build/tests --output-on-failure
+        files:
+          recipe:
+            - tests/
+            - src/**/*.hpp
+        requirements:
+          build:
+            - ${{ compiler('c') }}
+            - ${{ compiler('cxx') }}
+            - ${{ stdlib('c') }}
+            - cmake >=3.26
+            - ninja
+            - pkg-config
+          run:
+            - if: mpds_variant == "portable"
+              then: robotodo-platform/label/dev::mpds-gst-devel
+              else: zlib

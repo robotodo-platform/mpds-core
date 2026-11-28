@@ -33,7 +33,7 @@ mpds-core-devel = { path = ".", build = "portable_*" }
 rattler-build = "==0.81.0"
 
 [feature.packaging.tasks]
-package = "rattler-build build --experimental -c robotodo-platform/label/dev -c conda-forge --variant mpds_variant=portable --output-dir dist"
+package = "rattler-build build --experimental -c robotodo-platform/label/dev -c conda-forge --test native --output-dir dist"
 
 [environments]
 default = ["native"]

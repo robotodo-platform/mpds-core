@@ -13,7 +13,7 @@ namespace mpds::codecs {
 // Register this module's implementations and datatype defaults.
 void register_data_json(DatasetCodecRegistry& registry);
 
-// Native JSON is serialized directly from jsoncons::ojson; no Python or
+// Native JSON is serialized directly from Object; no Python or
 // JavaScript text bridge is involved. Output is available synchronously.
 class JsonEncoder final : public DataEncoder {
   public:

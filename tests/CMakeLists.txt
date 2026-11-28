@@ -8,6 +8,7 @@ else()
   find_package(mpds_core CONFIG REQUIRED)
 endif()
 if(NOT EMSCRIPTEN)
+  find_package(Threads REQUIRED)
   find_package(PkgConfig REQUIRED)
   pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET
     gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 gstreamer-pbutils-1.0)
@@ -81,7 +82,7 @@ foreach(source IN LISTS MPDS_TEST_SOURCES)
   set(target "mpds_${test_name}")
 
   add_executable(${target} "${source}" "${CMAKE_CURRENT_SOURCE_DIR}/support/main.cpp")
-  target_link_libraries(${target} PRIVATE mpds_core::mpds_core)
+  target_link_libraries(${target} PRIVATE mpds_core::mpds_core Threads::Threads)
   target_compile_definitions(${target} PRIVATE
     MPDS_CONTAINER_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test_container/fixtures"
     MPDS_DATASET_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test_dataset/fixtures"

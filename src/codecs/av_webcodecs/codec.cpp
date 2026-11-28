@@ -30,14 +30,14 @@ using detail::WebCodecsImage;
 std::shared_ptr<const Tensor> detail::WebCodecsImage::tensor() const {
     const auto count = static_cast<std::size_t>(width_) * height_;
     if (format_ == ImageFormat::RGB24) {
-        Bytes rgb(count * 3);
+        std::vector<std::uint8_t> rgb(count * 3);
         for (std::size_t i = 0; i < count; ++i)
             std::copy_n(pixels_->data() + i * 4, 3, rgb.data() + i * 3);
         return Tensor::from_buffer(Buffer::from_vector(std::move(rgb)), {kDLUInt, 8, 1},
                                    {height_, width_, 3});
     }
     if (format_ == ImageFormat::GRAY8) {
-        Bytes gray(count);
+        std::vector<std::uint8_t> gray(count);
         for (std::size_t i = 0; i < count; ++i) {
             const auto* pixel = pixels_->data() + i * 4;
             gray[i] = static_cast<std::uint8_t>(
@@ -443,7 +443,7 @@ EMSCRIPTEN_KEEPALIVE void mpds_wc_decoded(unsigned id, const std::uint8_t* bytes
         const auto timing = it->second;
         state->submitted.erase(it);
         if (state->emit) {
-            auto owned = std::make_shared<Bytes>(bytes, bytes + size);
+            auto owned = std::make_shared<std::vector<std::uint8_t>>(bytes, bytes + size);
             state->emit(VideoFrame{.image = std::make_shared<WebCodecsImage>(
                                        std::move(owned), width, height, state->output_format),
                                    .timestamp = timing.timestamp,
@@ -489,7 +489,7 @@ EMSCRIPTEN_KEEPALIVE void mpds_wc_encoded_config(unsigned id, const std::uint8_t
                                          state->config.requested_codec + "; produced " + codec);
             state->emit(VideoConfig{
                 .codec_id = std::move(codec),
-                .codec_privdata = Bytes(avcc, avcc + size),
+                .codec_privdata = std::vector<std::uint8_t>(avcc, avcc + size),
                 .width = state->config.width,
                 .height = state->config.height,
             });
@@ -519,7 +519,7 @@ EMSCRIPTEN_KEEPALIVE void mpds_wc_encoded(unsigned id, const std::uint8_t* bytes
         const auto dts = state->decoding_clock.next_dts();
         state->submitted.erase(it);
         if (state->emit)
-            state->emit(Packet{.data = Bytes(bytes, bytes + size),
+            state->emit(Packet{.data = std::vector<std::uint8_t>(bytes, bytes + size),
                                .timestamp = timing.timestamp,
                                .duration = timing.duration,
                                .type = key ? PacketType::Key : PacketType::Delta,
@@ -616,7 +616,7 @@ make_webcodecs_encoder_session(WebCodecsEncoderConfig config) {
             input.frame.image->height() != height)
             throw std::invalid_argument("raw frame dimensions do not match encoder");
         const bool rgb = input.frame.image->format() == ImageFormat::RGB;
-        Bytes packed;
+        std::vector<std::uint8_t> packed;
         std::span<const std::uint8_t> rgba;
         if (const auto* native = dynamic_cast<const WebCodecsImage*>(input.frame.image.get());
             native && rgb) {
@@ -1261,9 +1261,7 @@ void register_av_webcodecs(DatasetCodecRegistry& registry) {
             .codecs = {"avc1", "avc3"},
             .factory =
                 [](std::string_view codec, const ColumnCreateOptions& options) {
-                    if (options.device && options.device->type != DeviceType::Auto)
-                        throw UnsupportedError(
-                            "WebCodecs does not support explicit device selection");
+                    // TODO: Honor the requested input data placement.
                     return codecs::make_webcodecs_encoder(codec.empty() ? "avc1.4d001f" : codec,
                                                           options.encoder_options);
                 },
@@ -1273,9 +1271,7 @@ void register_av_webcodecs(DatasetCodecRegistry& registry) {
                           .codecs = {"avc1", "avc3", "hvc1", "hev1", "av01"},
                           .factory =
                               [](std::string_view codec, const ColumnOpenOptions& options) {
-                                  if (options.device && options.device->type != DeviceType::Auto)
-                                      throw UnsupportedError(
-                                          "WebCodecs does not support explicit device selection");
+                                  // TODO: Honor the requested decoded data placement.
                                   return codecs::make_webcodecs_decoder(codec,
                                                                         options.decoder_options);
                               },
@@ -1288,8 +1284,7 @@ void register_av_webcodecs(DatasetCodecRegistry& registry) {
                 .codecs = identifiers,
                 .factory = [codec = std::move(codec)](
                                std::string_view, const ColumnCreateOptions& options) -> Encoder {
-                    if (options.device && options.device->type != DeviceType::Auto)
-                        throw UnsupportedError("WebCodecs cannot enforce a codec execution device");
+                    // TODO: Honor the requested input data placement.
                     // The MPDS WebCodecs encoder currently emits only AVC configuration.
                     if (codec != "avc1")
                         throw UnsupportedError(
@@ -1302,8 +1297,7 @@ void register_av_webcodecs(DatasetCodecRegistry& registry) {
             DecoderRegistration{
                 .codecs = std::move(identifiers),
                 .factory = [](std::string_view, const ColumnOpenOptions& options) -> Decoder {
-                    if (options.device && options.device->type != DeviceType::Auto)
-                        throw UnsupportedError("WebCodecs cannot enforce a codec execution device");
+                    // TODO: Honor the requested decoded data placement.
                     return make_webcodecs_decoder({}, options.decoder_options);
                 },
             });

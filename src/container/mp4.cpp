@@ -188,7 +188,7 @@ std::optional<codecs::VideoConfig> read_video_config(GF_ISOFile* file, u32 track
     if (!avc && !hevc && !av1 && format != GF_ISOM_SUBTYPE_MPEG4)
         return std::nullopt;
 
-    Bytes privdata;
+    std::vector<std::uint8_t> privdata;
     u8* bytes = nullptr;
     u32 size = 0;
     GF_Err err = GF_OK;
@@ -233,17 +233,17 @@ std::optional<codecs::VideoConfig> read_video_config(GF_ISOFile* file, u32 track
     };
 }
 
-std::uint32_t read_u32(const Bytes& data, std::size_t offset) {
+std::uint32_t read_u32(const std::vector<std::uint8_t>& data, std::size_t offset) {
     return std::uint32_t(data[offset]) << 24 | std::uint32_t(data[offset + 1]) << 16 |
            std::uint32_t(data[offset + 2]) << 8 | data[offset + 3];
 }
 
-void append_u32(Bytes& data, std::uint32_t value) {
+void append_u32(std::vector<std::uint8_t>& data, std::uint32_t value) {
     data.insert(data.end(), {static_cast<u8>(value >> 24), static_cast<u8>(value >> 16),
                              static_cast<u8>(value >> 8), static_cast<u8>(value)});
 }
 
-void append_full_box(Bytes& bytes, std::uint32_t box, std::span<const u8> payload) {
+void append_full_box(std::vector<std::uint8_t>& bytes, std::uint32_t box, std::span<const u8> payload) {
     if (payload.size() > UINT32_MAX - 12)
         throw std::invalid_argument("MP4 URI box too large");
     append_u32(bytes, static_cast<u32>(payload.size() + 12));
@@ -261,7 +261,7 @@ std::optional<codecs::DataConfig> read_data_config(GF_ISOFile* file, u32 track, 
     if (!generic)
         throw std::runtime_error("cannot read MP4 URI sample description");
 
-    Bytes extension;
+    std::vector<std::uint8_t> extension;
     if (generic->extension_buf && generic->extension_buf_size)
         extension.assign(generic->extension_buf,
                          generic->extension_buf + generic->extension_buf_size);
@@ -365,9 +365,9 @@ u32 create_mp4_sample_description(GF_ISOFile* file, u32 track, const codecs::Cod
             data.codec_uri.find(':') == std::string::npos ||
             data.codec_uri.find('\0') != std::string::npos)
             throw std::invalid_argument("data codec requires an absolute URI");
-        Bytes boxes(data.codec_uri.begin(), data.codec_uri.end());
+        std::vector<std::uint8_t> boxes(data.codec_uri.begin(), data.codec_uri.end());
         boxes.push_back(0);
-        Bytes extension;
+        std::vector<std::uint8_t> extension;
         append_full_box(extension, GF_4CC('u', 'r', 'i', ' '), boxes);
         if (!data.codec_privdata.empty())
             append_full_box(extension, GF_4CC('u', 'r', 'i', 'I'), data.codec_privdata);
@@ -408,7 +408,7 @@ Timestamp sample_time(u64 dts, s32 cts_offset, Timestamp origin) {
 }
 
 bool independently_decodable_avc(utils::FileIO& file, std::uint64_t sample_offset,
-                                 std::size_t sample_length, const Bytes& avcc) {
+                                 std::size_t sample_length, const std::vector<std::uint8_t>& avcc) {
     if (avcc.size() < 5 || avcc[0] != 1)
         return false;
     const auto length_bytes = static_cast<std::size_t>((avcc[4] & 3) + 1);
@@ -1045,7 +1045,7 @@ MP4Container::StoredSample MP4Container::read_sample(TrackIndex track_index,
         const auto dts =
             checked_timestamp(static_cast<__int128>(sample->DTS) + origins_[track_index]);
         const auto pts = sample_time(sample->DTS, sample->CTS_Offset, origins_[track_index]);
-        Bytes payload;
+        std::vector<std::uint8_t> payload;
         if (sample->dataLength) {
             if (!sample->data)
                 throw std::runtime_error("MP4 sample has length but no data");

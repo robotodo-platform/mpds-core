@@ -7,9 +7,8 @@
 #include <bit>
 #include <charconv>
 #include <cstring>
-#include <jsoncons/json.hpp>
-#include <jsoncons_ext/msgpack/msgpack.hpp>
 #include <limits>
+#include <msgpack.hpp>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -22,7 +21,6 @@ namespace {
 // TODO: Provisional on-disk URI; finalize before stable format delivery.
 // See docs/_internal/todos/arraycodec-uri.md.
 constexpr std::string_view CodecUri = "urn:mpds:arraycodec";
-using Json = jsoncons::ojson;
 
 std::size_t element_size(DLDataType dtype) {
     if (dtype.lanes != 1 || dtype.bits % 8)
@@ -118,14 +116,14 @@ std::size_t element_count(const DLTensor& view) {
     return count;
 }
 
-Bytes pack_tensor(const Tensor& tensor) {
+std::vector<std::uint8_t> pack_tensor(const Tensor& tensor) {
     const auto cpu = tensor.to_cpu();
     const auto& view = cpu->view();
     const auto item = element_size(view.dtype);
     const auto count = element_count(view);
     if (count > std::numeric_limits<std::size_t>::max() / item)
         throw std::overflow_error("arraycodec tensor byte count overflow");
-    Bytes bytes(count * item);
+    std::vector<std::uint8_t> bytes(count * item);
     if (bytes.empty())
         return bytes;
 
@@ -165,56 +163,82 @@ Bytes pack_tensor(const Tensor& tensor) {
     return bytes;
 }
 
-Bytes serialize(const Tensor& tensor) {
-    const auto& view = tensor.view();
-    Json record = Json::array();
-    record.push_back(dtype_string(view.dtype));
-    Json shape = Json::array();
-    for (int axis = 0; axis < view.ndim; ++axis)
-        shape.push_back(static_cast<std::uint64_t>(view.shape[axis]));
-    record.push_back(std::move(shape));
-    record.emplace_back(jsoncons::byte_string_arg, pack_tensor(tensor));
-    Bytes payload;
-    jsoncons::msgpack::encode_msgpack(record, payload);
-    return payload;
+struct ArrayRecord {
+    std::string dtype;
+    std::vector<std::int64_t> shape;
+    std::vector<std::uint8_t> data;
+
+    MSGPACK_DEFINE_ARRAY(dtype, shape, data);
+};
+
+struct MessagePackBuffer {
+    std::vector<std::uint8_t> bytes;
+
+    void write(const char* data, std::size_t size) {
+        if (size) {
+            const auto* first = reinterpret_cast<const std::uint8_t*>(data);
+            bytes.insert(bytes.end(), first, first + size);
+        }
+    }
+};
+
+std::vector<std::uint8_t> serialize(const Tensor& tensor) {
+    const auto shape = tensor.shape();
+    const ArrayRecord record{
+        .dtype = dtype_string(tensor.dtype()),
+        .shape = {shape.begin(), shape.end()},
+        .data = pack_tensor(tensor),
+    };
+    MessagePackBuffer output;
+    msgpack::pack(output, record);
+    return std::move(output.bytes);
 }
 
-std::shared_ptr<const Tensor> deserialize(const Bytes& payload) {
-    Json record;
+std::shared_ptr<const Tensor> deserialize(const std::vector<std::uint8_t>& payload) {
+    msgpack::object_handle handle;
+    std::size_t offset = 0;
     try {
-        record = jsoncons::msgpack::decode_msgpack<Json>(payload);
+        handle = msgpack::unpack(
+            reinterpret_cast<const char*>(payload.data()), payload.size(), offset,
+            [](msgpack::type::object_type, std::size_t, void*) { return true; }, nullptr,
+            msgpack::unpack_limit(payload.size(), 0, payload.size(), payload.size(), 0, 2));
     } catch (const std::exception& error) {
         throw std::invalid_argument(std::string("invalid arraycodec MessagePack: ") + error.what());
     }
-    if (!record.is_array() || record.size() != 3 || !record[0].is_string() ||
-        !record[1].is_array() || !record[2].is_byte_string())
+    const auto& object = handle.get();
+    if (offset != payload.size() || object.type != msgpack::type::ARRAY ||
+        object.via.array.size != 3)
         throw std::invalid_argument("arraycodec record must be [dtype, shape, binary data]");
-
-    const auto parsed = parse_dtype(record[0].as<std::string>());
-    std::vector<std::int64_t> shape;
+    const auto* fields = object.via.array.ptr;
+    if (fields[0].type != msgpack::type::STR || fields[1].type != msgpack::type::ARRAY ||
+        fields[2].type != msgpack::type::BIN)
+        throw std::invalid_argument("arraycodec record must be [dtype, shape, binary data]");
+    ArrayRecord record;
+    try {
+        object.convert(record);
+    } catch (const msgpack::type_error&) {
+        throw std::invalid_argument("invalid arraycodec record");
+    }
+    const auto parsed = parse_dtype(record.dtype);
     std::size_t count = 1;
-    for (const auto& dimension : record[1].array_range()) {
-        if ((!dimension.is_uint64() && !dimension.is_int64()) ||
-            (dimension.is_int64() && dimension.as<std::int64_t>() < 0))
+    for (const auto dimension : record.shape) {
+        if (dimension < 0)
             throw std::invalid_argument("invalid arraycodec shape dimension");
-        const auto n = dimension.as<std::uint64_t>();
-        if (n > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
-            (n && count > std::numeric_limits<std::size_t>::max() / n))
+        const auto n = static_cast<std::uint64_t>(dimension);
+        if (n && count > std::numeric_limits<std::size_t>::max() / n)
             throw std::overflow_error("arraycodec shape overflow");
         count *= static_cast<std::size_t>(n);
-        shape.push_back(static_cast<std::int64_t>(n));
     }
     const auto item = element_size(parsed.dtype);
     if (count > std::numeric_limits<std::size_t>::max() / item)
         throw std::overflow_error("arraycodec data length overflow");
-    auto data = record[2].as<Bytes>();
-    if (data.size() != count * item)
+    if (record.data.size() != count * item)
         throw std::invalid_argument("arraycodec data length does not match dtype and shape");
     if (parsed.swap_bytes)
-        for (std::size_t offset = 0; offset < data.size(); offset += item)
-            std::reverse(data.begin() + offset, data.begin() + offset + item);
-    return Tensor::from_buffer(Buffer::from_vector(std::move(data)), parsed.dtype,
-                               std::move(shape));
+        for (std::size_t offset = 0; offset < record.data.size(); offset += item)
+            std::reverse(record.data.begin() + offset, record.data.begin() + offset + item);
+    return Tensor::from_buffer(Buffer::from_vector(std::move(record.data)), parsed.dtype,
+                               std::move(record.shape));
 }
 
 } // namespace
@@ -321,12 +345,9 @@ void register_data_arraycodec(DatasetCodecRegistry& registry) {
         EncoderRegistration{
             .codecs = {std::string(CodecUri)},
             .factory =
-                [](std::string_view, const ColumnCreateOptions& options) {
-                    if (!options.encoder_options.empty() ||
-                        (options.device && options.device->type != DeviceType::CPU &&
-                         options.device->type != DeviceType::Auto))
-                        throw std::invalid_argument(
-                            "arraycodec encoder does not support options or device selection");
+                [](std::string_view, const ColumnCreateOptions&) {
+                    // TODO: Honor encoder options and device placement.
+                    // Serialization currently stages through CPU memory.
                     return std::make_unique<codecs::ArrayCodecEncoder>();
                 },
         });
@@ -335,12 +356,8 @@ void register_data_arraycodec(DatasetCodecRegistry& registry) {
         DecoderRegistration{
             .codecs = {std::string(CodecUri)},
             .factory =
-                [](std::string_view, const ColumnOpenOptions& options) {
-                    if (!options.decoder_options.empty() ||
-                        (options.device && options.device->type != DeviceType::CPU &&
-                         options.device->type != DeviceType::Auto))
-                        throw std::invalid_argument(
-                            "arraycodec decoder does not support options or device selection");
+                [](std::string_view, const ColumnOpenOptions&) {
+                    // TODO: Honor decoder options and allocate decoded tensors on the requested device.
                     return std::make_unique<codecs::ArrayCodecDecoder>();
                 },
         });

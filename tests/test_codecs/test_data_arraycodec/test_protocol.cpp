@@ -81,6 +81,38 @@ void test_main(int, char**) {
     const auto& view = std::get<std::shared_ptr<const Tensor>>(recovered->value)->view();
     const auto* bytes = static_cast<const std::uint8_t*>(view.data) + view.byte_offset;
     assert(Bytes(bytes, bytes + examples.front().expected.size()) == examples.front().expected);
+
+    // Independent MessagePack representation: ["|u1", [2], bin(0x00, 0xff)].
+    encoder.encode({.value = Tensor::from_buffer(Buffer::from_vector({0, 255}), u8, {2}),
+                    .timestamp = utils::Fraction(1, 1)});
+    auto sample = encoder.try_receive();
+    const Bytes message{0x93, 0xa3, '|', 'u', '1', 0x91, 0x02, 0xc4, 0x02, 0x00, 0xff};
+    assert(sample && sample->packet && sample->packet->data == message);
+    sample->packet->data = message;
+    decoder.decode(std::move(*sample));
+    const auto independent = decoder.try_receive();
+    assert(independent);
+    const auto tensor = std::get<std::shared_ptr<const Tensor>>(independent->value);
+    assert(tensor->shape().size() == 1 && tensor->shape()[0] == 2);
+    const auto& independent_view = tensor->view();
+    const auto* independent_bytes =
+        static_cast<const std::uint8_t*>(independent_view.data) + independent_view.byte_offset;
+    assert(independent_bytes[0] == 0 && independent_bytes[1] == 255);
+
+    const std::vector<Bytes> invalid_messages{
+        {0x93, 0xa3, '|', 'u', '1', 0x91, 0x02, 0xc4, 0x02, 0x00, 0xff, 0xc0},
+        {0x93, 0xa3, '|', 'u', '1', 0x91, 0xff, 0xc4, 0x00},
+        {0x93, 0xa3, '|', 'u', '1', 0x91, 0x03, 0xc4, 0x02, 0x00, 0xff},
+        {0x93, 0xa3, '|', 'u', '1', 0x91, 0x02, 0x92, 0x00, 0x01},
+    };
+    for (const auto& invalid : invalid_messages) {
+        try {
+            decoder.decode({.packet = Packet{.data = invalid}});
+            assert(false);
+        } catch (const std::invalid_argument&) {
+        }
+        assert(!decoder.try_receive());
+    }
     encoder.close();
     decoder.close();
 }

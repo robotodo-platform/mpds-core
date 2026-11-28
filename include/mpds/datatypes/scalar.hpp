@@ -2,9 +2,9 @@
 #pragma once
 
 #include "mpds/datatypes/buffer.hpp"
+#include "mpds/datatypes/object.hpp"
 #include "mpds/utils/fraction.hpp"
 #include <cstdint>
-#include <jsoncons/json.hpp>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -44,10 +44,10 @@ struct ScalarSpec {
     explicit ScalarSpec(DataType dtype) : type(dtype) {}
 
     DataType type;
-    std::optional<jsoncons::ojson> user_data;
+    std::optional<Object> user_data;
 
-    static ScalarSpec parse(const jsoncons::ojson&);
-    jsoncons::ojson serialize() const;
+    static ScalarSpec parse(const nlohmann::ordered_json&);
+    nlohmann::ordered_json serialize() const;
     void validate() const;
 
     bool operator==(const ScalarSpec&) const = default;

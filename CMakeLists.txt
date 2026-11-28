@@ -16,7 +16,8 @@ add_library(mpds_core ${MPDS_SOURCES})
 add_library(mpds_core::mpds_core ALIAS mpds_core)
 target_compile_features(mpds_core PUBLIC cxx_std_20)
 target_compile_options(mpds_core PRIVATE -Wall -Wextra -Wpedantic)
-find_package(jsoncons CONFIG REQUIRED)
+find_package(nlohmann_json CONFIG REQUIRED)
+find_path(MSGPACK_INCLUDE_DIR NAMES msgpack.hpp REQUIRED)
 find_path(DLPACK_INCLUDE_DIR NAMES dlpack/dlpack.h REQUIRED)
 find_path(GPAC_INCLUDE_DIR NAMES gpac/isomedia.h REQUIRED)
 find_library(GPAC_STATIC_LIBRARY NAMES gpac_static REQUIRED)
@@ -24,8 +25,9 @@ target_include_directories(mpds_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<BUILD_INTERFACE:${DLPACK_INCLUDE_DIR}>
   $<INSTALL_INTERFACE:include>)
-target_include_directories(mpds_core PRIVATE "${GPAC_INCLUDE_DIR}")
-target_link_libraries(mpds_core PUBLIC jsoncons::jsoncons)
+target_include_directories(mpds_core PRIVATE "${GPAC_INCLUDE_DIR}" "${MSGPACK_INCLUDE_DIR}")
+target_compile_definitions(mpds_core PRIVATE MSGPACK_NO_BOOST)
+target_link_libraries(mpds_core PUBLIC nlohmann_json::nlohmann_json)
 target_link_libraries(mpds_core PRIVATE "${GPAC_STATIC_LIBRARY}")
 
 if(EMSCRIPTEN)
@@ -67,10 +69,10 @@ else()
     LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
   file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/mpds_core-config.cmake"
-    CONTENT [=[include(CMakeFindDependencyMacro)
-find_dependency(jsoncons CONFIG)
-include("${CMAKE_CURRENT_LIST_DIR}/mpds_coreTargets.cmake")
-]=])
+    CONTENT "include(CMakeFindDependencyMacro)
+find_dependency(nlohmann_json ${nlohmann_json_VERSION} EXACT CONFIG)
+include(\"\${CMAKE_CURRENT_LIST_DIR}/mpds_coreTargets.cmake\")
+")
   if(DEFINED ENV{PKG_VERSION})
     write_basic_package_version_file(
       "${CMAKE_CURRENT_BINARY_DIR}/mpds_core-config-version.cmake"

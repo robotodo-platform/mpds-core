@@ -43,7 +43,7 @@ void test_main(int, char**) {
                 },
         }};
     const auto json = spec.serialize();
-    const auto document = jsoncons::json::parse(json);
+    const auto document = nlohmann::ordered_json::parse(json);
     assert(document.at("version") == "2.0.0");
     assert(document.at("index").at("type") == "fraction");
     const auto& columns = document.at("columns");
@@ -52,7 +52,7 @@ void test_main(int, char**) {
     assert(columns.at("camera_nv12").at("format") == "nv12");
     assert(columns.at("temperature").at("type") == "float32");
     assert(columns.at("imu").at("type") == "tensor");
-    assert(columns.at("imu").at("shape").as<std::vector<int>>() == std::vector<int>{3});
+    assert(columns.at("imu").at("shape").get<std::vector<int>>() == std::vector<int>{3});
     assert(columns.at("imu").at("dtype") == "float32");
     assert(!columns.at("any_tensor").contains("shape"));
     assert(!columns.at("any_tensor").contains("dtype"));
@@ -87,10 +87,10 @@ void test_main(int, char**) {
                 },
         }};
     const auto partial_json = partial.serialize();
-    const auto partial_columns = jsoncons::json::parse(partial_json).at("columns");
+    const auto partial_columns = nlohmann::ordered_json::parse(partial_json).at("columns");
     assert(!partial_columns.at("none").contains("shape"));
     assert(!partial_columns.at("none").contains("format"));
-    assert(partial_columns.at("shape_only").at("shape").as<std::vector<int>>() ==
+    assert(partial_columns.at("shape_only").at("shape").get<std::vector<int>>() ==
            (std::vector<int>{32, 48, 3}));
     assert(!partial_columns.at("shape_only").contains("format"));
     assert(partial_columns.at("format_only").at("format") == "gray");
@@ -134,6 +134,8 @@ void test_main(int, char**) {
     rejects([&] { TensorSpec{.shape = std::vector<std::size_t>{}}.validate(*native_tensor); });
     assert(TensorSpec{.shape = std::vector<std::size_t>{}}.serialize().at("shape").empty());
     assert(!TensorSpec{}.serialize().contains("shape"));
+    rejects([] { (void)TensorSpec::parse(nlohmann::ordered_json::parse(R"({"type":"tensor","shape":[-1]})")); });
+    rejects([] { (void)TensorSpec::parse(nlohmann::ordered_json::parse(R"({"type":"tensor","shape":[1.5]})")); });
     auto empty_tensor = Tensor::from_buffer(Buffer::from_vector({}), {kDLUInt, 8, 1}, {0, 2});
     TensorSpec{.shape = std::vector<std::size_t>{0, 2}}.validate(*empty_tensor);
     rejects([&] { TensorSpec{.dtype = DataType::Float32}.validate(*native_tensor); });
@@ -173,7 +175,7 @@ void test_main(int, char**) {
         },
         "user_data": {"source": "test", "tags": [1, null, true]}
     })");
-    const auto user_data_roundtrip = jsoncons::ojson::parse(with_user_data.serialize());
+    const auto user_data_roundtrip = nlohmann::ordered_json::parse(with_user_data.serialize());
     assert(user_data_roundtrip.at("version") == "2.0.0");
     assert(user_data_roundtrip.at("index").at("user_data").at("unit") == "seconds");
     assert(user_data_roundtrip.at("columns").at("state").at("user_data").at("description") ==
@@ -208,7 +210,7 @@ void test_main(int, char**) {
     assert(bindings.at("array").codec_uri == "urn:mpds:arraycodec");
     assert(bindings.at("numpy").track_index == 4);
     assert(bindings.at("numpy").codec_uri == "urn:mpds:npy:v1");
-    assert(jsoncons::json::parse(imported.serialize()).at("version") == "1.1.0");
+    assert(nlohmann::ordered_json::parse(imported.serialize()).at("version") == "1.1.0");
 
     const auto unnamed = DatasetSpec::parse(
         R"({"version":"1.1.0","features":{"":{"type":"application/json","index":0}}})");

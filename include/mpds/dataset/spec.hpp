@@ -2,11 +2,11 @@
 #pragma once
 
 #include "mpds/datatypes/image.hpp"
+#include "mpds/datatypes/object.hpp"
 #include "mpds/datatypes/scalar.hpp"
 #include "mpds/datatypes/tensor.hpp"
 #include <compare>
 #include <cstddef>
-#include <jsoncons/json.hpp>
 #include <map>
 #include <optional>
 #include <string>
@@ -27,10 +27,10 @@ enum class IndexType { Fraction, Int, Datetime, Timedelta };
 struct IndexSpec {
     IndexType type = IndexType::Fraction;
     std::optional<std::string> precision;
-    std::optional<jsoncons::ojson> user_data;
+    std::optional<Object> user_data;
 
-    static IndexSpec parse(const jsoncons::ojson&);
-    jsoncons::ojson serialize() const;
+    static IndexSpec parse(const nlohmann::ordered_json&);
+    nlohmann::ordered_json serialize() const;
     void validate() const;
 
     bool operator==(const IndexSpec&) const = default;
@@ -56,7 +56,7 @@ struct DatasetSpecV2;
 
 // V1 metadata is retained for explicit, read-only import.
 struct DatasetSpecV1 {
-    jsoncons::ojson fields = jsoncons::ojson::object();
+    nlohmann::ordered_json fields = nlohmann::ordered_json::object();
 
     DatasetSpecV2 to_v2() const;
     std::map<std::string, LegacyColumnOptions> resolve_legacy_column_options() const;
@@ -66,7 +66,7 @@ struct DatasetSpecV1 {
 struct DatasetSpecV2 {
     IndexSpec index;
     std::map<std::string, DataSpec> columns;
-    std::optional<jsoncons::ojson> user_data;
+    std::optional<Object> user_data;
 
     void validate() const;
 };

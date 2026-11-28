@@ -82,10 +82,10 @@ struct ImageSpec {
     static constexpr DataType type = DataType::Image;
     std::optional<std::vector<std::size_t>> shape;
     std::optional<ImageFormat> format;
-    std::optional<jsoncons::ojson> user_data;
+    std::optional<Object> user_data;
 
-    static ImageSpec parse(const jsoncons::ojson&);
-    jsoncons::ojson serialize() const;
+    static ImageSpec parse(const nlohmann::ordered_json&);
+    nlohmann::ordered_json serialize() const;
     void validate() const;
     void validate(const Image& image) const;
 

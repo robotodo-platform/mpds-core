@@ -8,11 +8,13 @@
 using namespace mpds;
 
 void test_main(int, char**) {
-    const std::array<Object, 3> values{
+    const std::array<Object, 4> values{
         Object::parse(R"({"label":"car","unicode":"帧 / π","optional":null})"),
         Object::parse(R"([true,42,"tail"])"),
         Object::parse("null"),
+        Object::parse(R"({"z":18446744073709551615,"a":-9223372036854775808})"),
     };
+    assert(values.back().dump() == R"({"z":18446744073709551615,"a":-9223372036854775808})");
     codecs::JsonEncoder encoder;
     codecs::JsonDecoder decoder;
     try {

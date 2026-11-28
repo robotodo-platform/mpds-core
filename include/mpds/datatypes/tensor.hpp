@@ -51,10 +51,10 @@ struct TensorSpec {
     // Absent shape/dtype means unconstrained; [] means rank-zero tensor.
     std::optional<std::vector<std::size_t>> shape;
     std::optional<DataType> dtype;
-    std::optional<jsoncons::ojson> user_data;
+    std::optional<Object> user_data;
 
-    static TensorSpec parse(const jsoncons::ojson&);
-    jsoncons::ojson serialize() const;
+    static TensorSpec parse(const nlohmann::ordered_json&);
+    nlohmann::ordered_json serialize() const;
     void validate() const;
     void validate(const Tensor& tensor) const;
     bool operator==(const TensorSpec&) const = default;

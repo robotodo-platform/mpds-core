@@ -675,7 +675,7 @@ std::optional<VideoConfig> output_config_from_caps(const GstCaps* caps, std::str
 
 // GStreamer need not provide an av1C record in its caps. GPAC already owns
 // AV1 bitstream parsing and MP4 decoder-configuration serialization.
-Bytes av1_config_from_packet(const std::uint8_t* data, std::size_t size) {
+std::vector<std::uint8_t> av1_config_from_packet(const std::uint8_t* data, std::size_t size) {
     auto config = std::unique_ptr<GF_AV1Config, decltype(&gf_odf_av1_cfg_del)>(
         gf_odf_av1_cfg_new(), &gf_odf_av1_cfg_del);
     auto stream = std::unique_ptr<GF_BitStream, decltype(&gf_bs_del)>(
@@ -704,7 +704,7 @@ Bytes av1_config_from_packet(const std::uint8_t* data, std::size_t size) {
         std::unique_ptr<u8, decltype(&gf_free)> owned(encoded, &gf_free);
         if (result != GF_OK || !owned)
             throw std::runtime_error("GPAC failed to serialize AV1 decoder configuration");
-        Bytes bytes(owned.get(), owned.get() + encoded_size);
+        std::vector<std::uint8_t> bytes(owned.get(), owned.get() + encoded_size);
         bytes.insert(bytes.end(), data + offset, data + offset + length);
         return bytes;
     }
@@ -1171,7 +1171,7 @@ void submit(Input input) {
         throw std::logic_error("submit after finish");
 
     const mpds::Image* image = nullptr;
-    const Bytes* bytes = nullptr;
+    const std::vector<std::uint8_t>* bytes = nullptr;
     utils::Fraction timestamp;
     std::optional<utils::Fraction> decode_timestamp, duration;
     bool keyframe;
@@ -1401,7 +1401,7 @@ drain_filtered(std::optional<utils::Fraction> min_pts) {
                 if (output_config_ && output_config_->codec_privdata.empty())
                     output_config_->codec_privdata = av1_config_from_packet(map.data, map.size);
             }
-            return Packet{.data = Bytes(map.data, map.data + map.size),
+            return Packet{.data = std::vector<std::uint8_t>(map.data, map.data + map.size),
                           .timestamp = *pts,
                           .duration = duration,
                           .type = GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_DELTA_UNIT)
@@ -2753,8 +2753,8 @@ GStreamerPipeline decoder_pipeline(const VideoConfig& config,
     };
     auto properties = options.properties;
     const auto backend = nvidia_backend(plugin);
-    // Device selects the hardware decoder. Output memory depends on the
-    // implementation: Jetson V4L2 decoders produce NVMM, not CUDA allocations.
+    // TODO: Honor requested output placement independently of decoder selection.
+    // Jetson V4L2 decoders currently produce NVMM, not CUDA allocations.
 #ifdef MPDS_HAS_GSTREAMER_CUDA
     constexpr bool native_cuda_memory = true;
 #else

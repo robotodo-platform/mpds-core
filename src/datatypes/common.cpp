@@ -6,16 +6,16 @@
 
 namespace mpds {
 
-std::vector<std::size_t> parse_shape(const jsoncons::ojson& value) {
+std::vector<std::size_t> parse_shape(const nlohmann::ordered_json& value) {
     if (!value.is_array())
         throw std::invalid_argument("MPDS shape must be an array");
     std::vector<std::size_t> shape;
-    for (const auto& dimension : value.array_range()) {
-        if (!dimension.is_int64() && !dimension.is_uint64())
+    for (const auto& dimension : value) {
+        if (!dimension.is_number_integer())
             throw std::invalid_argument("MPDS shape dimensions must be integers");
-        if (dimension.is_int64() && dimension.as<std::int64_t>() < 0)
+        if (!dimension.is_number_unsigned() && dimension.get<std::int64_t>() < 0)
             throw std::invalid_argument("MPDS shape dimensions must be nonnegative");
-        const auto number = dimension.as<std::uint64_t>();
+        const auto number = dimension.get<std::uint64_t>();
         if (number > std::numeric_limits<std::size_t>::max())
             throw std::invalid_argument("MPDS shape dimension exceeds size_t");
         shape.push_back(static_cast<std::size_t>(number));
@@ -23,8 +23,8 @@ std::vector<std::size_t> parse_shape(const jsoncons::ojson& value) {
     return shape;
 }
 
-jsoncons::ojson serialize_shape(const std::vector<std::size_t>& shape) {
-    auto result = jsoncons::ojson::array();
+nlohmann::ordered_json serialize_shape(const std::vector<std::size_t>& shape) {
+    auto result = nlohmann::ordered_json::array();
     for (const auto dimension : shape)
         result.push_back(static_cast<std::uint64_t>(dimension));
     return result;

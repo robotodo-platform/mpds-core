@@ -1,7 +1,7 @@
 # Development
 
-Pixi supplies build tools, GStreamer and DLPack, and builds jsoncons and GPAC
-from pinned upstream revisions defined as sibling outputs in `recipe.yaml`;
+Pixi supplies build tools, GStreamer, DLPack and nlohmann/json, and builds GPAC
+from a pinned upstream revision defined as a sibling output in `recipe.yaml`;
 no Git submodules are needed.
 
 ## Setup
@@ -12,6 +12,9 @@ pixi install
 
 `pixi install` creates the development environment and installs the
 `mpds-core` package with its native GStreamer dependencies.
+The staging recipe currently hits a Pixi backend limitation resolving the GPAC
+sibling output. The standalone packaging task builds and tests the packages
+without that limitation.
 Jupyter kernel packages are not project dependencies.
 See the [release instructions](../README.md#release) to build distributable Conda packages.
 Python bindings are owned by `mpds-python`.
@@ -64,6 +67,10 @@ In particular:
 - Do not introduce non-standard behavior or workarounds without explicit
   confirmation. If a lower-level API is insufficient, stop and review that
   API's contract instead of routing around it in Dataset or another layer.
+- Do not introduce speculative validation of options or devices. When their
+  semantics are unclear, ask for clarification and leave a TODO at the
+  implementation site. Device selection specifies data placement, not just
+  codec execution.
 - Keep codec, container, datatype and Dataset responsibilities separate.
 - Install only supported contracts from `include/mpds/`. Keep implementation
   headers next to their owners under `src/` (including backend-specific
@@ -161,7 +168,7 @@ container details, not schema identities. Video codec/device options and
 per-column MP4 timescale options are runtime configuration, not schema fields;
 Codec modules register factories in a caller-owned DatasetCodecRegistry. Create/open return awaitable
 Tasks, and synchronous `.get()` is for the outer CLI/test boundary only.
-Schema JSON uses statically integrated jsoncons directly; there is no
+Schema JSON uses nlohmann/json directly; there is no
 project-specific JSON helper or hand-written JSON builder. Native JSON and ArrayCodec codecs own structured/tensor serialization.
 Python codec plugins may provide their own formats and defaults.
 

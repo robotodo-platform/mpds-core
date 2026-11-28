@@ -2,7 +2,7 @@
 #include "mpds/dataset.hpp"
 #include "mpds/datatypes/image.hpp"
 
-#include <jsoncons/json.hpp>
+#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -20,10 +20,10 @@ using namespace mpds;
 
 namespace {
 
-using Json = jsoncons::ojson;
+using Json = nlohmann::ordered_json;
 
 Timestamp timestamp(const Json& item) {
-    const auto text = item.at("time").as<std::string>();
+    const auto text = item.at("time").get<std::string>();
     const auto slash = text.find('/');
     return {std::stoll(text.substr(0, slash)), std::stoll(text.substr(slash + 1))};
 }
@@ -74,7 +74,7 @@ void check_version(const std::string& version, const Json& oracle) {
     assert(video_spec.format == ImageFormat::RGB24);
 
     std::size_t count = 0;
-    for (const auto& sample : oracle.at("sample_data").at("samples").array_range()) {
+    for (const auto& sample : oracle.at("sample_data").at("samples")) {
         const auto t = timestamp(sample);
         const std::vector<std::string> names{"sample_data"};
         auto row = reader->read(t, names).get();
@@ -82,12 +82,12 @@ void check_version(const std::string& version, const Json& oracle) {
         assert(std::get<Object>(row.at("sample_data")) == sample.at("json"));
         ++count;
     }
-    for (const auto& sample : oracle.at("sample_video").at("samples").array_range()) {
+    for (const auto& sample : oracle.at("sample_video").at("samples")) {
         const auto t = timestamp(sample);
         const std::vector<std::string> names{"sample_video"};
         auto row = reader->read(t, names).get();
         assert(row.size() == 1 && row.contains("sample_video"));
-        check_video(row.at("sample_video"), sample.at("marker").as<int>());
+        check_video(row.at("sample_video"), sample.at("marker").get<int>());
         ++count;
     }
 
@@ -106,9 +106,9 @@ void check_version(const std::string& version, const Json& oracle) {
     const auto batch = reader->read_batch(queries, video_only).get();
     assert(batch.size() == 3);
     const auto& video_samples = oracle.at("sample_video").at("samples");
-    check_video(batch[0].at("sample_video"), video_samples.at(12).at("marker").as<int>());
-    check_video(batch[1].at("sample_video"), video_samples.at(0).at("marker").as<int>());
-    check_video(batch[2].at("sample_video"), video_samples.at(12).at("marker").as<int>());
+    check_video(batch[0].at("sample_video"), video_samples.at(12).at("marker").get<int>());
+    check_video(batch[1].at("sample_video"), video_samples.at(0).at("marker").get<int>());
+    check_video(batch[2].at("sample_video"), video_samples.at(12).at("marker").get<int>());
 
     // Verify every persisted sample's timestamp through the Dataset API.
     // This also detects missing frames, duplicated samples and lost VFR timing.
@@ -121,7 +121,7 @@ void check_version(const std::string& version, const Json& oracle) {
     std::size_t traversed = 0;
     for (const auto& name : {"sample_video", "sample_data"}) {
         std::vector<Timestamp> expected;
-        for (const auto& sample : oracle.at(name).at("samples").array_range())
+        for (const auto& sample : oracle.at(name).at("samples"))
             expected.push_back(timestamp(sample));
         assert(observed.at(name) == expected);
         traversed += expected.size();

@@ -10,7 +10,7 @@ namespace mpds::codecs::detail {
 // Browser frames retain the RGBA bytes supplied by the WebCodecs host.
 class WebCodecsImage final : public Image {
   public:
-    WebCodecsImage(std::shared_ptr<Bytes> pixels, std::uint32_t width, std::uint32_t height,
+    WebCodecsImage(std::shared_ptr<std::vector<std::uint8_t>> pixels, std::uint32_t width, std::uint32_t height,
                    ImageFormat format)
         : pixels_(std::move(pixels)), width_(width), height_(height), format_(format) {}
 
@@ -29,7 +29,7 @@ class WebCodecsImage final : public Image {
     }
 
   private:
-    std::shared_ptr<Bytes> pixels_;
+    std::shared_ptr<std::vector<std::uint8_t>> pixels_;
     std::uint32_t width_, height_;
     ImageFormat format_;
 };

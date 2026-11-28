@@ -5,7 +5,7 @@ namespace mpds {
 
 enum class DeviceType { CPU, CUDA, WebGPU, Auto };
 
-// Shared device identity. Auto is for codec selection only, not physical memory.
+// Shared device identity for data placement. Auto leaves placement to the backend.
 struct Device {
     DeviceType type = DeviceType::CPU;
     int index = 0;

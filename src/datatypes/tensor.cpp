@@ -13,9 +13,9 @@
 
 namespace mpds {
 
-TensorSpec TensorSpec::parse(const jsoncons::ojson& value) {
+TensorSpec TensorSpec::parse(const nlohmann::ordered_json& value) {
     if (!value.is_object() || !value.contains("type") || !value.at("type").is_string() ||
-        parse_data_type(value.at("type").as<std::string>()) != DataType::Tensor)
+        parse_data_type(value.at("type").get<std::string>()) != DataType::Tensor)
         throw std::invalid_argument("invalid MPDS tensor specification");
     TensorSpec spec;
     if (value.contains("user_data"))
@@ -25,15 +25,15 @@ TensorSpec TensorSpec::parse(const jsoncons::ojson& value) {
     if (value.contains("dtype")) {
         if (!value.at("dtype").is_string())
             throw std::invalid_argument("invalid MPDS tensor dtype");
-        spec.dtype = parse_data_type(value.at("dtype").as<std::string>());
+        spec.dtype = parse_data_type(value.at("dtype").get<std::string>());
     }
     spec.validate();
     return spec;
 }
 
-jsoncons::ojson TensorSpec::serialize() const {
+nlohmann::ordered_json TensorSpec::serialize() const {
     validate();
-    jsoncons::ojson result = jsoncons::ojson::object();
+    auto result = nlohmann::ordered_json::object();
     result["type"] = "tensor";
     if (user_data)
         result["user_data"] = *user_data;
@@ -376,7 +376,7 @@ std::shared_ptr<const Tensor> Tensor::to_cpu() const {
     if (extent > SIZE_MAX)
         throw std::overflow_error("tensor host-copy extent overflow");
 
-    Bytes bytes(static_cast<std::size_t>(extent));
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(extent));
     if (!bytes.empty()) {
         utils::check_cuda(cuInit(0));
         auto address = reinterpret_cast<CUdeviceptr>(src.data) + src.byte_offset;

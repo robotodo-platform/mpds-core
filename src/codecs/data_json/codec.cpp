@@ -27,12 +27,12 @@ void JsonEncoder::encode(DataSample frame) {
     const auto* object = std::get_if<Object>(&frame.value);
     if (!object)
         throw std::invalid_argument("JSON encoder expects a structured JSON value");
-    const auto encoded = object->to_string();
+    const auto encoded = object->dump();
     EncodedDataSample sample;
     if (this->emit_config_)
         sample.config = DataConfig{.codec_uri = std::string(JsonCodecUri)};
     sample.packet = Packet{
-        .data = Bytes(encoded.begin(), encoded.end()),
+        .data = std::vector<std::uint8_t>(encoded.begin(), encoded.end()),
         .timestamp = frame.timestamp,
         .duration = frame.duration,
     };
@@ -85,7 +85,7 @@ void JsonDecoder::decode(EncodedDataSample sample) {
     try {
         const auto text = std::string(packet.data.begin(), packet.data.end());
         this->output_.push_back({
-            .value = Value{Object::parse(text)},
+            .value = Value{nlohmann::ordered_json::parse(text)},
             .timestamp = packet.timestamp,
             .duration = packet.duration,
         });
@@ -125,12 +125,8 @@ void register_data_json(DatasetCodecRegistry& registry) {
         "json", EncoderRegistration{
                     .codecs = {std::string(JsonCodecUri)},
                     .factory =
-                        [](std::string_view, const ColumnCreateOptions& options) {
-                            if (!options.encoder_options.empty() ||
-                                (options.device && options.device->type != DeviceType::CPU &&
-                                 options.device->type != DeviceType::Auto))
-                                throw std::invalid_argument(
-                                    "JSON encoder does not support options or device selection");
+                        [](std::string_view, const ColumnCreateOptions&) {
+                            // TODO: Define JSON encoder options and device placement for Object values.
                             return std::make_unique<codecs::JsonEncoder>();
                         },
                 });
@@ -138,12 +134,8 @@ void register_data_json(DatasetCodecRegistry& registry) {
         "json", DecoderRegistration{
                     .codecs = {std::string(JsonCodecUri)},
                     .factory =
-                        [](std::string_view, const ColumnOpenOptions& options) {
-                            if (!options.decoder_options.empty() ||
-                                (options.device && options.device->type != DeviceType::CPU &&
-                                 options.device->type != DeviceType::Auto))
-                                throw std::invalid_argument(
-                                    "JSON decoder does not support options or device selection");
+                        [](std::string_view, const ColumnOpenOptions&) {
+                            // TODO: Define JSON decoder options and device placement for Object values.
                             return std::make_unique<codecs::JsonDecoder>();
                         },
                 });
