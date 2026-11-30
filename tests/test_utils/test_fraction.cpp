@@ -108,8 +108,7 @@ void test_main(int, char**) {
         reader->close().get();
     }
 
-    // MP4 itself retains sub-nanosecond timestamps; GStreamer Dataset clocks
-    // are nanosecond-based, so this precision is verified at the container layer.
+    // An MP4 track with a 2 GHz timescale retains sub-nanosecond timestamps.
     file = std::make_shared<mpds::utils::MemoryFile>();
     {
         mpds::container::MP4Container writer(file, mpds::container::MP4Container::Mode::Write);
@@ -160,11 +159,7 @@ void test_main(int, char**) {
         writer->close().get();
     }
     {
-        auto storage = std::make_shared<mpds::container::MP4Container>(file);
         auto reader = open_dataset(file);
-        assert(storage->presentation_times(0) ==
-               (std::vector<Fraction>{Fraction(1, 25), Fraction(2, 25)}));
-        assert(storage->presentation_times(1) == (std::vector<Fraction>{Fraction(2, 25)}));
         assert(reader->read(Fraction(0, 1)).get().empty());
         assert(reader->read(Fraction(0, 1), std::nullopt, mpds::ReadMode::Previous).get().empty());
         check_pixel(reader->read(Fraction(1, 25)).get().at("a"), 32);

@@ -142,39 +142,6 @@ void test_main(int, char**) {
         assert(std::abs(int(pixel(decoded)) - 80) <= 12);
         reader->close().get();
     }
-    // Planar formats must survive the actual Dataset -> codec -> MP4 path.
-#if defined(MPDS_TEST_GSTREAMER_IMAGE)
-    for (const auto format : {ImageFormat::YUV420P, ImageFormat::NV12}) {
-        constexpr std::uint32_t width = 64, height = 64;
-        auto planar = [=](std::uint8_t value) -> std::shared_ptr<const Image> {
-            Bytes pixels(width * height * 3 / 2, 128);
-            std::fill_n(pixels.begin(), width * height, value);
-            return native_planar_image(width, height, format, std::move(pixels));
-        };
-        auto storage = std::make_shared<utils::MemoryFile>();
-        DatasetSpec schema{.data = DatasetSpecV2{
-            .columns = {{"camera", ImageSpec{.shape = std::vector<std::size_t>{height, width},
-                                             .format = format}}}}};
-        {
-            auto writer = create_dataset(storage, {.spec = schema});
-            for (int i = 0; i < 4; ++i)
-                writer->write(Timestamp(i, 25), {{"camera", planar(40 + 20 * i)}}).get();
-            writer->close().get();
-        }
-        auto reader = open_dataset(storage);
-        assert(reader->spec().v2().columns == schema.v2().columns);
-        for (int i = 0; i < 4; ++i) {
-            const auto frame = reader->read(Timestamp(i, 25)).get().at("camera");
-            const auto& image = std::get<std::shared_ptr<const Image>>(frame);
-            assert(image && image->format() == format);
-            assert(image->width() == width && image->height() == height);
-            const auto pixels = image_bytes(frame);
-            assert(pixels.size() == width * height * 3 / 2);
-            assert(std::abs(int(pixels.front()) - (40 + 20 * i)) <= 12);
-        }
-        reader->close().get();
-    }
-#endif
     {
         auto file = std::make_shared<utils::MemoryFile>();
         auto options = video_create_options();

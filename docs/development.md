@@ -1,7 +1,7 @@
 # Development
 
-Pixi supplies build tools, GStreamer, DLPack and nlohmann/json, and builds GPAC
-from a pinned upstream revision defined as a sibling output in `recipe.yaml`;
+Pixi supplies the development and packaging tools. The Conda recipe owns
+native dependencies and builds GPAC from a pinned upstream revision;
 no Git submodules are needed.
 
 ## Setup
@@ -10,16 +10,14 @@ no Git submodules are needed.
 pixi install
 ```
 
-`pixi install` creates the development environment and installs the
-`mpds-core` package with its native GStreamer dependencies.
-The staging recipe currently hits a Pixi backend limitation resolving the GPAC
-sibling output. The standalone packaging task builds and tests the packages
-without that limitation.
+`pixi install` installs tools, not MPDS itself. `pixi run build` builds and
+tests the default and portable packages. Consumer projects use installed
+binary packages rather than Pixi source dependencies.
 Jupyter kernel packages are not project dependencies.
 See the [release instructions](../README.md#release) to build distributable Conda packages.
 Python bindings are owned by `mpds-python`.
-Test and benchmark executables build under `build/tests/` and
-`build/benchmarks/`, linking against the installed package.
+Test and benchmark executables build under `tests/build/`, linking against
+the installed package.
 Ordinary CMake installations retain the platform-default prefix
 (`/usr/local` on Linux) and require native dependencies to be installed separately.
 
@@ -37,9 +35,9 @@ never creates, copies, overwrites or limits samples. A fresh checkout does
 not contain anyone else's workspace.
 
 The core uses CMake's standard `BUILD_SHARED_LIBS` switch (static by default).
-Pixi packages the shared variant for interactive C++ kernel loading.
+The Conda recipe packages the shared variant for interactive C++ kernel loading.
 
-`pixi run test` builds and runs CTest after setup.
+`pixi run build` runs the packaged tests.
 
 ```sh
 pixi run format
@@ -125,12 +123,12 @@ bindings are needed for this verification.
 
 ## Concurrent reader validation
 
-`ctest --test-dir build/tests -R mpds_test_container_test_concurrent_reader --output-on-failure`
+`ctest --test-dir tests/build -R mpds_test_container_test_concurrent_reader --output-on-failure`
 checks the shareable read index and independent GPAC contexts. To repeat the
 concurrency tests (including a simulated slow offset-addressed source):
 
 ```sh
-ctest --test-dir build/tests -j4 --repeat until-fail:25 --output-on-failure
+ctest --test-dir tests/build -j4 --repeat until-fail:25 --output-on-failure
 ```
 
 The shared indexes are snapshots for **immutable** input files. Do not mutate
@@ -141,15 +139,19 @@ execution facilities.
 
 ## Dataset benchmarks
 
-`pixi run test` builds and runs the standalone C++ test project.
-`pixi run benchmark` builds the independent `benchmarks/` project.
+Benchmarks share the standalone CMake consumer project in `tests/`.
+With the prebuilt core and C/C++ toolchain installed, run:
+
+```sh
+cd tests
+cmake --workflow --preset benchmark --fresh
+```
+
+The Release benchmark preset is separate from the correctness test preset
+used by the Conda recipe.
 The benchmark measures **public Dataset API** multitrack writes for one, two
 and four image columns with B=0/B=2. Correctness belongs to the C++ tests;
 benchmarks contain no readback assertions or codec/container inspection.
-
-```sh
-pixi run benchmark
-```
 
 PyAV/TorchCodec comparisons must be rewritten in `mpds-python`. Core benchmarks
 must only exercise public Dataset operations, not codec/container internals.
@@ -171,26 +173,6 @@ Tasks, and synchronous `.get()` is for the outer CLI/test boundary only.
 Schema JSON uses nlohmann/json directly; there is no
 project-specific JSON helper or hand-written JSON builder. Native JSON and ArrayCodec codecs own structured/tensor serialization.
 Python codec plugins may provide their own formats and defaults.
-
-## Optional NVIDIA hardware tests
-
-On a supported CUDA machine with the CUDA development toolkit and
-`gstreamer-cuda-1.0` development package, enable the opt-in native Dataset tests:
-
-```sh
-cmake -S tests -B build/tests -DMPDS_TEST_NVIDIA=ON -DMPDS_WITH_GSTREAMER_CUDA=ON
-cmake --build build/tests --target mpds_test_codecs_test_av_gstreamer_test_codec
-ctest --test-dir build/tests -R 'mpds_nvidia_.*tests' --output-on-failure
-```
-
-They verify native NVENC/NVDEC B=0/B=2 Dataset encode/decode,
-reset/seek correctness and explicit CUDA-context sharing under
-fatal-critical testing. The validated hardware/backend combinations
-and unresolved upstream issues belong in the
-[hardware compatibility matrix](_internal/platforms.md#nvidia--jetson),
-[Thor validation](_internal/reports/jetson-thor-hardware-validation.md) and
-[Orin investigation](_internal/reports/jetson-orin-nx-r35-bframes.md), not this guide.
-Native Orin Dataset integration and GPU-resident output remain unverified.
 
 For planned changes, see the internal
 [development plan](_internal/dev-plan-r3.md) and

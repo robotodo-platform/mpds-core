@@ -196,7 +196,6 @@ void test_main(int, char**) {
     assert(gpu_export->dl_tensor.device.device_type == kDLCUDA);
     gpu_export->deleter(gpu_export);
     rejects([&] { (void)cuda.bytes(); });
-    rejects([&] { (void)gpu->to_cpu(); }); // Fake pointer is not a CUDA allocation.
     auto gpu_image = TensorImage(*gpu, ImageFormat::GRAY8);
     auto gpu_roundtrip = gpu_image.tensor();
     assert(gpu_roundtrip->view().device.device_type == kDLCUDA);

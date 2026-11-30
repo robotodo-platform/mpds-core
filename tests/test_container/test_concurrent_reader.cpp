@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../support/dataset_test_support.hpp"
-#include "../support/test_executor.hpp"
 #include "mpds/container/mp4.hpp"
 
 #include <atomic>
@@ -67,8 +66,7 @@ void test_main(int, char**) {
         std::vector<std::uint8_t>(std::istreambuf_iterator<char>{file}, {}));
     auto primary = std::make_shared<MP4Container>(io);
     constexpr int workers = 8;
-    // Multiple clients may request a fork simultaneously; the shared index is
-    // initialized exactly once and GPAC handles are created independently.
+    // Multiple clients may request a fork simultaneously.
     std::barrier fork_start(workers);
     std::vector<std::shared_ptr<MP4Container>> raced_forks(workers);
     std::atomic<bool> forks_ok{true};
@@ -111,8 +109,7 @@ void test_main(int, char**) {
             reader->metadata("sample_todo");
         }
 
-    // A single container is also safe to read from multiple threads. Unlike
-    // forks, its GPAC handle/cursor and lazy indexes must be serialized.
+    // A single container is also safe to read from multiple threads.
     auto shared = std::make_shared<MP4Container>(io);
     io->enable_delay();
     std::atomic<bool> correct{true};
@@ -192,10 +189,7 @@ void test_main(int, char**) {
     for (auto& thread : threads)
         thread.join();
     assert(correct);
-    // Even with slow remote-like reads, no MPDS-wide I/O mutex serializes workers.
-
-    // Independent public Dataset readers share immutable FileIO and each own
-    // their own decoder and executor.
+    // Independent Dataset readers can share immutable FileIO.
     auto dataset_memory = std::make_shared<mpds::utils::MemoryFile>();
     constexpr std::size_t dataset_frames = 40;
     {
@@ -219,7 +213,6 @@ void test_main(int, char**) {
     for (int w = 0; w < workers; ++w) {
         dataset_workers.emplace_back([&] {
             try {
-                TestExecutor executor;
                 auto dataset = mpds::Dataset::open(slow_dataset_file).get();
                 for (std::size_t i = 0; i < dataset_frames; ++i) {
                     const auto row = dataset->read(mpds::Timestamp(i, 25)).get();

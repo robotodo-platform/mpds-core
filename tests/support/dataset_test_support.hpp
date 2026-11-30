@@ -2,7 +2,6 @@
 #pragma once
 
 #include "mpds/dataset.hpp"
-#include "test_executor.hpp"
 #include "test_image.hpp"
 
 #include <algorithm>

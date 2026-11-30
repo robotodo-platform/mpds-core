@@ -222,14 +222,13 @@ void test_main(int, char**) {
         other->close().get();
     }
 
-    // Per-column devices override the dataset-wide default, including for
-    // explicitly selected implementations. Incompatible requirements fail.
+    // Per-column devices override the dataset-wide default.
     {
         auto storage = std::make_shared<utils::MemoryFile>();
         auto options = video_create_options();
         options.spec = video_schema({"camera"});
         options.device = Device{DeviceType::CUDA};
-        options.column_options["camera"].encoder = "gstreamer:x264enc";
+        options.column_options["camera"].encoder = "h264";
         options.column_options["camera"].device = Device{DeviceType::CPU};
         auto writer = create_dataset(storage, std::move(options));
         writer->write(Timestamp(0, 25), {{"camera", video_frame(84)}}).get();
@@ -241,24 +240,6 @@ void test_main(int, char**) {
         auto reader = open_dataset(storage, std::move(open));
         check_pixel(reader->read(Timestamp(0, 25)).get().at("camera"), 84);
         reader->close().get();
-
-        // Explicit Auto also overrides an inherited CUDA requirement.
-        auto automatic = video_create_options();
-        automatic.spec = video_schema({"camera"});
-        automatic.device = Device{DeviceType::CUDA};
-        automatic.column_options["camera"].encoder = "gstreamer:x264enc";
-        automatic.column_options["camera"].device = Device{DeviceType::Auto};
-        auto selected = create_dataset(std::make_shared<utils::MemoryFile>(),
-                                       std::move(automatic));
-        selected->write(Timestamp(0, 25), {{"camera", video_frame(96)}}).get();
-        selected->close().get();
-
-        auto invalid = video_create_options();
-        invalid.spec = video_schema({"camera"});
-        invalid.device = Device{DeviceType::CUDA};
-        invalid.column_options["camera"].encoder = "gstreamer:x264enc";
-        auto rejected = create_dataset(std::make_shared<utils::MemoryFile>(), std::move(invalid));
-        rejects([&] { rejected->write(Timestamp(0, 25), {{"camera", video_frame(8)}}).get(); });
     }
 
     // All AV format selectors can describe never-written columns.

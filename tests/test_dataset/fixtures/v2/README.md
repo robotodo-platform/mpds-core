@@ -7,8 +7,8 @@ test build, avoiding a second copy of the mpds-core dependency graph.
 From the mpds-core repository:
 
 ```sh
-cmake --build build/tests --target mpds_generate_golden_v2
-build/tests/mpds_generate_golden_v2
+cmake --build tests/build --target mpds_generate_golden_v2
+tests/build/mpds_generate_golden_v2
 ```
 
 The producer reads `../dataset_expected.json` and writes

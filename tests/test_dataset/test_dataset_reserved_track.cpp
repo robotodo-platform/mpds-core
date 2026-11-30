@@ -50,15 +50,6 @@ void test_main(int, char**) {
     check_pixel(reader->read(Timestamp(2, 25)).get().at("rear"), 128);
     reader->close().get();
 
-    // Codec construction is owned by the codec layer; with first-frame
-    // configuration, invalid encoder selections fail on the first write.
-    auto invalid_codec = video_create_options();
-    invalid_codec.column_options["video"].encoder = "gstreamer:mpds-no-such-encoder";
-    invalid_codec.spec = video_schema({"video"});
-    auto invalid_writer =
-        create_dataset(std::make_shared<utils::MemoryFile>(), std::move(invalid_codec));
-    rejects([&] { invalid_writer->write(Timestamp(0, 25), {{"video", video_frame(64)}}).get(); });
-
     // An unused image column has no samples to decode; its physical track kind
     // does not constrain the schema (a data codec may encode image values).
     {

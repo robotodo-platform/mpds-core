@@ -2,6 +2,7 @@
 !*/
 !.gitignore
 !CMakeLists.txt
+!/CMakePresets.json
 !*.cpp
 !*.hpp
 !*.md
@@ -22,3 +23,5 @@
 !/test_dataset/fixtures/v2/*.cpp
 !/test_dataset/fixtures/v2/CMakeLists.txt
 !/test_dataset/fixtures/v2/*.md
+
+/build/

@@ -19,7 +19,6 @@
 !/.github/workflows/release.yml
 
 # Source and documentation directories (each has its own allowlist)
-!/benchmarks/
 !/docs/
 !/include/
 !/src/

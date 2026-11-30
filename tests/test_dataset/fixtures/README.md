@@ -28,22 +28,3 @@ golden verification, while Python checks only that the binding opens both
 versions and returns representative Python values. The shared multi-codec
 MP4 used by codec/container tests lives under `tests/test_container/fixtures/`.
 ArrayCodec has a standalone encode/decode roundtrip test without fixtures.
-
-`dataset_av1_vfr.mpds.mp4` is a synthetic AV1 timing regression fixture with
-six 160×128 `testsrc2` frames. Its timestamps are 0, 3/40, 1/10, 7/40, 1/5,
-and 11/40 seconds. The alternating 75 ms and 25 ms intervals exercise variable
-frame rate, including a seek to a noninitial sample. The source contains no
-camera recordings.
-
-Regenerate with stock FFmpeg:
-
-```sh
-ffmpeg -f lavfi -i testsrc2=size=160x128:rate=20 -frames:v 6 \
-  -c:v libaom-av1 -cpu-used 8 -threads 1 -g 2 -lag-in-frames 0 \
-  -video_track_timescale 10240 /tmp/av1-cfr.mp4
-ffmpeg -i /tmp/av1-cfr.mp4 -c copy \
-  -bsf:v 'setts=pts=N*512+mod(N\,2)*256:dts=N*512+mod(N\,2)*256' \
-  -movflags use_metadata_tags \
-  -metadata 'mpds_metadata={"version":"1.1.0","features":{"camera":{"type":"video/av1","index":0,"image.mode":"RGB"}}}' \
-  dataset_av1_vfr.mpds.mp4
-```

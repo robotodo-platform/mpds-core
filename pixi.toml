@@ -1,46 +1,16 @@
 [workspace]
 name = "mpds-core"
-channels = ["robotodo-platform/label/dev", "conda-forge"]
-platforms = [{ name = "linux-64-glibc228", platform = "linux-64", glibc = "2.28" }, { name = "linux-aarch64-glibc228", platform = "linux-aarch64", glibc = "2.28" }]
-preview = ["pixi-build"]
-build-variants-files = ["variants.yaml"]
-
-[package]
-name = "mpds-core"
-publish = true
-
-[package.build]
-backend = { name = "pixi-build-rattler-build", version = "0.*", channels = ["https://prefix.dev/pixi-build-backends", "conda-forge"] }
-
-[package.build.config]
-experimental = true
+channels = ["conda-forge"]
+platforms = [
+    { name = "linux-64-glibc228", platform = "linux-64", glibc = "2.28" },
+    { name = "linux-aarch64-glibc228", platform = "linux-aarch64", glibc = "2.28" },
+]
 
 [dependencies]
-cmake = ">=3.26"
-ninja = "*"
-pkg-config = "*"
-clang-format = "*"
-cxx-compiler = "*"
-c-compiler = "*"
-
-[feature.native.dependencies]
-mpds-core-devel = { path = "." }
-
-[feature.portable.dependencies]
-mpds-core-devel = { path = ".", build = "portable_*" }
-
-[feature.packaging.dependencies]
 rattler-build = "==0.81.0"
-
-[feature.packaging.tasks]
-package = "rattler-build build --experimental -c robotodo-platform/label/dev -c conda-forge --test native --output-dir dist"
-
-[environments]
-default = ["native"]
-portable = ["portable"]
-packaging = { features = ["packaging"], no-default-feature = true }
+vcs_versioning = "==2.6.0"
+clang-format = "*"
 
 [tasks]
-format = "clang-format -i include/**/*.hpp src/**/*.hpp src/**/*.cpp tests/**/*.hpp tests/**/*.cpp benchmarks/**/*.cpp"
-test = "cmake -S tests -B build/tests -G Ninja -DCMAKE_BUILD_TYPE=Debug && cmake --build build/tests --parallel && ctest --test-dir build/tests --output-on-failure"
-benchmark = "cmake -S benchmarks -B build/benchmarks -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build/benchmarks --parallel && ctest --test-dir build/benchmarks -V"
+build = 'rattler-build build --experimental -c robotodo-platform/label/dev -c conda-forge --variant "mpds_version=$(vcs-versioning)" --output-dir dist'
+format = "clang-format -i include/**/*.hpp src/**/*.hpp src/**/*.cpp tests/**/*.hpp tests/**/*.cpp"

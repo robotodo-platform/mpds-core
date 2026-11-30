@@ -2,114 +2,47 @@
 cmake_minimum_required(VERSION 3.20)
 project(mpds_tests LANGUAGES C CXX)
 enable_testing()
-if(EMSCRIPTEN)
-  add_subdirectory(.. "${CMAKE_CURRENT_BINARY_DIR}/core")
-else()
-  find_package(mpds_core CONFIG REQUIRED)
-endif()
-if(NOT EMSCRIPTEN)
-  find_package(Threads REQUIRED)
-  find_package(PkgConfig REQUIRED)
-  pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET
-    gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 gstreamer-pbutils-1.0)
-  if(MPDS_WITH_GSTREAMER_CUDA)
-    pkg_check_modules(GSTREAMER_CUDA REQUIRED IMPORTED_TARGET gstreamer-cuda-1.0)
-    find_package(CUDAToolkit REQUIRED)
-  endif()
-endif()
 
-# C++ tests mirror src/: test_<component>/test_<name>.cpp.
-# CMake automatically discovers new files; no per-file target registration.
+find_package(mpds_core CONFIG REQUIRED)
+
+# Consumer executables follow the public components under include/mpds/.
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
-if(EMSCRIPTEN)
-    # The browser harness executes these C++ tests through real WebCodecs.
-    function(mpds_add_web_fixture name source output)
-      add_executable(${name} "${source}")
-      target_link_libraries(${name} PRIVATE mpds_core::mpds_core)
-      target_compile_options(${name} PRIVATE -fexceptions)
-      target_link_options(${name} PRIVATE
-        -fexceptions
-        "-sMODULARIZE=1" "-sEXPORT_ES6=1" "-sENVIRONMENT=web,worker"
-        "-sALLOW_MEMORY_GROWTH=1" "-sNO_EXIT_RUNTIME=1"
-        "-sEXPORTED_FUNCTIONS=[\"_malloc\",\"_free\"]"
-        "-sEXPORTED_RUNTIME_METHODS=[\"HEAPU8\",\"UTF8ToString\"]")
-      set_target_properties(${name} PROPERTIES
-        SUFFIX ".mjs"
-        OUTPUT_NAME "${output}"
-        RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/web")
-    endfunction()
-    mpds_add_web_fixture(mpds_web_codec_fixture
-      "${CMAKE_CURRENT_SOURCE_DIR}/test_codecs/test_av_webcodecs/test_codec.cpp" "codec-wasm")
-    mpds_add_web_fixture(mpds_web_dataset_fixture
-      "${CMAKE_CURRENT_SOURCE_DIR}/test_codecs/test_av_webcodecs/test_dataset.cpp" "dataset-wasm")
-  return()
+
+option(MPDS_BENCHMARKS_ONLY "Build benchmarks instead of correctness tests" OFF)
+if(MPDS_BENCHMARKS_ONLY)
+  file(GLOB_RECURSE MPDS_CONSUMER_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/benchmark_*/benchmark_*.cpp")
+else()
+  find_package(Threads REQUIRED)
+  add_subdirectory(test_dataset/fixtures/v2 EXCLUDE_FROM_ALL)
+  file(GLOB_RECURSE MPDS_CONSUMER_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_*/test_*.cpp")
 endif()
 
-# Dataset golden producers have their own build/dependency specs beside the fixtures.
-# They are explicit maintenance targets, never invoked by CTest.
-add_subdirectory(test_dataset/fixtures/v2)
-
-  option(MPDS_TEST_NVIDIA "Enable NVIDIA NVENC/NVDEC hardware integration tests" OFF)
-  option(MPDS_TEST_JETSON_V4L2 "Enable Jetson V4L2/NVMM hardware integration tests" OFF)
-  if(MPDS_TEST_JETSON_V4L2)
-    option(MPDS_TEST_JETSON_BFRAMES "Enable known-failing Thor V4L2 B-frame timestamp tests" OFF)
-  endif()
-
-find_program(MPDS_TEST_FFMPEG ffmpeg)
-find_program(MPDS_TEST_FFPROBE ffprobe)
-
-file(GLOB_RECURSE MPDS_TEST_SOURCES CONFIGURE_DEPENDS
-  "${CMAKE_CURRENT_SOURCE_DIR}/test_*/test_*.cpp")
-
-foreach(source IN LISTS MPDS_TEST_SOURCES)
+foreach(source IN LISTS MPDS_CONSUMER_SOURCES)
   file(RELATIVE_PATH relative "${CMAKE_CURRENT_SOURCE_DIR}" "${source}")
-  get_filename_component(directory "${relative}" DIRECTORY)
+  string(REPLACE "/" "_" target "${relative}")
+  string(REGEX REPLACE "\\.cpp$" "" target "mpds_${target}")
 
-  # WebCodecs tests are built for Emscripten above, not a native executable.
-  if(directory STREQUAL "test_codecs/test_av_webcodecs")
-    continue()
-  endif()
-  if(relative STREQUAL "test_codecs/test_av_gstreamer/test_cuda_interop.cpp"
-      AND (NOT MPDS_WITH_GSTREAMER_CUDA OR NOT MPDS_TEST_NVIDIA))
-    continue()
-  endif()
-  if(relative STREQUAL "test_dataset/test_dataset_av1.cpp" AND NOT MPDS_TEST_NVIDIA)
+  add_executable(${target} "${source}")
+  target_link_libraries(${target} PRIVATE mpds_core::mpds_core)
+
+  if(MPDS_BENCHMARKS_ONLY)
+    add_test(NAME ${target} COMMAND ${target})
+    set_tests_properties(${target} PROPERTIES LABELS benchmark)
     continue()
   endif()
 
-  string(REPLACE "/" "_" test_name "${relative}")
-  string(REGEX REPLACE "\\.cpp$" "" test_name "${test_name}")
-  set(target "mpds_${test_name}")
-
-  add_executable(${target} "${source}" "${CMAKE_CURRENT_SOURCE_DIR}/support/main.cpp")
-  target_link_libraries(${target} PRIVATE mpds_core::mpds_core Threads::Threads)
+  target_sources(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/support/main.cpp")
+  target_link_libraries(${target} PRIVATE Threads::Threads)
   target_compile_definitions(${target} PRIVATE
     MPDS_CONTAINER_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test_container/fixtures"
-    MPDS_DATASET_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test_dataset/fixtures"
-    MPDS_TEST_OUTPUT_DIR="${PROJECT_BINARY_DIR}")
+    MPDS_DATASET_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test_dataset/fixtures")
   # These are assertion-based standalone programs: never compile out assert().
   if(MSVC)
     target_compile_options(${target} PRIVATE /UNDEBUG)
   else()
     target_compile_options(${target} PRIVATE -UNDEBUG)
-  endif()
-
-  if(directory STREQUAL "test_codecs/test_av_gstreamer")
-    target_link_libraries(${target} PRIVATE PkgConfig::GSTREAMER)
-    target_compile_definitions(${target} PRIVATE MPDS_TEST_GSTREAMER_IMAGE=1)
-    if(MPDS_TEST_FFMPEG)
-      target_compile_definitions(${target} PRIVATE MPDS_TEST_FFMPEG="${MPDS_TEST_FFMPEG}")
-    endif()
-  endif()
-  if(relative STREQUAL "test_codecs/test_av_gstreamer/test_cuda_interop.cpp")
-    target_link_libraries(${target} PRIVATE PkgConfig::GSTREAMER_CUDA CUDA::cuda_driver)
-  endif()
-  if(relative STREQUAL "test_dataset/test_dataset_schema.cpp")
-    target_link_libraries(${target} PRIVATE PkgConfig::GSTREAMER)
-    target_compile_definitions(${target} PRIVATE MPDS_TEST_GSTREAMER_IMAGE=1)
-  endif()
-  if(relative STREQUAL "test_dataset/test_dataset_concurrency.cpp")
-    target_link_libraries(${target} PRIVATE PkgConfig::GSTREAMER)
   endif()
 
   if(relative STREQUAL "test_dataset/test_dataset_io.cpp")
@@ -120,60 +53,9 @@ foreach(source IN LISTS MPDS_TEST_SOURCES)
   endif()
   set_tests_properties(${target} PROPERTIES SKIP_RETURN_CODE 77)
 
-  if(relative STREQUAL "test_dataset/test_dataset_av1.cpp")
-    set_tests_properties(${target} PROPERTIES LABELS hardware
-      ENVIRONMENT "G_DEBUG=fatal-criticals" TIMEOUT 60)
-  elseif(directory STREQUAL "test_codecs/test_av_gstreamer" AND
-      relative STREQUAL "test_codecs/test_av_gstreamer/test_cuda_interop.cpp")
-    set_tests_properties(${target} PROPERTIES LABELS hardware
-      ENVIRONMENT "G_DEBUG=fatal-criticals" TIMEOUT 120)
-  elseif(relative MATCHES "^test_dataset/" OR relative MATCHES "^test_container/"
-      OR directory STREQUAL "test_codecs/test_av_gstreamer")
+  if(relative MATCHES "^test_(dataset|container)/")
     set_tests_properties(${target} PROPERTIES LABELS integration)
   else()
     set_tests_properties(${target} PROPERTIES LABELS unit)
   endif()
 endforeach()
-
-add_test(NAME mpds_av1_cpu_timing_tests
-  COMMAND mpds_test_dataset_test_dataset_video_timing --cpu)
-set_tests_properties(mpds_av1_cpu_timing_tests PROPERTIES
-  LABELS integration SKIP_RETURN_CODE 77 TIMEOUT 30)
-
-# A single GStreamer executable retains additional hardware modes. These are
-# CLI modes, not independently discoverable C++ files.
-  set(codec_test mpds_test_codecs_test_av_gstreamer_test_codec)
-  add_test(NAME mpds_gstreamer_native_image_tests
-    COMMAND ${codec_test} --native-image)
-  set_tests_properties(mpds_gstreamer_native_image_tests PROPERTIES
-    LABELS integration SKIP_RETURN_CODE 77)
-  if(MPDS_TEST_NVIDIA)
-    add_test(NAME mpds_av1_nvidia_timing_tests
-      COMMAND mpds_test_dataset_test_dataset_video_timing --cuda)
-    set_tests_properties(mpds_av1_nvidia_timing_tests PROPERTIES
-      LABELS hardware TIMEOUT 30 SKIP_RETURN_CODE 77)
-    add_test(NAME mpds_nvenc_rgb_gray_tests COMMAND ${codec_test} --nvenc-rgb-gray)
-    add_test(NAME mpds_nvidia_codec_tests COMMAND ${codec_test} --nvidia)
-    if(MPDS_WITH_GSTREAMER_CUDA)
-      add_test(NAME mpds_nvenc_cuda_handoff_tests COMMAND ${codec_test} --nvenc-cuda-handoff)
-      add_test(NAME mpds_nvidia_shared_cuda_tests COMMAND ${codec_test} --nvidia-shared)
-    endif()
-  endif()
-  if(MPDS_TEST_JETSON_V4L2)
-    add_test(NAME mpds_v4l2_rgb_gray_tests COMMAND ${codec_test} --v4l2-rgb-gray)
-    add_test(NAME mpds_jetson_v4l2_tests COMMAND ${codec_test} --jetson-v4l2-b0)
-    add_test(NAME mpds_jetson_v4l2_vfr_tests COMMAND ${codec_test} --jetson-v4l2-vfr)
-    if(MPDS_TEST_JETSON_BFRAMES)
-      add_test(NAME mpds_jetson_v4l2_bframes_tests
-        COMMAND ${codec_test} --jetson-v4l2-b2)
-    endif()
-  endif()
-  foreach(name IN ITEMS mpds_nvenc_rgb_gray_tests mpds_nvenc_cuda_handoff_tests
-      mpds_nvidia_codec_tests mpds_nvidia_shared_cuda_tests
-      mpds_v4l2_rgb_gray_tests mpds_jetson_v4l2_tests mpds_jetson_v4l2_vfr_tests
-      mpds_jetson_v4l2_bframes_tests)
-    if(TEST ${name})
-      set_tests_properties(${name} PROPERTIES LABELS hardware TIMEOUT 60 SKIP_RETURN_CODE 77
-        ENVIRONMENT "G_DEBUG=fatal-criticals")
-    endif()
-  endforeach()

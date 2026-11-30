@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 recipe:
   name: mpds-core
-  version: "0.0.0a0"
+  version: ${{ mpds_version }}
 
-context:
-  core_build_number: 8
-  json_version: "3.12.0"
+build:
+  number: 8
+  string: ${{ "portable_" if mpds_variant == "portable" else "" }}${{ hash }}_${{ build_number }}
+  variant:
+    down_prioritize_variant: ${{ 1 if mpds_variant == "portable" else 0 }}
 
 outputs:
   - package:
@@ -18,6 +20,11 @@ outputs:
       submodules: false
 
     build:
+      number: 0
+      string: h${{ hash }}_${{ build_number }}
+      variant:
+        down_prioritize_variant: 0
+        ignore_keys: [mpds_variant]
       script: |
         set -eu
         ./configure \
@@ -38,6 +45,8 @@ outputs:
         - make
         - pkg-config
       host:
+        - zlib
+      run:
         - zlib
 
   - staging:
@@ -62,27 +71,25 @@ outputs:
         - ninja
         - pkg-config
       host:
-        - nlohmann_json ==${{ json_version }}
+        - nlohmann_json
+        - nlohmann_json-abi
         - msgpack-cxx >=7,<8
         - ${{ pin_subpackage('gpac', exact=True) }}
         - dlpack 1.0.*
-        - zlib
         - if: mpds_variant == "portable"
           then: robotodo-platform/label/dev::mpds-gst-devel
           else:
             - gstreamer
             - gst-plugins-base
             - gst-plugins-bad
-            - glib
+            - gst-plugins-good
+            - gst-plugins-ugly
+            - gst-libav
 
   - package:
       name: mpds-core
     inherit: mpds-core-build
     build:
-      number: ${{ core_build_number }}
-      string: ${{ "portable_" if mpds_variant == "portable" else "" }}${{ hash }}_${{ build_number }}
-      variant:
-        down_prioritize_variant: ${{ 1 if mpds_variant == "portable" else 0 }}
       files:
         - lib/libmpds_core.so*
         - share/licenses/mpds-core/**
@@ -107,23 +114,6 @@ outputs:
       host:
         - if: mpds_variant == "portable"
           then: robotodo-platform/label/dev::mpds-gst
-      run:
-        - if: mpds_variant != "portable"
-          then:
-            - gstreamer
-            - gst-plugins-base
-            - gst-plugins-bad
-            - gst-plugins-good
-            - gst-plugins-ugly
-            - gst-libav
-      run_constraints:
-        - nlohmann_json-abi ==${{ json_version }}
-    tests:
-      - script:
-          - python -c 'import ctypes, pathlib, sys; ctypes.CDLL(str(pathlib.Path(sys.prefix) / "lib/libmpds_core.so"))'
-        requirements:
-          run:
-            - python
 
   - package:
       name: mpds-core-devel
@@ -131,10 +121,6 @@ outputs:
       from: mpds-core-build
       run_exports: false
     build:
-      number: ${{ core_build_number }}
-      string: ${{ "portable_" if mpds_variant == "portable" else "" }}${{ hash }}_${{ build_number }}
-      variant:
-        down_prioritize_variant: ${{ 1 if mpds_variant == "portable" else 0 }}
       files:
         - include/mpds/**
         - lib/libmpds_core.a
@@ -143,16 +129,14 @@ outputs:
       run:
         - ${{ pin_subpackage('mpds-core', exact=True) }}
         - dlpack 1.0.*
-        - nlohmann_json ==${{ json_version }}
+        - nlohmann_json
     tests:
       - script:
-          - cmake -S tests -B build/tests -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PREFIX"
-          - cmake --build build/tests --parallel
-          - ctest --test-dir build/tests --output-on-failure
+          - cd tests
+          - cmake --workflow --preset test --fresh
         files:
           recipe:
             - tests/
-            - src/**/*.hpp
         requirements:
           build:
             - ${{ compiler('c') }}
@@ -164,4 +148,3 @@ outputs:
           run:
             - if: mpds_variant == "portable"
               then: robotodo-platform/label/dev::mpds-gst-devel
-              else: zlib
