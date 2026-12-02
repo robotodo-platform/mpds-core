@@ -19,13 +19,9 @@ for the build requirements.
 The Conda recipe builds MPDS core once and produces `mpds-core` (runtime)
 and `mpds-core-devel` (headers, static library, CMake metadata). The
 development output depends on the exact matching runtime build and the
-matching nlohmann/json headers from conda-forge. The portable
-variant bundles GStreamer shared libraries, plugins, plugin scanner and their
-native dependencies supplied by the SDK directly into `mpds-core`; consumers
-do **not** need to install `mpds-gst` separately. The runtime package has no
-additional native library dependencies apart from the platform's glibc constraint.
-It carries the resolved nlohmann/json ABI metapackage dependency.
-`mpds-gst-devel` is needed only while building and testing.
+matching nlohmann/json headers from conda-forge. The portable variant depends
+on the matching `mpds-gst` runtime. Conda installs both in the standard prefix
+layout. `mpds-gst-devel` supplies the build-time SDK.
 Optional GStreamer plugins requiring system OpenSSL are outside the v1a0
 baseline; see the known issues in `mpds-gst`.
 

@@ -4,7 +4,7 @@ recipe:
   version: ${{ mpds_version }}
 
 build:
-  number: 8
+  number: 10
   string: ${{ "portable_" if mpds_variant == "portable" else "" }}${{ hash }}_${{ build_number }}
   variant:
     down_prioritize_variant: ${{ 1 if mpds_variant == "portable" else 0 }}
@@ -93,14 +93,6 @@ outputs:
       files:
         - lib/libmpds_core.so*
         - share/licenses/mpds-core/**
-      always_include_files:
-        - if: mpds_variant == "portable"
-          then:
-            - lib/**/*.so*
-            - libexec/gstreamer-1.0/**
-            - bin/gst-*
-            - share/locale/**
-            - share/licenses/**
     requirements:
       ignore_run_exports:
         by_name:
@@ -114,6 +106,9 @@ outputs:
       host:
         - if: mpds_variant == "portable"
           then: robotodo-platform/label/dev::mpds-gst
+      run:
+        - if: mpds_variant == "portable"
+          then: ${{ pin_compatible('mpds-gst', exact=True) }}
 
   - package:
       name: mpds-core-devel
@@ -145,6 +140,3 @@ outputs:
             - cmake >=3.26
             - ninja
             - pkg-config
-          run:
-            - if: mpds_variant == "portable"
-              then: robotodo-platform/label/dev::mpds-gst-devel

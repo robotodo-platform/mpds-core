@@ -37,6 +37,11 @@ not contain anyone else's workspace.
 The core uses CMake's standard `BUILD_SHARED_LIBS` switch (static by default).
 The Conda recipe packages the shared variant for interactive C++ kernel loading.
 
+Both Conda variants install MPDS into the standard prefix layout. The
+portable variant declares the matching Cerbero `mpds-gst` runtime as a
+Conda dependency. Consumers link `mpds_core::mpds_core` through its CMake
+package configuration.
+
 `pixi run build` runs the packaged tests.
 
 ```sh
