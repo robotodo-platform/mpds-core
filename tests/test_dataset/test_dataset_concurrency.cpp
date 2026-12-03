@@ -18,21 +18,6 @@ using namespace mpds::test;
 
 namespace {
 
-void check_pixel(const Value& image, std::uint8_t expected) {
-    assert(std::holds_alternative<std::shared_ptr<const Image>>(image));
-    assert(std::abs(static_cast<int>(pixel(image)) - expected) <= 3);
-}
-
-template <class F> void rejects(F&& action) {
-    bool rejected = false;
-    try {
-        action();
-    } catch (const std::exception&) {
-        rejected = true;
-    }
-    assert(rejected);
-}
-
 // Block a real Dataset operation, not an artificial Dataset executor queue.
 class Pause {
   public:

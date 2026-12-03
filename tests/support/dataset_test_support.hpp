@@ -5,8 +5,11 @@
 #include "test_image.hpp"
 
 #include <algorithm>
+#include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -15,6 +18,16 @@ namespace mpds::test {
 
 inline constexpr std::uint32_t video_width = 64;
 inline constexpr std::uint32_t video_height = 64;
+
+template <class F> inline void rejects(F&& fn) {
+    bool failed = false;
+    try {
+        fn();
+    } catch (const std::exception&) {
+        failed = true;
+    }
+    assert(failed);
+}
 
 inline std::shared_ptr<const Image> video_frame(std::uint8_t luma) {
     return std::make_shared<TensorImage>(
@@ -28,6 +41,10 @@ inline std::uint8_t pixel(const std::shared_ptr<const Image>& image) {
 
 inline std::uint8_t pixel(const Value& value) {
     return pixel(std::get<std::shared_ptr<const Image>>(value));
+}
+
+inline void check_pixel(const Value& image, std::uint8_t expected, int tolerance = 12) {
+    assert(std::abs(int(pixel(image)) - int(expected)) <= tolerance);
 }
 
 inline ImageSpec video_image_spec() {

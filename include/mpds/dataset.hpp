@@ -57,9 +57,8 @@ enum class ReadMode { Exact, Previous };
 
 struct ColumnCreateOptions {
     std::optional<std::string> encoder;
-    // Backend-specific textual options. GStreamer reserves "pixel_format" for
-    // its encoder output format; other keys are plugin properties. WebCodecs
-    // currently recognizes "key_frame_interval".
+    // Backend-specific textual options. GStreamer forwards keys directly as
+    // element properties. WebCodecs currently recognizes "key_frame_interval".
     std::map<std::string, std::string> encoder_options;
     std::optional<Device> device;
     // Timestamp unit in seconds; MP4's integer track timescale is derived internally.

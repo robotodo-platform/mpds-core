@@ -8,20 +8,6 @@
 using namespace mpds;
 using namespace mpds::test;
 
-template <class F> void rejects(F fn) {
-    bool rejected = false;
-    try {
-        fn();
-    } catch (const std::exception&) {
-        rejected = true;
-    }
-    assert(rejected);
-}
-
-void check_pixel(const mpds::Value& image, std::uint8_t expected) {
-    assert(std::abs(int(pixel(image)) - int(expected)) <= 4);
-}
-
 void test_main(int, char**) {
     const auto schema = video_schema({"video", "rear"});
     auto options = video_create_options();

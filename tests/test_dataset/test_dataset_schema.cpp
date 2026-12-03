@@ -12,22 +12,6 @@
 using namespace mpds;
 using namespace mpds::test;
 
-namespace {
-template <class F> void rejects(F&& fn) {
-    bool rejected = false;
-    try {
-        fn();
-    } catch (const std::exception&) {
-        rejected = true;
-    }
-    assert(rejected);
-}
-
-void check_pixel(const mpds::Value& image, std::uint8_t expected) {
-    assert(std::abs(int(pixel(image)) - int(expected)) <= 3);
-}
-} // namespace
-
 void test_main(int, char**) {
     // Track identity comes from column names, not physical track positions.
     auto spec = video_schema({"second", "first"});

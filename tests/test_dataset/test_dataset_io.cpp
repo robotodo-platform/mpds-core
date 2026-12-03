@@ -13,20 +13,6 @@
 using namespace mpds;
 using namespace mpds::test;
 
-namespace {
-
-template <typename Function> void rejects(Function&& action) {
-    bool thrown = false;
-    try {
-        action();
-    } catch (const std::exception&) {
-        thrown = true;
-    }
-    assert(thrown);
-}
-
-} // namespace
-
 void test_main(int argc, char** argv) {
     assert(argc == 2);
 
@@ -39,6 +25,28 @@ void test_main(int argc, char** argv) {
     rejects([&] {
         Dataset::create(std::shared_ptr<utils::FileIO>{}, {.spec = video_schema({"video"})}).get();
     });
+
+    // Filesystem path round-trip via Dataset::create(path) / Dataset::open(path).
+    {
+        const auto dataset_path = output.parent_path() / "mpds-io-roundtrip.mpds.mp4";
+        std::filesystem::remove(dataset_path);
+        CreateOptions create;
+        create.spec.v2().columns.emplace("sample_object", ScalarSpec{DataType::Object});
+        create.column_options["sample_object"].time_base = Timestamp(1, 25);
+        const Object payload = Object::parse(R"({"source":"disk"})");
+        {
+            auto dataset = Dataset::create(dataset_path, std::move(create)).get();
+            dataset->write(Timestamp(3, 25), {{"sample_object", payload}}).get();
+            dataset->close().get();
+        }
+        {
+            auto dataset = Dataset::open(dataset_path).get();
+            assert(std::get<Object>(dataset->read(Timestamp(3, 25)).get().at("sample_object")) ==
+                   payload);
+            dataset->close().get();
+        }
+        std::filesystem::remove(dataset_path);
+    }
 
     // User-provided FileIO is used unchanged, with no MP4Container exposure.
     auto memory = std::make_shared<utils::MemoryFile>();

@@ -2632,7 +2632,7 @@ GStreamerPipeline encoder_pipeline(const VideoConfig& config,
         .strings = {{"format", format}},
         .integers = {{"width", static_cast<int>(config.width)},
                      {"height", static_cast<int>(config.height)}},
-        .framerate = options.framerate,
+        .framerate = options.framerate.value_or(std::pair{25, 1}),
     };
     GStreamerPipeline pipeline{
         .input_caps = std::move(raw),
@@ -2846,29 +2846,21 @@ std::unique_ptr<VideoEncoder> make_gstreamer_encoder_for_codec(
         });
 }
 
+std::pair<int, int> default_framerate(std::optional<utils::Fraction> time_base) {
+    const auto tb = time_base.value_or(utils::Fraction(1, 1'000'000));
+    const auto num = tb.denominator();
+    const auto den = tb.numerator();
+    if (num > 0 && den > 0 && num <= INT_MAX && den <= INT_MAX && num >= den && num <= 240 * den)
+        return {static_cast<int>(num), static_cast<int>(den)};
+    return {25, 1};
+}
+
 GStreamerEncoderOptions encoder_settings(const ColumnCreateOptions& options) {
-    GStreamerEncoderOptions settings{.properties = options.encoder_options,
-                                     .device = options.device};
-    if (auto found = settings.properties.find("pixel_format");
-        found != settings.properties.end()) {
-        settings.pixel_format = std::move(found->second);
-        settings.properties.erase(found);
-    }
-    if (auto found = settings.properties.find("framerate");
-        found != settings.properties.end()) {
-        initialize();
-        GValue value = G_VALUE_INIT;
-        g_value_init(&value, GST_TYPE_FRACTION);
-        const bool parsed = gst_value_deserialize(&value, found->second.c_str());
-        const auto num = parsed ? gst_value_get_fraction_numerator(&value) : -1;
-        const auto den = parsed ? gst_value_get_fraction_denominator(&value) : 0;
-        g_value_unset(&value);
-        if (!parsed || num < 0 || den <= 0)
-            throw std::invalid_argument("invalid GStreamer encoder framerate");
-        settings.framerate = std::pair{num, den};
-        settings.properties.erase(found);
-    }
-    return settings;
+    return {
+        .properties = options.encoder_options,
+        .device = options.device,
+        .framerate = default_framerate(options.time_base),
+    };
 }
 } // namespace
 
