@@ -232,7 +232,6 @@ void test_main(int, char**) {
             R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"oops"}}})",
             R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"image","shape":[3,0,3]}}})",
             R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"image","shape":[4,5,3],"format":"unknown"}}})",
-            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"image","pixel_format":"rgb24"}}})",
             R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"tensor","shape":[3],"dtype":"object"}}})",
             R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"array","shape":[3],"dtype":"float32"}}})",
             R"({"version":"2.0.0","index":{"type":"fraction"},"columns":[]})",

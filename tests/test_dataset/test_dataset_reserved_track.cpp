@@ -9,8 +9,12 @@ using namespace mpds;
 using namespace mpds::test;
 
 void test_main(int, char**) {
-    const auto schema = video_schema({"video", "rear"});
-    auto options = video_create_options();
+    auto schema = video_schema({"video", "rear"});
+    // This column explicitly tests rejection of a mismatched image shape.
+    schema.v2().columns.at("rear") =
+        ImageSpec{.shape = std::vector<std::size_t>{video_height, video_width},
+                  .format = ImageFormat::L};
+    CreateOptions options;
     auto file = std::make_shared<utils::MemoryFile>();
     options.spec = schema;
     auto writer = create_dataset(file, std::move(options));

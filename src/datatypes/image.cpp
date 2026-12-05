@@ -25,8 +25,6 @@ ImageSpec ImageSpec::parse(const nlohmann::ordered_json& value) {
     ImageSpec spec;
     if (value.contains("user_data"))
         spec.user_data = value.at("user_data");
-    if (value.contains("pixel_format"))
-        throw std::invalid_argument("invalid MPDS image field: pixel_format");
     if (value.contains("shape"))
         spec.shape = parse_shape(value.at("shape"));
     if (value.contains("format")) {

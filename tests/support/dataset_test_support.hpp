@@ -44,12 +44,16 @@ inline std::uint8_t pixel(const Value& value) {
 }
 
 inline void check_pixel(const Value& image, std::uint8_t expected, int tolerance = 12) {
+    const auto& decoded = std::get<std::shared_ptr<const Image>>(image);
+    assert(decoded->width() == video_width && decoded->height() == video_height);
     assert(std::abs(int(pixel(image)) - int(expected)) <= tolerance);
 }
 
 inline ImageSpec video_image_spec() {
-    return ImageSpec{.shape = std::vector<std::size_t>{video_height, video_width},
-                     .format = ImageFormat::L};
+    // TODO: Remove the explicit format once implicit GRAY8-to-RGB decoding
+    // preserves pixel values across backends (currently fails on Orin).
+    // See todos/devnotes/todos/persist-image-format.md.
+    return ImageSpec{.format = ImageFormat::L};
 }
 
 inline DatasetSpec video_schema(std::initializer_list<std::string> columns) {
@@ -57,10 +61,6 @@ inline DatasetSpec video_schema(std::initializer_list<std::string> columns) {
     for (const auto& name : columns)
         spec.v2().columns.emplace(name, video_image_spec());
     return spec;
-}
-
-inline CreateOptions video_create_options() {
-    return {};
 }
 
 inline std::unique_ptr<Dataset> create_dataset(std::shared_ptr<utils::FileIO> file,

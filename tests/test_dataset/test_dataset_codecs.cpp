@@ -27,7 +27,6 @@ void run_json_roundtrip() {
     CreateOptions create;
     create.spec.v2().columns.emplace("sample_object", ScalarSpec{DataType::Object});
     create.column_options["sample_object"].encoder = "json";
-    create.column_options["sample_object"].time_base = Timestamp(1, 10);
 
     const std::vector<std::pair<Timestamp, Object>> expected{
         {Timestamp(0, 10), Object::parse(R"({"step":0,"label":"start"})")},
@@ -54,10 +53,8 @@ void run_json_roundtrip() {
 void run_arraycodec_roundtrip() {
     auto file = std::make_shared<utils::MemoryFile>();
     CreateOptions create;
-    create.spec.v2().columns.emplace(
-        "sample_tensor", TensorSpec{.shape = std::vector<std::size_t>{4}, .dtype = DataType::UInt8});
+    create.spec.v2().columns.emplace("sample_tensor", TensorSpec{});
     create.column_options["sample_tensor"].encoder = "arraycodec";
-    create.column_options["sample_tensor"].time_base = Timestamp(1, 100);
 
     const std::vector<std::pair<Timestamp, Bytes>> expected{
         {Timestamp(0, 100), {1, 2, 3, 4}},
@@ -93,10 +90,9 @@ void run_image_format_roundtrip(const FormatCase& format) {
     auto file = std::make_shared<utils::MemoryFile>();
     CreateOptions create;
     create.spec = video_schema({"sample_image", "sample_idle"});
-    create.device = Device{DeviceType::CPU};
+    create.device = DeviceSpec{DeviceType::CPU};
     create.column_options["sample_image"].encoder = selector;
     create.column_options["sample_image"].encoder_options = format.encoder_options;
-    create.column_options["sample_image"].time_base = Timestamp(1, 25);
     create.column_options["sample_idle"].encoder = selector;
     create.column_options["sample_idle"].encoder_options = format.encoder_options;
 
@@ -113,7 +109,7 @@ void run_image_format_roundtrip(const FormatCase& format) {
     }
 
     OpenOptions open;
-    open.device = Device{DeviceType::CPU};
+    open.device = DeviceSpec{DeviceType::CPU};
     open.column_options["sample_image"].decoder = selector;
     auto reader = open_dataset(file, std::move(open));
     assert(reader->count() ==
@@ -131,7 +127,10 @@ void run_image_format_roundtrip(const FormatCase& format) {
 const std::vector<FormatCase>& image_formats() {
     static const std::vector<FormatCase> cases{
         {"h264"},
-        {"h265"},
+        // TODO: Re-enable after mpds-gst upgrades x265 and validates portable
+        // AArch64 CPU dispatch. x265 3.6 currently emits an SVE instruction
+        // that causes SIGILL on Orin (Cortex-A78AE). Related upstream CPU
+        // dispatch issue: https://github.com/Multicorewareinc/x265/issues/735
         {"av1"},
         {"jpeg"},
     };

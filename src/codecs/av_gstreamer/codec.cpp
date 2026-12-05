@@ -130,7 +130,6 @@ extern "C" {
 #include <cstring>
 #include <deque>
 #include <exception>
-#include <filesystem>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -146,9 +145,6 @@ extern "C" {
 #include <unordered_set>
 #include <utility>
 #include <variant>
-#if defined(__linux__) || defined(__APPLE__)
-#include <dlfcn.h>
-#endif
 
 namespace mpds::codecs::detail {
 std::shared_ptr<const Tensor> GStreamerImage::tensor() const {
@@ -281,31 +277,7 @@ std::string encoded_media_type(std::string_view codec) {
 
 void initialize() {
     static std::once_flag once;
-    std::call_once(once, [] {
-#if defined(__linux__) || defined(__APPLE__)
-        // The portable distribution keeps its original Cerbero layout beside
-        // libmpds_core. Do not require Python (or an activated build prefix) to
-        // locate the plugins or the matching plugin scanner.
-        Dl_info module{};
-        if (dladdr(reinterpret_cast<const void*>(&initialize), &module) && module.dli_fname) {
-            const auto lib = std::filesystem::path(module.dli_fname).parent_path();
-            const auto plugins = lib / "gstreamer-1.0";
-            if (std::filesystem::is_directory(plugins)) {
-                std::string search = plugins.string();
-                if (const char* previous = g_getenv("GST_PLUGIN_PATH_1_0")) {
-                    search.push_back(G_SEARCHPATH_SEPARATOR);
-                    search += previous;
-                }
-                g_setenv("GST_PLUGIN_PATH_1_0", search.c_str(), TRUE);
-                const auto scanner = lib.parent_path() / "libexec/gstreamer-1.0/gst-plugin-scanner";
-                if (std::filesystem::is_regular_file(scanner) &&
-                    !g_getenv("GST_PLUGIN_SCANNER_1_0"))
-                    g_setenv("GST_PLUGIN_SCANNER_1_0", scanner.c_str(), FALSE);
-            }
-        }
-#endif
-        gst_init(nullptr, nullptr);
-    });
+    std::call_once(once, [] { gst_init(nullptr, nullptr); });
 }
 
 bool link_elements(GstElement* source, GstElement* sink) {
@@ -553,10 +525,10 @@ GstBuffer* wrap_image(const mpds::Image& image, [[maybe_unused]] CudaInput* cuda
                 CUDA_SUCCESS ||
             cuPointerGetAttribute(&pointer_device, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, address) !=
                 CUDA_SUCCESS ||
-            pointer_device != pixels.device().index)
+            pointer_device != pixels.device().id)
             throw std::invalid_argument("CUDA Image pointer does not belong to its device");
 
-        if (!cuda_input || cuda_input->device != pixels.device().index)
+        if (!cuda_input || cuda_input->device != pixels.device().id)
             throw std::invalid_argument("CUDA Image device does not match the encoder input");
         auto* context = cuda_input->context;
         auto* stream = cuda_input->stream;
@@ -1241,7 +1213,7 @@ void submit(Input input) {
     if constexpr (Encoding) {
         if (auto* tensor = dynamic_cast<const TensorImage*>(image);
             tensor && tensor->buffer().device().type == DeviceType::CUDA) {
-            const int device = tensor->buffer().device().index;
+            const int device = tensor->buffer().device().id;
             if (!cuda_input_)
                 cuda_input_ = std::make_unique<CudaInput>(device);
             else if (cuda_input_->device != device)
@@ -2398,18 +2370,18 @@ template <typename Options> void validate_cuda_context(const Options& options) {
 #ifdef MPDS_HAS_GSTREAMER_CUDA
     if (options.device && options.cuda_context &&
         (options.device->type != DeviceType::CUDA ||
-         options.device->index < 0 ||
-         static_cast<unsigned>(options.device->index) != options.cuda_context->device_id))
+         options.device->id < 0 ||
+         static_cast<unsigned>(options.device->id) != options.cuda_context->device_id))
         throw std::invalid_argument("selected device conflicts with shared CUDA context");
 #else
     (void)options;
 #endif
 }
 
-std::string select_device_plugin(std::string plugin, std::optional<Device> device) {
+std::string select_device_plugin(std::string plugin, std::optional<DeviceSpec> device) {
     if (!device)
         return plugin;
-    if (device->index < 0)
+    if (device->id < 0)
         throw std::invalid_argument("device index must be nonnegative");
     const auto backend = nvidia_backend(plugin);
     if (device->type == DeviceType::CPU) {
@@ -2418,7 +2390,7 @@ std::string select_device_plugin(std::string plugin, std::optional<Device> devic
         const auto* klass =
             factory ? gst_element_factory_get_metadata(factory.get(), GST_ELEMENT_METADATA_KLASS)
                     : nullptr;
-        if (device->index != 0 || backend != NvidiaBackend::None ||
+        if (device->id != 0 || backend != NvidiaBackend::None ||
             (klass && std::strstr(klass, GST_ELEMENT_FACTORY_KLASS_HARDWARE)))
             throw std::invalid_argument("CPU device requires a software codec");
         return plugin;
@@ -2449,12 +2421,12 @@ std::string select_device_plugin(std::string plugin, std::optional<Device> devic
     };
     for (const auto& factory : factories) {
         const auto selected = std::string(factory.device_prefix) +
-                              std::to_string(device->index) + std::string(factory.suffix);
+                              std::to_string(device->id) + std::string(factory.suffix);
         if (plugin == selected)
             return plugin;
         if (plugin != factory.factory)
             continue;
-        if (device->index == 0)
+        if (device->id == 0)
             return plugin;
         if (!plugin_available(selected))
             throw std::invalid_argument("GStreamer CUDA device factory unavailable: " +
@@ -2464,12 +2436,12 @@ std::string select_device_plugin(std::string plugin, std::optional<Device> devic
     throw std::invalid_argument("selected GStreamer codec cannot target the requested CUDA device");
 }
 
-std::string select_factory(std::string_view media, bool encoding, std::optional<Device> device,
+std::string select_factory(std::string_view media, bool encoding, std::optional<DeviceSpec> device,
                            const VideoConfig& config) {
     initialize();
     if (config.width > INT_MAX || config.height > INT_MAX)
         throw std::invalid_argument("GStreamer frame dimensions exceed caps limits");
-    if (device && (device->index < 0 || (device->type == DeviceType::CPU && device->index != 0)))
+    if (device && (device->id < 0 || (device->type == DeviceType::CPU && device->id != 0)))
         throw std::invalid_argument("invalid GStreamer device index");
     if (device && device->type != DeviceType::CPU && device->type != DeviceType::CUDA)
         throw std::invalid_argument("GStreamer codec does not support this device type");
@@ -2608,7 +2580,7 @@ std::shared_ptr<GStreamerCudaContext> selected_cuda_context(const Options& optio
 #ifdef MPDS_HAS_GSTREAMER_CUDA
     if (!options.cuda_context && options.device && options.device->type == DeviceType::CUDA &&
         nvidia_backend(plugin) == NvidiaBackend::NvCodec)
-        return default_cuda_context(options.device->index);
+        return default_cuda_context(options.device->id);
 #else
     (void)plugin;
 #endif
@@ -2655,7 +2627,7 @@ GStreamerPipeline encoder_pipeline(const VideoConfig& config,
             pipeline.elements.push_back(GStreamerElement{.factory = "videoconvert"});
         std::map<std::string, std::string> cuda_properties;
         if (options.device && options.device->type == DeviceType::CUDA)
-            cuda_properties.emplace("cuda-device-id", std::to_string(options.device->index));
+            cuda_properties.emplace("cuda-device-id", std::to_string(options.device->id));
         pipeline.elements.push_back(
             GStreamerElement{.factory = "cudaupload", .properties = cuda_properties});
         converted.memory_feature = "memory:CUDAMemory";

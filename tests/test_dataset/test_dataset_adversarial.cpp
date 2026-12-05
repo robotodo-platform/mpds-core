@@ -86,7 +86,7 @@ void test_main(int, char**) {
     auto file = std::make_shared<utils::MemoryFile>();
     ExpectedFrames a, b;
     {
-        auto options = video_create_options();
+        CreateOptions options;
         options.spec = video_schema({"a", "b"});
         options.column_options["a"].time_base = Fraction(1001, 30000);
 

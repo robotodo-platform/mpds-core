@@ -30,7 +30,7 @@ std::shared_ptr<GStreamerCudaContext> make_gstreamer_cuda_context(unsigned int d
 struct GStreamerEncoderOptions {
     // Values use GStreamer's serialized GValue syntax for the selected plugin.
     std::map<std::string, std::string> properties;
-    std::optional<Device> device;
+    std::optional<DeviceSpec> device;
     std::shared_ptr<GStreamerCudaContext> cuda_context;
     // Optional encoder-side raw format, independently of the image input format.
     // When absent, GStreamer negotiates the encoder input format.
@@ -42,7 +42,7 @@ struct GStreamerEncoderOptions {
 struct GStreamerDecoderOptions {
     // Values use GStreamer's serialized GValue syntax for the selected plugin.
     std::map<std::string, std::string> properties;
-    std::optional<Device> device;
+    std::optional<DeviceSpec> device;
     std::shared_ptr<GStreamerCudaContext> cuda_context;
 };
 

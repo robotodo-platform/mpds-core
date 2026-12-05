@@ -193,8 +193,7 @@ void test_main(int, char**) {
     auto dataset_memory = std::make_shared<mpds::utils::MemoryFile>();
     constexpr std::size_t dataset_frames = 40;
     {
-        auto options = mpds::test::video_create_options();
-        options.column_options["video"].time_base = mpds::Timestamp(1, 25);
+        mpds::CreateOptions options;
         options.spec = mpds::test::video_schema({"video"});
         auto writer = mpds::test::create_dataset(dataset_memory, std::move(options));
         for (std::size_t i = 0; i < dataset_frames; ++i)

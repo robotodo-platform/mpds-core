@@ -32,7 +32,6 @@ void test_main(int argc, char** argv) {
         std::filesystem::remove(dataset_path);
         CreateOptions create;
         create.spec.v2().columns.emplace("sample_object", ScalarSpec{DataType::Object});
-        create.column_options["sample_object"].time_base = Timestamp(1, 25);
         const Object payload = Object::parse(R"({"source":"disk"})");
         {
             auto dataset = Dataset::create(dataset_path, std::move(create)).get();
@@ -53,8 +52,7 @@ void test_main(int argc, char** argv) {
     const Timestamp stamp(3, 25);
 
     {
-        auto options = video_create_options();
-        options.column_options["video"].time_base = Timestamp(1, 25);
+        CreateOptions options;
         options.spec = video_schema({"video"});
         auto dataset = create_dataset(memory, std::move(options));
         dataset->write(stamp, {{"video", video_frame(42)}}).get();

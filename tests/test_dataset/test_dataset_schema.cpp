@@ -15,9 +15,8 @@ using namespace mpds::test;
 void test_main(int, char**) {
     // Track identity comes from column names, not physical track positions.
     auto spec = video_schema({"second", "first"});
-    spec.v2().index = IndexSpec{IndexType::Fraction};
     auto file = std::make_shared<utils::MemoryFile>();
-    auto options = video_create_options();
+    CreateOptions options;
     {
         options.spec = spec;
         auto writer = create_dataset(file, options);
@@ -84,7 +83,8 @@ void test_main(int, char**) {
              {"shape_only", ImageSpec{.shape = std::vector<std::size_t>{64, 64, 3}}},
              {"spatial_only", ImageSpec{.shape = std::vector<std::size_t>{64, 64}}},
              {"format_only", ImageSpec{.format = ImageFormat::L}},
-             {"both", video_image_spec()},
+             {"both", ImageSpec{.shape = std::vector<std::size_t>{64, 64},
+                                .format = ImageFormat::L}},
          }) {
         const auto rgb = name == "shape_only";
         auto make_image = [rgb](std::uint8_t value) -> std::shared_ptr<const Image> {
@@ -128,7 +128,7 @@ void test_main(int, char**) {
     }
     {
         auto file = std::make_shared<utils::MemoryFile>();
-        auto options = video_create_options();
+        CreateOptions options;
         options.column_options["a"].time_base = Timestamp(1, 30000);
         options.spec = video_schema({"a"});
         auto writer = create_dataset(file, std::move(options));
@@ -197,7 +197,7 @@ void test_main(int, char**) {
             .get();
     });
     rejects([&] {
-        auto invalid = video_create_options();
+        CreateOptions invalid;
         invalid.column_options["missing"].time_base = Timestamp(1, 1000);
         invalid.spec = video_schema({"a"});
         Dataset::create(std::make_shared<utils::MemoryFile>(), std::move(invalid)).get();

@@ -16,15 +16,11 @@ void test_main(int, char**) {
     auto file = std::make_shared<utils::MemoryFile>();
     DatasetSpec spec;
     spec.v2().columns.emplace("sample_image", video_image_spec());
-    spec.v2().columns.emplace("sample_tensor", TensorSpec{.shape = std::vector<std::size_t>{3},
-                                                          .dtype = DataType::UInt8});
+    spec.v2().columns.emplace("sample_tensor", TensorSpec{});
     spec.v2().columns.emplace("sample_object", ScalarSpec{DataType::Object});
 
     CreateOptions options;
     options.spec = spec;
-    options.column_options["sample_image"].time_base = Timestamp(1, 25);
-    options.column_options["sample_tensor"].time_base = Timestamp(1, 25);
-    options.column_options["sample_object"].time_base = Timestamp(1, 25);
 
     auto make_tensor = [](std::uint8_t a, std::uint8_t b, std::uint8_t c) {
         return Tensor::from_buffer(Buffer::from_vector({a, b, c}), {kDLUInt, 8, 1}, {3});
@@ -156,21 +152,21 @@ void test_main(int, char**) {
         r->close().get();
     }
 
-    // Per-column Device overrides the dataset-wide Device default.
+    // Per-column DeviceSpec overrides the dataset-wide DeviceSpec default.
     {
         auto storage = std::make_shared<utils::MemoryFile>();
         CreateOptions create;
         create.spec = video_schema({"sample_image"});
-        create.device = Device{DeviceType::CUDA};
+        create.device = DeviceSpec{DeviceType::CUDA};
         create.column_options["sample_image"].encoder = "h264";
-        create.column_options["sample_image"].device = Device{DeviceType::CPU};
+        create.column_options["sample_image"].device = DeviceSpec{DeviceType::CPU};
         auto w = create_dataset(storage, std::move(create));
         w->write(Timestamp(0, 25), {{"sample_image", video_frame(84)}}).get();
         w->close().get();
 
         OpenOptions open;
-        open.device = Device{DeviceType::CUDA};
-        open.column_options["sample_image"].device = Device{DeviceType::CPU};
+        open.device = DeviceSpec{DeviceType::CUDA};
+        open.column_options["sample_image"].device = DeviceSpec{DeviceType::CPU};
         auto r = open_dataset(storage, std::move(open));
         check_pixel(r->read(Timestamp(0, 25)).get().at("sample_image"), 84, 4);
         r->close().get();

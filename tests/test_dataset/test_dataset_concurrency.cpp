@@ -123,8 +123,10 @@ void test_main(int, char**) {
 
     CreateOptions create;
     create.spec = video_schema({"front", "rear"});
-    create.column_options["front"].time_base = Timestamp(1, 25);
-    create.column_options["rear"].time_base = Timestamp(1, 25);
+    // The invalid-image gate below deliberately exercises shape validation.
+    create.spec.v2().columns.at("front") =
+        ImageSpec{.shape = std::vector<std::size_t>{video_height, video_width},
+                  .format = ImageFormat::L};
     auto writer = Dataset::create(file, std::move(create)).get();
 
     // Cancel an actual waiter while a previous write owns the FIFO row gate.

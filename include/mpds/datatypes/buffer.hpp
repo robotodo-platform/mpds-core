@@ -30,7 +30,7 @@ class Buffer {
     static Buffer from_vector(std::vector<std::uint8_t> bytes);
     static Buffer copy(std::span<const std::uint8_t> bytes);
     static Buffer wrap(std::shared_ptr<const void> owner, const void* address, std::size_t length,
-                       Device device = {}, std::optional<CudaStream> stream = {});
+                       DeviceSpec device = {}, std::optional<CudaStream> stream = {});
 
     Buffer slice(std::size_t start, std::size_t length) const;
     std::span<const std::uint8_t> bytes() const;
@@ -46,7 +46,7 @@ class Buffer {
         return size_;
     }
 
-    Device device() const noexcept {
+    DeviceSpec device() const noexcept {
         return device_;
     }
 
@@ -64,11 +64,11 @@ class Buffer {
 
   private:
     Buffer(std::shared_ptr<const void> owner, const void* address, std::size_t length,
-           Device device, std::optional<CudaStream> stream = {});
+           DeviceSpec device, std::optional<CudaStream> stream = {});
     std::shared_ptr<const void> owner_;
     const void* address_ = nullptr;
     std::size_t size_ = 0;
-    Device device_{};
+    DeviceSpec device_{};
     std::optional<CudaStream> stream_;
 };
 

@@ -60,7 +60,7 @@ struct ColumnCreateOptions {
     // Backend-specific textual options. GStreamer forwards keys directly as
     // element properties. WebCodecs currently recognizes "key_frame_interval".
     std::map<std::string, std::string> encoder_options;
-    std::optional<Device> device;
+    std::optional<DeviceSpec> device;
     // Timestamp unit in seconds; MP4's integer track timescale is derived internally.
     std::optional<utils::Fraction> time_base;
 };
@@ -70,21 +70,21 @@ struct CreateOptions {
     std::map<std::string, ColumnCreateOptions> column_options;
     std::shared_ptr<const DatasetCodecRegistry> codec_registry;
     // Default data placement device; per-column device wins.
-    std::optional<Device> device;
+    std::optional<DeviceSpec> device;
 };
 
 struct ColumnOpenOptions {
     std::optional<std::string> decoder;
     // Backend-specific textual decoder options; WebCodecs currently accepts none.
     std::map<std::string, std::string> decoder_options;
-    std::optional<Device> device;
+    std::optional<DeviceSpec> device;
 };
 
 struct OpenOptions {
     std::map<std::string, ColumnOpenOptions> column_options;
     std::shared_ptr<const DatasetCodecRegistry> codec_registry;
     // Default device for decoded data placement; per-column device wins.
-    std::optional<Device> device;
+    std::optional<DeviceSpec> device;
 };
 
 class Dataset {
@@ -155,7 +155,7 @@ class Dataset {
 
   private:
     void initialize(DatasetSpec spec, const std::map<std::string, ColumnCreateOptions>& options,
-                    std::optional<Device> device, const DatasetCodecRegistry& registry);
+                    std::optional<DeviceSpec> device, const DatasetCodecRegistry& registry);
     void open_column(const std::string& name, const DataSpec& dtype, std::size_t track,
                      const OpenOptions& options,
                      std::shared_ptr<const DatasetCodecRegistry> registry,

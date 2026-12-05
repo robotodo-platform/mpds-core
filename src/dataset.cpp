@@ -544,7 +544,7 @@ utils::Task<std::vector<Row>> Dataset::read_batch(std::vector<Timestamp> timesta
 
 void Dataset::initialize(DatasetSpec spec,
                          const std::map<std::string, ColumnCreateOptions>& options,
-                         std::optional<Device> device, const DatasetCodecRegistry& registry) {
+                         std::optional<DeviceSpec> device, const DatasetCodecRegistry& registry) {
     if (this->closed_ || this->writer_failed_ ||
         this->storage_->mode() != container::MP4Container::Mode::Write)
         throw std::logic_error("dataset is not writable");

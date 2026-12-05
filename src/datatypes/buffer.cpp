@@ -6,17 +6,17 @@
 
 namespace mpds {
 Buffer::Buffer(std::shared_ptr<const void> owner, const void* address, std::size_t length,
-               Device device, std::optional<CudaStream> stream)
+               DeviceSpec device, std::optional<CudaStream> stream)
     : owner_(std::move(owner)), address_(address), size_(length), device_(device),
       stream_(std::move(stream)) {
     if (device.type == DeviceType::Auto)
         throw std::invalid_argument("Buffer allocation requires a concrete device");
-    if (device.index < 0 || (length && (!owner_ || !address_)))
+    if (device.id < 0 || (length && (!owner_ || !address_)))
         throw std::invalid_argument("nonempty Buffer requires an owner and address");
 }
 
 Buffer Buffer::wrap(std::shared_ptr<const void> owner, const void* address, std::size_t length,
-                    Device device, std::optional<CudaStream> stream) {
+                    DeviceSpec device, std::optional<CudaStream> stream) {
     return Buffer(std::move(owner), address, length, device, std::move(stream));
 }
 

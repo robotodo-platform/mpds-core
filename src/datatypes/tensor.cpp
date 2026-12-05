@@ -260,7 +260,7 @@ DLPackTensor::DLPackTensor(Buffer buffer, DLDataType dtype, std::vector<std::int
     handle.flags = DLPACK_FLAG_BITMASK_READ_ONLY;
     handle.dl_tensor = {const_cast<void*>(owned->buffer.opaque_address()),
                         {owned->buffer.device().type == DeviceType::CUDA ? kDLCUDA : kDLCPU,
-                         owned->buffer.device().index},
+                         owned->buffer.device().id},
                         static_cast<std::int32_t>(owned->shape.size()),
                         dtype,
                         owned->shape.data(),
