@@ -31,16 +31,16 @@ void test_main(int argc, char** argv) {
         const auto dataset_path = output.parent_path() / "mpds-io-roundtrip.mpds.mp4";
         std::filesystem::remove(dataset_path);
         CreateOptions create;
-        create.spec.v2().columns.emplace("sample_object", ScalarSpec{DataType::Object});
+        create.spec.columns.emplace("sample_object", ScalarSpec{DataType::Object});
         const Object payload = Object::parse(R"({"source":"disk"})");
         {
             auto dataset = Dataset::create(dataset_path, std::move(create)).get();
-            dataset->write(Timestamp(3, 25), {{"sample_object", payload}}).get();
+            dataset->write_sample({{3, 25}, "sample_object", payload}).get();
             dataset->close().get();
         }
         {
             auto dataset = Dataset::open(dataset_path).get();
-            assert(std::get<Object>(dataset->read(Timestamp(3, 25)).get().at("sample_object")) ==
+            assert(std::get<Object>(read_at(*dataset, Timestamp(3, 25)).at("sample_object")) ==
                    payload);
             dataset->close().get();
         }
@@ -55,15 +55,15 @@ void test_main(int argc, char** argv) {
         CreateOptions options;
         options.spec = video_schema({"video"});
         auto dataset = create_dataset(memory, std::move(options));
-        dataset->write(stamp, {{"video", video_frame(42)}}).get();
+        dataset->write_sample({stamp, "video", video_frame(42)}).get();
         dataset->close().get();
     }
 
     {
         auto dataset = open_dataset(memory);
-        assert(dataset->spec().v2().columns.size() == 1);
-        assert(std::abs(int(pixel(dataset->read(stamp).get().at("video"))) - 42) <= 3);
-        assert(dataset->read(Timestamp(4, 25)).get().empty());
+        assert(dataset->spec().columns.size() == 1);
+        assert(std::abs(int(pixel(read_at(*dataset, stamp).at("video"))) - 42) <= 3);
+        assert(read_at(*dataset, Timestamp(4, 25)).empty());
         dataset->close().get();
     }
 

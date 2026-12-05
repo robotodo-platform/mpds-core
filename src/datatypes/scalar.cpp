@@ -39,8 +39,6 @@ ScalarSpec ScalarSpec::parse(const nlohmann::ordered_json& value) {
     if (!value.is_object() || !value.contains("type") || !value.at("type").is_string())
         throw std::invalid_argument("invalid MPDS scalar specification");
     ScalarSpec spec{parse_data_type(value.at("type").get<std::string>())};
-    if (value.contains("user_data"))
-        spec.user_data = value.at("user_data");
     spec.validate();
     return spec;
 }
@@ -49,8 +47,6 @@ nlohmann::ordered_json ScalarSpec::serialize() const {
     validate();
     auto result = nlohmann::ordered_json::object();
     result["type"] = std::string(data_type_name(type));
-    if (user_data)
-        result["user_data"] = *user_data;
     return result;
 }
 

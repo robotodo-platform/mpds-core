@@ -44,7 +44,6 @@ struct ScalarSpec {
     explicit ScalarSpec(DataType dtype) : type(dtype) {}
 
     DataType type;
-    std::optional<Object> user_data;
 
     static ScalarSpec parse(const nlohmann::ordered_json&);
     nlohmann::ordered_json serialize() const;

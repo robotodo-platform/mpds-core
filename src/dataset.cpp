@@ -10,7 +10,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <exception>
-#include <numeric>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -22,9 +21,9 @@ using utils::Fraction;
 namespace {
 
 void require_supported_index(const DatasetSpec& spec) {
-    if (spec.version.major == 2 && spec.v2().index.type != IndexType::Fraction)
+    if (spec.index.type != IndexType::Fraction)
         throw UnsupportedError("MPDS Dataset index type is not implemented: " +
-                               spec.v2().index.serialize().at("type").get<std::string>());
+                               spec.index.serialize().at("type").get<std::string>());
 }
 
 void validate_value(const DataSpec& spec, const Value& value) {
@@ -93,61 +92,9 @@ void Dataset::abandon_close() {
         this->state_changed_->signal();
 }
 
-utils::Task<void> Dataset::acquire_write() {
-    std::uint64_t ticket;
-    {
-        std::lock_guard lock(this->state_mutex_);
-        ticket = this->next_write_ticket_++;
-        this->write_waiters_.push_back(ticket);
-    }
-    utils::ScopeExit queued([this, ticket] { this->cancel_write(ticket); });
-
-    for (;;) {
-        const auto observed = this->state_changed_->version();
-        {
-            std::lock_guard lock(this->state_mutex_);
-            if (!this->write_active_ && !this->write_waiters_.empty() &&
-                this->write_waiters_.front() == ticket) {
-                this->write_waiters_.pop_front();
-                this->write_active_ = true;
-                queued.dismiss();
-                co_return;
-            }
-        }
-        co_await this->state_changed_->wait(observed);
-    }
-}
-
-void Dataset::cancel_write(std::uint64_t ticket) {
-    bool wake = false;
-    {
-        std::lock_guard lock(this->state_mutex_);
-        const auto found =
-            std::find(this->write_waiters_.begin(), this->write_waiters_.end(), ticket);
-        if (found != this->write_waiters_.end()) {
-            wake = found == this->write_waiters_.begin();
-            this->write_waiters_.erase(found);
-        }
-    }
-    if (wake)
-        this->state_changed_->signal();
-}
-
-void Dataset::release_write() {
-    {
-        std::lock_guard lock(this->state_mutex_);
-        if (!this->write_active_)
-            std::terminate();
-        this->write_active_ = false;
-    }
-    this->state_changed_->signal();
-}
-
 void Dataset::set_schema(DatasetSpec spec) {
     spec.validate();
-    this->columns_ = std::holds_alternative<DatasetSpecV1>(spec.data)
-                         ? std::get<DatasetSpecV1>(spec.data).to_v2().columns
-                         : spec.v2().columns;
+    this->columns_ = spec.columns;
     this->spec_ = std::move(spec);
 }
 
@@ -180,6 +127,18 @@ const DatasetSpec& Dataset::spec() const noexcept {
     return this->spec_;
 }
 
+std::optional<Object> Dataset::userdata() const {
+    std::lock_guard lock(this->state_mutex_);
+    return this->userdata_;
+}
+
+void Dataset::set_userdata(std::optional<Object> value) {
+    std::lock_guard lock(this->state_mutex_);
+    if (this->closing_ || this->closed_ || this->storage_->mode() != container::MP4Container::Mode::Write)
+        throw std::logic_error("Dataset userdata is not writable");
+    this->userdata_ = std::move(value);
+}
+
 void Dataset::_open_v1(const DatasetSpecV1& spec, const OpenOptions& options,
                        std::shared_ptr<const DatasetCodecRegistry> registry) {
     const auto bindings = spec.resolve_legacy_column_options();
@@ -204,7 +163,7 @@ void Dataset::_open_v1(const DatasetSpecV1& spec, const OpenOptions& options,
     }
 }
 
-void Dataset::_open_v2(const DatasetSpecV2& spec, const OpenOptions& options,
+void Dataset::_open_v2(const DatasetSpec& spec, const OpenOptions& options,
                        std::shared_ptr<const DatasetCodecRegistry> registry) {
     for (const auto& [name, setting] : options.column_options)
         if (!spec.columns.contains(name))
@@ -230,13 +189,11 @@ utils::Task<std::unique_ptr<Dataset>> Dataset::create(std::shared_ptr<utils::Fil
     if (!file)
         throw std::invalid_argument("Dataset requires a non-null FileIO");
     options.spec.validate();
-    if (options.spec.version.major != 2)
-        throw UnsupportedError("V1 dataset schemas are import-only");
     require_supported_index(options.spec);
     // Validate every option before creating an MP4 track.
     for (const auto& [name, setting] : options.column_options) {
-        const auto entry = options.spec.v2().columns.find(name);
-        if (entry == options.spec.v2().columns.end())
+        const auto entry = options.spec.columns.find(name);
+        if (entry == options.spec.columns.end())
             throw std::invalid_argument("unknown MPDS column option: " + name);
         if (setting.time_base &&
             (setting.time_base->numerator() <= 0 || setting.time_base->denominator() > UINT32_MAX))
@@ -248,6 +205,7 @@ utils::Task<std::unique_ptr<Dataset>> Dataset::create(std::shared_ptr<utils::Fil
         std::move(file), container::MP4Container::Mode::Write);
     const auto registry =
         options.codec_registry ? options.codec_registry : DatasetCodecRegistry::defaults();
+    dataset->userdata_ = std::move(options.userdata);
     dataset->initialize(std::move(spec), options.column_options, options.device, *registry);
     co_return dataset;
 }
@@ -269,100 +227,47 @@ utils::Task<std::unique_ptr<Dataset>> Dataset::open(std::shared_ptr<utils::FileI
     auto raw = dataset->storage_->metadata("mpds_metadata");
     if (!raw)
         throw std::invalid_argument("file is not an MPDS dataset");
-    auto spec = DatasetSpec::parse(*raw);
-    require_supported_index(spec);
-    dataset->set_schema(std::move(spec));
+    auto document = Object::parse(*raw);
+    const auto version = DatasetVersion::parse(document.at("version").get<std::string>());
+    if (auto userdata = dataset->storage_->metadata("mpds_userdata"))
+        dataset->userdata_ = Object::parse(*userdata);
     const auto registry =
         options.codec_registry ? options.codec_registry : DatasetCodecRegistry::defaults();
-    switch (dataset->spec_.version.major) {
-    case 1:
-        dataset->_open_v1(std::get<DatasetSpecV1>(dataset->spec_.data), options, registry);
+    switch (version.major) {
+    case 1: {
+        DatasetSpecV1 legacy{.fields = std::move(document)};
+        auto spec = legacy.to_v2();
+        require_supported_index(spec);
+        dataset->set_schema(std::move(spec));
+        dataset->_open_v1(legacy, options, registry);
         break;
-    case 2:
-        dataset->_open_v2(std::get<DatasetSpecV2>(dataset->spec_.data), options, registry);
+    }
+    case 2: {
+        auto spec = DatasetSpec::parse(*raw);
+        require_supported_index(spec);
+        dataset->set_schema(std::move(spec));
+        dataset->_open_v2(dataset->spec_, options, registry);
         break;
+    }
     default:
         throw UnsupportedError("unsupported MPDS metadata version: " +
-                               dataset->spec_.version.to_string());
+                               version.to_string());
     }
     co_return dataset;
 }
 
-utils::Task<void> Dataset::write(Timestamp timestamp, Row values) {
+utils::Task<void> Dataset::write_sample(DatasetSample sample) {
     this->begin_operation();
     utils::ScopeExit operation([this] { this->finish_operation(); });
-    co_await this->acquire_write();
-    utils::ScopeExit write_lock([this] { this->release_write(); });
-    if (this->closed_ || this->writer_failed_ ||
-        this->storage_->mode() != container::MP4Container::Mode::Write)
+    if (this->writer_failed_ || this->storage_->mode() != container::MP4Container::Mode::Write)
         throw std::logic_error("dataset is not writable");
-    // Preflight the complete row before any codec or storage side effect.
-    for (auto& [name, value] : values) {
-        const auto writer = this->writers_.find(name);
-        if (writer == this->writers_.end())
-            throw std::out_of_range("unknown column: " + name);
-        const auto entry = this->columns_.find(name);
-        if (entry == this->columns_.end())
-            throw std::logic_error("Dataset runtime column has no schema");
-        const auto& [column_name, type] = *entry;
-        const auto& [writer_name, track_writer] = *writer;
-        const auto logical_type = data_type(type);
-        value = cast_value(logical_type, std::move(value));
-        validate_value(type, value);
-        track_writer->validate_timestamp(timestamp);
-    }
-    try {
-        // Configure all columns before any samples are written.
-        for (const auto& [name, value] : values) {
-            co_await this->writers_.at(name)->configure(value);
-        }
-        for (auto& [name, value] : values) {
-            co_await this->writers_.at(name)->write(timestamp, std::move(value));
-        }
-    } catch (...) {
-        this->writer_failed_ = true;
-        throw;
-    }
-}
-
-utils::Task<Row> Dataset::read(Timestamp timestamp, std::optional<std::vector<std::string>> columns,
-                               ReadMode mode) {
-    this->begin_operation();
-    utils::ScopeExit operation([this] { this->finish_operation(); });
-    co_return co_await this->read_impl(timestamp, std::move(columns), mode);
-}
-
-utils::Task<Row> Dataset::read_impl(Timestamp timestamp,
-                                    std::optional<std::vector<std::string>> columns,
-                                    ReadMode mode) {
-    if (this->closed_ || this->storage_->mode() != container::MP4Container::Mode::Read)
-        throw std::logic_error("dataset is not readable");
-    if (columns)
-        for (const auto& name : *columns)
-            if (!this->readers_.contains(name))
-                throw std::out_of_range("unknown column: " + name);
-    const auto search = mode == ReadMode::Exact ? container::MP4Container::SearchMode::Exact
-                                                : container::MP4Container::SearchMode::Before;
-    const auto selected = [&](const std::string& name) {
-        return !columns || std::find(columns->begin(), columns->end(), name) != columns->end();
-    };
-    std::vector<std::string> names;
-    std::vector<utils::Task<std::optional<Value>>> tasks;
-    for (const auto& [name, dtype] : this->columns_) {
-        if (!selected(name))
-            continue;
-        names.push_back(name);
-        tasks.emplace_back(this->readers_.at(name)->read(timestamp, search));
-    }
-    auto values = co_await utils::when_all(std::move(tasks));
-    Row result;
-    for (std::size_t i = 0; i < names.size(); ++i) {
-        if (auto& value = values[i]) {
-            validate_value(this->columns_.at(names[i]), *value);
-            result.emplace(names[i], std::move(*value));
-        }
-    }
-    co_return result;
+    const auto writer = this->writers_.find(sample.key);
+    if (writer == this->writers_.end())
+        throw std::out_of_range("unknown column: " + sample.key);
+    const auto& type = this->columns_.at(sample.key);
+    auto value = cast_value(data_type(type), std::move(sample.value));
+    validate_value(type, value);
+    co_await writer->second->write(sample.coord, std::move(value));
 }
 
 std::map<std::string, std::pair<std::size_t, std::size_t>>
@@ -414,132 +319,104 @@ Dataset::index_bounds(std::optional<Timestamp> begin, std::optional<Timestamp> e
     return result;
 }
 
-std::map<std::string, std::size_t> Dataset::count(std::optional<Timestamp> begin,
-                                                  std::optional<Timestamp> end, bool include_begin,
-                                                  bool include_end,
-                                                  std::optional<std::vector<std::string>> columns) {
-    this->begin_operation();
-    utils::ScopeExit operation([this] { this->finish_operation(); });
-    std::map<std::string, std::size_t> result;
-    for (const auto& [name, bounds] :
-         this->index_bounds(begin, end, include_begin, include_end, std::move(columns)))
-        result.emplace(name, bounds.second - bounds.first);
-    return result;
-}
-
-std::map<std::string, std::pair<Timestamp, Timestamp>>
-Dataset::get_coord_range(std::optional<Timestamp> begin, std::optional<Timestamp> end,
-                         bool include_begin, bool include_end,
-                         std::optional<std::vector<std::string>> columns) {
-    this->begin_operation();
-    utils::ScopeExit operation([this] { this->finish_operation(); });
-    std::map<std::string, std::pair<Timestamp, Timestamp>> result;
-    for (const auto& [name, bounds] :
-         this->index_bounds(begin, end, include_begin, include_end, std::move(columns))) {
-        if (bounds.first == bounds.second)
-            continue;
-        const auto track = this->readers_.at(name)->track_index();
-        result.emplace(name,
-                       std::pair{this->storage_->presentation_time_at(track, bounds.first),
-                                 this->storage_->presentation_time_at(track, bounds.second - 1)});
+Dataset::CoordIterator::CoordIterator(Dataset* owner, Selection selection)
+    : owner_(owner), selection_(std::move(selection)) {
+    if (!selection_.coords) {
+        select_interval({});
+    } else if (auto* interval = std::get_if<Interval>(&*selection_.coords)) {
+        select_interval(*interval);
+    } else {
+        // Validate column selection without materializing or decoding samples.
+        owner_->index_bounds({}, {}, true, false, selection_.keys);
+        auto& coords = std::get<std::vector<Timestamp>>(*selection_.coords);
+        std::sort(coords.begin(), coords.end());
+        coords.erase(std::unique(coords.begin(), coords.end()), coords.end());
     }
-    return result;
 }
 
-Dataset::AsyncIterator::AsyncIterator(Dataset* owner, std::vector<TrackCursor> tracks)
-    : owner_(owner), tracks_(std::move(tracks)) {}
-
-utils::Task<std::optional<DatasetSample>> Dataset::AsyncIterator::next() {
-    const auto next_state = this->next_state_;
-    if (next_state->active.test_and_set(std::memory_order_acquire))
-        throw std::logic_error("concurrent next() calls on one Dataset iterator are not supported");
-
-    utils::ScopeExit next_lock(
-        [next_state] { next_state->active.clear(std::memory_order_release); });
-
-    this->owner_->begin_operation();
-    utils::ScopeExit operation([this] { this->owner_->finish_operation(); });
-    if (this->owner_->closed_ ||
-        this->owner_->storage_->mode() != container::MP4Container::Mode::Read)
-        throw std::logic_error("dataset is not readable");
-
-    std::optional<std::size_t> selected;
-    std::optional<Timestamp> earliest;
-    for (std::size_t i = 0; i < this->tracks_.size(); ++i) {
-        auto& cursor = this->tracks_[i];
-        if (cursor.next == cursor.count)
-            continue;
-        const auto timestamp =
-            this->owner_->storage_->presentation_time_at(cursor.track, cursor.next);
-        if (!earliest || timestamp < *earliest) {
-            earliest = timestamp;
-            selected = i;
-        }
-    }
-    if (!selected)
-        co_return std::nullopt;
-
-    auto& cursor = this->tracks_[*selected];
-    const auto column = cursor.column;
-    std::vector<std::string> selected_columns;
-    selected_columns.push_back(column);
-    auto row =
-        co_await this->owner_->read_impl(*earliest, std::move(selected_columns), ReadMode::Exact);
-    auto value = row.find(column);
-    if (value == row.end())
-        throw std::runtime_error("MPDS sample is missing at its indexed presentation time");
-
-    auto& [sample_name, sample_value] = *value;
-    ++cursor.next;
-    co_return DatasetSample{
-        .timestamp = *earliest,
-        .key = column,
-        .value = std::move(sample_value),
-    };
-}
-
-Dataset::AsyncIterator Dataset::read_range(std::optional<Timestamp> begin,
-                                           std::optional<Timestamp> end,
-                                           std::optional<std::vector<std::string>> columns,
-                                           bool include_begin, bool include_end) {
-    this->begin_operation();
-    utils::ScopeExit operation([this] { this->finish_operation(); });
-    std::vector<AsyncIterator::TrackCursor> tracks;
+void Dataset::CoordIterator::select_interval(const Interval& interval) {
+    tracks_.clear();
     for (const auto& [name, bounds] :
-         this->index_bounds(begin, end, include_begin, include_end, std::move(columns))) {
+         owner_->index_bounds(interval.begin, interval.end, interval.include_begin,
+                              interval.include_end, selection_.keys)) {
         if (bounds.first < bounds.second)
-            tracks.push_back({
-                .track = this->readers_.at(name)->track_index(),
+            tracks_.push_back({
+                .track = owner_->readers_.at(name)->track_index(),
                 .column = name,
                 .next = bounds.first,
                 .count = bounds.second,
             });
     }
-    return AsyncIterator(this, std::move(tracks));
 }
 
-utils::Task<std::vector<Row>> Dataset::read_batch(std::vector<Timestamp> timestamps,
-                                                  std::optional<std::vector<std::string>> columns,
-                                                  ReadMode mode) {
+std::optional<SampleCoord> Dataset::CoordIterator::next_impl() {
+    if (owner_->storage_->mode() != container::MP4Container::Mode::Read)
+        throw std::logic_error("dataset is not readable");
+    for (;;) {
+        TrackCursor* selected = nullptr;
+        std::optional<Timestamp> earliest;
+        for (auto& cursor : tracks_) {
+            if (cursor.next == cursor.count)
+                continue;
+            const auto coord = owner_->storage_->presentation_time_at(cursor.track, cursor.next);
+            if (!earliest || coord < *earliest) {
+                earliest = coord;
+                selected = &cursor;
+            }
+        }
+        if (selected) {
+            ++selected->next;
+            return SampleCoord{*earliest, selected->column};
+        }
+        if (!selection_.coords)
+            return std::nullopt;
+        const auto* discrete = std::get_if<std::vector<Timestamp>>(&*selection_.coords);
+        if (!discrete || next_discrete_ == discrete->size())
+            return std::nullopt;
+        const auto coord = (*discrete)[next_discrete_++];
+        select_interval({coord, coord, true, true});
+    }
+}
+
+utils::Task<std::optional<SampleCoord>> Dataset::CoordIterator::next() {
+    const auto next_state = next_state_;
+    if (next_state->active.test_and_set(std::memory_order_acquire))
+        throw std::logic_error("concurrent next() calls on one Dataset iterator are not supported");
+    utils::ScopeExit next_lock([next_state] { next_state->active.clear(std::memory_order_release); });
+    owner_->begin_operation();
+    utils::ScopeExit operation([this] { owner_->finish_operation(); });
+    co_return next_impl();
+}
+
+utils::Task<std::optional<DatasetSample>> Dataset::AsyncIterator::next() {
+    const auto next_state = coords_.next_state_;
+    if (next_state->active.test_and_set(std::memory_order_acquire))
+        throw std::logic_error("concurrent next() calls on one Dataset iterator are not supported");
+    utils::ScopeExit next_lock([next_state] { next_state->active.clear(std::memory_order_release); });
+    auto* owner = coords_.owner_;
+    owner->begin_operation();
+    utils::ScopeExit operation([owner] { owner->finish_operation(); });
+    if (!pending_)
+        pending_ = coords_.next_impl();
+    if (!pending_)
+        co_return std::nullopt;
+    auto value = co_await owner->readers_.at(pending_->key)->read(
+        pending_->coord, container::MP4Container::SearchMode::Exact);
+    if (!value)
+        throw std::runtime_error("MPDS sample is missing at its indexed presentation time");
+    validate_value(owner->columns_.at(pending_->key), *value);
+    auto position = std::exchange(pending_, std::nullopt);
+    co_return DatasetSample{position->coord, std::move(position->key), std::move(*value)};
+}
+
+Dataset::CoordIterator Dataset::read_coords(Selection selection) {
     this->begin_operation();
     utils::ScopeExit operation([this] { this->finish_operation(); });
-    if (this->closed_ || this->storage_->mode() != container::MP4Container::Mode::Read)
-        throw std::logic_error("dataset is not readable");
-    std::vector<std::size_t> order(timestamps.size());
-    std::iota(order.begin(), order.end(), 0);
-    std::stable_sort(order.begin(), order.end(),
-                     [&](auto a, auto b) { return timestamps[a] < timestamps[b]; });
-    std::vector<Row> result(timestamps.size());
-    std::optional<Timestamp> previous;
-    Row cached;
-    for (auto i : order) {
-        if (!previous || timestamps[i] != *previous) {
-            cached = co_await this->read_impl(timestamps[i], columns, mode);
-            previous = timestamps[i];
-        }
-        result[i] = cached;
-    }
-    co_return result;
+    return CoordIterator(this, std::move(selection));
+}
+
+Dataset::AsyncIterator Dataset::read_samples(Selection selection) {
+    return AsyncIterator(read_coords(std::move(selection)));
 }
 
 void Dataset::initialize(DatasetSpec spec,
@@ -585,7 +462,9 @@ void Dataset::initialize(DatasetSpec spec,
                 name, std::make_unique<container::MP4TrackEncoder>(*this->storage_, track,
                                                                    std::move(encoder), time_base));
         }
-        this->storage_->set_metadata("mpds_metadata", this->spec_.serialize());
+        auto document = Object::parse(this->spec_.serialize());
+        document["version"] = DatasetVersion{}.to_string();
+        this->storage_->set_metadata("mpds_metadata", document.dump());
     } catch (...) {
         if (!this->storage_->tracks().empty())
             this->writer_failed_ = true;
@@ -651,6 +530,8 @@ utils::Task<void> Dataset::close() {
         if (this->storage_->mode() == container::MP4Container::Mode::Write) {
             for (auto& [name, writer] : this->writers_)
                 co_await writer->flush();
+            if (this->userdata_)
+                this->storage_->set_metadata("mpds_userdata", this->userdata_->dump());
             this->storage_->finalize();
         }
         for (auto& [name, writer] : this->writers_)

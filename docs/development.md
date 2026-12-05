@@ -166,8 +166,9 @@ measurements, methods and platform limitations.
 
 ## Dataset schema
 
-`DatasetSpec` owns versioned metadata. Creation serializes V2 declarations;
-opening also supports explicit read-only V1 import in core. Python does not
+`DatasetSpec` contains only the logical index and column declarations. Creation
+serializes V2 storage metadata; opening also supports read-only V1 import.
+Application-owned JSON userdata is stored separately under `mpds_userdata`. Python does not
 carry a second metadata parser or storage implementation.
 
 MP4 track titles identify V2 columns. Track IDs and physical track indexes are

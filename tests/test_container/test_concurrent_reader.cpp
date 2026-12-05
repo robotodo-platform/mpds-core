@@ -197,9 +197,8 @@ void test_main(int, char**) {
         options.spec = mpds::test::video_schema({"video"});
         auto writer = mpds::test::create_dataset(dataset_memory, std::move(options));
         for (std::size_t i = 0; i < dataset_frames; ++i)
-            writer
-                ->write(mpds::Timestamp(i, 25),
-                        {{"video", mpds::test::video_frame(static_cast<std::uint8_t>(32 + i * 3))}})
+            writer->write_sample({mpds::Timestamp(i, 25), "video",
+                                  mpds::test::video_frame(static_cast<std::uint8_t>(32 + i * 3))})
                 .get();
         writer->close().get();
     }
@@ -214,7 +213,7 @@ void test_main(int, char**) {
             try {
                 auto dataset = mpds::Dataset::open(slow_dataset_file).get();
                 for (std::size_t i = 0; i < dataset_frames; ++i) {
-                    const auto row = dataset->read(mpds::Timestamp(i, 25)).get();
+                    const auto row = mpds::test::read_at(*dataset, mpds::Timestamp(i, 25));
                     if (std::abs(int(mpds::test::pixel(row.at("video"))) - int(32 + i * 3)) > 5)
                         correct = false;
                 }

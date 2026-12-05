@@ -59,7 +59,7 @@ inline ImageSpec video_image_spec() {
 inline DatasetSpec video_schema(std::initializer_list<std::string> columns) {
     DatasetSpec spec;
     for (const auto& name : columns)
-        spec.v2().columns.emplace(name, video_image_spec());
+        spec.columns.emplace(name, video_image_spec());
     return spec;
 }
 
@@ -71,6 +71,26 @@ inline std::unique_ptr<Dataset> create_dataset(std::shared_ptr<utils::FileIO> fi
 inline std::unique_ptr<Dataset> open_dataset(std::shared_ptr<utils::FileIO> file,
                                              OpenOptions options = {}) {
     return Dataset::open(std::move(file), std::move(options)).get();
+}
+
+// Collect a point selection for assertions involving multiple columns.
+inline std::map<std::string, Value> read_at(
+    Dataset& dataset, Timestamp coord,
+    std::optional<std::vector<std::string>> keys = {}) {
+    std::map<std::string, Value> result;
+    auto samples = dataset.read_samples({.coords = std::vector<Timestamp>{coord},
+                                         .keys = std::move(keys)});
+    while (auto sample = samples.next().get())
+        result.emplace(std::move(sample->key), std::move(sample->value));
+    return result;
+}
+
+inline std::vector<SampleCoord> collect_coords(Dataset& dataset, Selection selection = {}) {
+    std::vector<SampleCoord> result;
+    auto coords = dataset.read_coords(std::move(selection));
+    while (auto coord = coords.next().get())
+        result.push_back(std::move(*coord));
+    return result;
 }
 
 } // namespace mpds::test

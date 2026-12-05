@@ -5,6 +5,7 @@
 
 namespace mpds {
 
+// Any JSON value, not necessarily a JSON object.
 using Object = nlohmann::ordered_json;
 
 } // namespace mpds

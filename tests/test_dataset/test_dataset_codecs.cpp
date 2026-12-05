@@ -25,7 +25,7 @@ struct FormatCase {
 void run_json_roundtrip() {
     auto file = std::make_shared<utils::MemoryFile>();
     CreateOptions create;
-    create.spec.v2().columns.emplace("sample_object", ScalarSpec{DataType::Object});
+    create.spec.columns.emplace("sample_object", ScalarSpec{DataType::Object});
     create.column_options["sample_object"].encoder = "json";
 
     const std::vector<std::pair<Timestamp, Object>> expected{
@@ -35,25 +35,23 @@ void run_json_roundtrip() {
     {
         auto writer = create_dataset(file, std::move(create));
         for (const auto& [time, value] : expected)
-            writer->write(time, {{"sample_object", value}}).get();
+            writer->write_sample({time, "sample_object", value}).get();
         writer->close().get();
     }
 
     OpenOptions open;
     open.column_options["sample_object"].decoder = "json";
     auto reader = open_dataset(file, std::move(open));
-    assert(reader->count().at("sample_object") == expected.size());
-    assert(reader->get_coord_range().at("sample_object") ==
-           (std::pair{expected.front().first, expected.back().first}));
+    assert((collect_coords(*reader) == std::vector<SampleCoord>{{expected[0].first, "sample_object"}, {expected[1].first, "sample_object"}}));
     for (const auto& [time, value] : expected)
-        assert(std::get<Object>(reader->read(time).get().at("sample_object")) == value);
+        assert(std::get<Object>(read_at(*reader, time).at("sample_object")) == value);
     reader->close().get();
 }
 
 void run_arraycodec_roundtrip() {
     auto file = std::make_shared<utils::MemoryFile>();
     CreateOptions create;
-    create.spec.v2().columns.emplace("sample_tensor", TensorSpec{});
+    create.spec.columns.emplace("sample_tensor", TensorSpec{});
     create.column_options["sample_tensor"].encoder = "arraycodec";
 
     const std::vector<std::pair<Timestamp, Bytes>> expected{
@@ -64,7 +62,7 @@ void run_arraycodec_roundtrip() {
         auto writer = create_dataset(file, std::move(create));
         for (const auto& [time, bytes] : expected) {
             auto tensor = Tensor::from_buffer(Buffer::from_vector(bytes), {kDLUInt, 8, 1}, {4});
-            writer->write(time, {{"sample_tensor", std::move(tensor)}}).get();
+            writer->write_sample({time, "sample_tensor", std::move(tensor)}).get();
         }
         writer->close().get();
     }
@@ -72,11 +70,9 @@ void run_arraycodec_roundtrip() {
     OpenOptions open;
     open.column_options["sample_tensor"].decoder = "arraycodec";
     auto reader = open_dataset(file, std::move(open));
-    assert(reader->count().at("sample_tensor") == expected.size());
-    assert(reader->get_coord_range().at("sample_tensor") ==
-           (std::pair{expected.front().first, expected.back().first}));
+    assert((collect_coords(*reader) == std::vector<SampleCoord>{{expected[0].first, "sample_tensor"}, {expected[1].first, "sample_tensor"}}));
     for (const auto& [time, bytes] : expected) {
-        const auto row = reader->read(time).get();
+        const auto row = read_at(*reader, time);
         const auto& view = std::get<std::shared_ptr<const Tensor>>(row.at("sample_tensor"))->view();
         assert(view.ndim == 1 && view.shape[0] == 4);
         const auto* data = static_cast<const std::uint8_t*>(view.data) + view.byte_offset;
@@ -104,7 +100,7 @@ void run_image_format_roundtrip(const FormatCase& format) {
     {
         auto writer = create_dataset(file, std::move(create));
         for (const auto& [time, luma] : frames)
-            writer->write(time, {{"sample_image", video_frame(luma)}}).get();
+            writer->write_sample({time, "sample_image", video_frame(luma)}).get();
         writer->close().get();
     }
 
@@ -112,15 +108,12 @@ void run_image_format_roundtrip(const FormatCase& format) {
     open.device = DeviceSpec{DeviceType::CPU};
     open.column_options["sample_image"].decoder = selector;
     auto reader = open_dataset(file, std::move(open));
-    assert(reader->count() ==
-           (std::map<std::string, std::size_t>{{"sample_idle", 0}, {"sample_image", 3}}));
-    assert(reader->get_coord_range().at("sample_image") ==
-           (std::pair{frames.front().first, frames.back().first}));
+    assert((collect_coords(*reader) == std::vector<SampleCoord>{
+        {frames[0].first, "sample_image"}, {frames[1].first, "sample_image"},
+        {frames[2].first, "sample_image"}}));
     for (const auto& [time, luma] : frames)
-        check_pixel(reader->read(time).get().at("sample_image"), luma, format.tolerance);
-    check_pixel(
-        reader->read(Timestamp(3, 25), std::nullopt, ReadMode::Previous).get().at("sample_image"),
-        96, format.tolerance);
+        check_pixel(read_at(*reader, time).at("sample_image"), luma, format.tolerance);
+    assert(read_at(*reader, Timestamp(3, 25)).empty());
     reader->close().get();
 }
 

@@ -20,24 +20,24 @@ void test_main(int, char**) {
     {
         options.spec = spec;
         auto writer = create_dataset(file, options);
-        assert(writer->spec().v2().columns == spec.v2().columns);
-        rejects([&] { writer->write(Timestamp(1, 25), {{"absent", video_frame(9)}}).get(); });
-        writer->write(Timestamp(0, 25), {{"first", video_frame(16)}}).get();
+        assert(writer->spec().columns == spec.columns);
+        rejects([&] { writer->write_sample({{1, 25}, "absent", video_frame(9)}).get(); });
+        writer->write_sample({{0, 25}, "first", video_frame(16)}).get();
         // Track clocks are fixed at creation, independently of first-write order.
-        writer->write(Timestamp(1, 25), {{"first", video_frame(48)}}).get();
-        rejects([&] { writer->write(Timestamp(1, 24), {{"first", video_frame(9)}}).get(); });
-        writer->write(Timestamp(2, 25), {{"first", video_frame(80)}, {"second", video_frame(112)}})
-            .get();
+        writer->write_sample({{1, 25}, "first", video_frame(48)}).get();
+        rejects([&] { writer->write_sample({{1, 24}, "first", video_frame(9)}).get(); });
+        writer->write_sample({{2, 25}, "first", video_frame(80)}).get();
+        writer->write_sample({{2, 25}, "second", video_frame(112)}).get();
         writer->close().get();
     }
     {
         auto reader = open_dataset(file);
         assert(reader->spec().serialize() == spec.serialize());
-        check_pixel(reader->read(Timestamp(0, 25)).get().at("first"), 16);
-        check_pixel(reader->read(Timestamp(1, 25)).get().at("first"), 48);
-        check_pixel(reader->read(Timestamp(2, 25)).get().at("first"), 80);
-        check_pixel(reader->read(Timestamp(2, 25)).get().at("second"), 112);
-        assert(reader->read(Timestamp(1, 25)).get().count("second") == 0);
+        check_pixel(read_at(*reader, Timestamp(0, 25)).at("first"), 16);
+        check_pixel(read_at(*reader, Timestamp(1, 25)).at("first"), 48);
+        check_pixel(read_at(*reader, Timestamp(2, 25)).at("first"), 80);
+        check_pixel(read_at(*reader, Timestamp(2, 25)).at("second"), 112);
+        assert(read_at(*reader, Timestamp(1, 25)).count("second") == 0);
         reader->close().get();
     }
     {
@@ -48,7 +48,7 @@ void test_main(int, char**) {
         OpenOptions automatic;
         automatic.codec_registry = registry;
         auto reader = Dataset::open(file, std::move(automatic)).get();
-        check_pixel(reader->read(Timestamp(0, 25)).get().at("first"), 16);
+        check_pixel(read_at(*reader, Timestamp(0, 25)).at("first"), 16);
         reader->close().get();
 
         // An explicit data decoder cannot be used to decode stored video.
@@ -56,9 +56,11 @@ void test_main(int, char**) {
         incompatible.codec_registry = registry;
         incompatible.column_options["first"].decoder = "json";
         auto rejected_reader = Dataset::open(file, std::move(incompatible)).get();
+        // Coordinate access does not instantiate the incompatible decoder.
+        assert(collect_coords(*rejected_reader).size() == 4);
         bool rejected = false;
         try {
-            rejected_reader->read(Timestamp(0, 25)).get();
+            read_at(*rejected_reader, Timestamp(0, 25));
         } catch (const UnsupportedError&) {
             rejected = true;
         }
@@ -69,11 +71,11 @@ void test_main(int, char**) {
         auto one = std::make_shared<utils::MemoryFile>();
         auto writer = create_dataset(one, {.spec = video_schema({"only"})});
         // The default clock rejects an unrepresentable timestamp before writing.
-        rejects([&] { writer->write(Timestamp(1, 24), {{"only", video_frame(8)}}).get(); });
-        writer->write(Timestamp(0, 25), {{"only", video_frame(64)}}).get();
+        rejects([&] { writer->write_sample({{1, 24}, "only", video_frame(8)}).get(); });
+        writer->write_sample({{0, 25}, "only", video_frame(64)}).get();
         writer->close().get();
         auto reader = open_dataset(one);
-        check_pixel(reader->read(Timestamp(0, 25)).get().at("only"), 64);
+        check_pixel(read_at(*reader, Timestamp(0, 25)).at("only"), 64);
         reader->close().get();
     }
     // Each combination of optional fields must work end-to-end. Omitted
@@ -94,31 +96,28 @@ void test_main(int, char**) {
                                                  Buffer::from_vector(Bytes(64 * 64 * 3, value)));
         };
         auto storage = std::make_shared<utils::MemoryFile>();
-        DatasetSpec schema{.data = DatasetSpecV2{.columns = {{"camera", constraint}}}};
+        DatasetSpec schema{.columns = {{"camera", constraint}}};
         {
             auto writer = create_dataset(storage, {.spec = schema});
-            assert(writer->spec().v2().columns == schema.v2().columns);
+            assert(writer->spec().columns == schema.columns);
             if (name == "shape_only")
                 rejects(
-                    [&] { writer->write(Timestamp(0, 25), {{"camera", video_frame(20)}}).get(); });
+                    [&] { writer->write_sample({{0, 25}, "camera", video_frame(20)}).get(); });
             if (constraint.format && *constraint.format == ImageFormat::L)
                 rejects([&] {
-                    writer
-                        ->write(
-                            Timestamp(0, 25),
-                            {{"camera", std::shared_ptr<const Image>(std::make_shared<TensorImage>(
-                                            64, 64, ImageFormat::RGB,
-                                            Buffer::from_vector(Bytes(64 * 64 * 3, 33))))}})
-                        .get();
+                    writer->write_sample({{0, 25}, "camera",
+                        std::shared_ptr<const Image>(std::make_shared<TensorImage>(
+                            64, 64, ImageFormat::RGB,
+                            Buffer::from_vector(Bytes(64 * 64 * 3, 33))))}).get();
                 });
             // A native Tensor supplied for an image column is interpreted by Dataset.
-            writer->write(Timestamp(0, 25), {{"camera", make_image(48)->tensor()}}).get();
-            writer->write(Timestamp(1, 25), {{"camera", make_image(80)}}).get();
+            writer->write_sample({{0, 25}, "camera", make_image(48)->tensor()}).get();
+            writer->write_sample({{1, 25}, "camera", make_image(80)}).get();
             writer->close().get();
         }
         auto reader = open_dataset(storage);
-        assert(reader->spec().v2().columns == schema.v2().columns);
-        const auto decoded = reader->read(Timestamp(1, 25)).get().at("camera");
+        assert(reader->spec().columns == schema.columns);
+        const auto decoded = read_at(*reader, Timestamp(1, 25)).at("camera");
         const auto& image = std::get<std::shared_ptr<const Image>>(decoded);
         assert(image && image->width() == 64 && image->height() == 64);
         assert(image->format() ==
@@ -132,10 +131,10 @@ void test_main(int, char**) {
         options.column_options["a"].time_base = Timestamp(1, 30000);
         options.spec = video_schema({"a"});
         auto writer = create_dataset(file, std::move(options));
-        writer->write(Timestamp(1, 25), {{"a", video_frame(96)}}).get();
+        writer->write_sample({{1, 25}, "a", video_frame(96)}).get();
         writer->close().get();
         auto reader = open_dataset(file);
-        check_pixel(reader->read(Timestamp(1, 25)).get().at("a"), 96);
+        check_pixel(read_at(*reader, Timestamp(1, 25)).at("a"), 96);
         reader->close().get();
     }
 
@@ -147,21 +146,16 @@ void test_main(int, char**) {
         auto storage = std::make_shared<utils::MemoryFile>();
         {
             auto writer = Dataset::create(
-                storage, {.spec = DatasetSpec{.data = DatasetSpecV2{
-                              .columns = {{"", TensorSpec{}}}}}}).get();
-            writer->write(Timestamp(0, 25),
-                          {{"", Tensor::from_buffer(Buffer::from_vector(first),
+                storage, {.spec = DatasetSpec{.columns = {{"", TensorSpec{}}}}}).get();
+            writer->write_sample({{0, 25}, "", Tensor::from_buffer(Buffer::from_vector(first),
                                              DLDataType{.code = kDLInt, .bits = 16, .lanes = 1},
-                                             {2, 2})}}).get();
-            writer->write(Timestamp(1, 25),
-                          {{"", Tensor::from_buffer(Buffer::from_vector(second),
+                                             {2, 2})}).get();
+            writer->write_sample({{1, 25}, "", Tensor::from_buffer(Buffer::from_vector(second),
                                              DLDataType{.code = kDLUInt, .bits = 8, .lanes = 1},
-                                             {3})}}).get();
-            writer->write(
-                Timestamp(2, 25),
-                {{"", std::shared_ptr<const Image>(std::make_shared<TensorImage>(
-                          2, 2, ImageFormat::GRAY8, Buffer::from_vector(Bytes{9, 8, 7, 6})))}})
-                .get();
+                                             {3})}).get();
+            writer->write_sample({{2, 25}, "", std::shared_ptr<const Image>(
+                std::make_shared<TensorImage>(2, 2, ImageFormat::GRAY8,
+                    Buffer::from_vector(Bytes{9, 8, 7, 6})))}).get();
             writer->close().get();
         }
         auto reader = Dataset::open(storage).get();
@@ -171,7 +165,7 @@ void test_main(int, char**) {
                  {Timestamp(0, 25), {2, 2}, kDLInt, 16, first},
                  {Timestamp(1, 25), {3}, kDLUInt, 8, second},
                  {Timestamp(2, 25), {2, 2}, kDLUInt, 8, {9, 8, 7, 6}}}) {
-            const auto row = reader->read(time).get();
+            const auto row = read_at(*reader, time);
             const auto& tensor = std::get<std::shared_ptr<const Tensor>>(row.at(""))->view();
             assert(tensor.ndim == static_cast<int>(shape.size()));
             for (std::size_t i = 0; i < shape.size(); ++i)
@@ -186,14 +180,12 @@ void test_main(int, char**) {
     // Scalar and bytes columns still have no registered default encoder.
     rejects([&] {
         Dataset::create(std::make_shared<utils::MemoryFile>(),
-                        {.spec = DatasetSpec{.data = DatasetSpecV2{
-                             .columns = {{"scalar", ScalarSpec{DataType::Float32}}}}}})
+                        {.spec = DatasetSpec{.columns = {{"scalar", ScalarSpec{DataType::Float32}}}}})
             .get();
     });
     rejects([&] {
         Dataset::create(std::make_shared<utils::MemoryFile>(),
-                        {.spec = DatasetSpec{.data = DatasetSpecV2{
-                             .columns = {{"bytes", ScalarSpec{DataType::Bytes}}}}}})
+                        {.spec = DatasetSpec{.columns = {{"bytes", ScalarSpec{DataType::Bytes}}}}})
             .get();
     });
     rejects([&] {

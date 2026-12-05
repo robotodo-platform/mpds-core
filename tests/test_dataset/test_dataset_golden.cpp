@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "mpds/dataset.hpp"
+#include "../support/dataset_test_support.hpp"
 #include "mpds/datatypes/image.hpp"
 
 #include <nlohmann/json.hpp>
@@ -17,6 +17,7 @@
 #include <vector>
 
 using namespace mpds;
+using namespace mpds::test;
 
 namespace {
 
@@ -64,9 +65,7 @@ void check_version(const std::string& version, const Json& oracle) {
     const auto path =
         std::string(MPDS_DATASET_FIXTURE_DIR) + "/dataset_" + version + ".mpds.mp4";
     auto reader = Dataset::open(path).get();
-    const auto schema = reader->spec().version.major == 1
-                            ? std::get<DatasetSpecV1>(reader->spec().data).to_v2().columns
-                            : reader->spec().v2().columns;
+    const auto& schema = reader->spec().columns;
     assert(schema.size() == 2);
     assert(schema.contains("sample_video") && schema.contains("sample_data"));
     assert(schema.at("sample_data") == DataSpec{ScalarSpec{DataType::Object}});
@@ -77,7 +76,7 @@ void check_version(const std::string& version, const Json& oracle) {
     for (const auto& sample : oracle.at("sample_data").at("samples")) {
         const auto t = timestamp(sample);
         const std::vector<std::string> names{"sample_data"};
-        auto row = reader->read(t, names).get();
+        auto row = read_at(*reader, t, names);
         assert(row.size() == 1 && row.contains("sample_data"));
         assert(std::get<Object>(row.at("sample_data")) == sample.at("json"));
         ++count;
@@ -85,17 +84,16 @@ void check_version(const std::string& version, const Json& oracle) {
     for (const auto& sample : oracle.at("sample_video").at("samples")) {
         const auto t = timestamp(sample);
         const std::vector<std::string> names{"sample_video"};
-        auto row = reader->read(t, names).get();
+        auto row = read_at(*reader, t, names);
         assert(row.size() == 1 && row.contains("sample_video"));
         check_video(row.at("sample_video"), sample.at("marker").get<int>());
         ++count;
     }
 
     const auto at_start = timestamp(oracle.at("sample_video").at("samples").at(0));
-    const auto simultaneous = reader->read(at_start).get();
+    const auto simultaneous = read_at(*reader, at_start);
     assert(simultaneous.size() == 2);
-    assert(reader->read(Timestamp(1, 1000)).get().empty());
-    assert(reader->read(Timestamp(31, 1000), {}, ReadMode::Previous).get().size() == 2);
+    assert(read_at(*reader, Timestamp(1, 1000)).empty());
 
     const std::vector<Timestamp> queries{
         timestamp(oracle.at("sample_video").at("samples").at(12)),
@@ -103,20 +101,23 @@ void check_version(const std::string& version, const Json& oracle) {
         timestamp(oracle.at("sample_video").at("samples").at(12)),
     };
     const std::vector<std::string> video_only{"sample_video"};
-    const auto batch = reader->read_batch(queries, video_only).get();
-    assert(batch.size() == 3);
+    auto selected = reader->read_samples({.coords = queries, .keys = video_only});
     const auto& video_samples = oracle.at("sample_video").at("samples");
-    check_video(batch[0].at("sample_video"), video_samples.at(12).at("marker").get<int>());
-    check_video(batch[1].at("sample_video"), video_samples.at(0).at("marker").get<int>());
-    check_video(batch[2].at("sample_video"), video_samples.at(12).at("marker").get<int>());
+    for (const auto i : {0, 12}) {
+        const auto sample = selected.next().get();
+        assert(sample && sample->key == "sample_video" &&
+               sample->coord == timestamp(video_samples.at(i)));
+        check_video(sample->value, video_samples.at(i).at("marker").get<int>());
+    }
+    assert(!selected.next().get());
 
     // Verify every persisted sample's timestamp through the Dataset API.
     // This also detects missing frames, duplicated samples and lost VFR timing.
     std::map<std::string, std::vector<Timestamp>> observed;
-    auto range = reader->read_range();
+    auto range = reader->read_coords();
     while (auto sample = range.next().get()) {
         assert(sample->key == "sample_video" || sample->key == "sample_data");
-        observed[sample->key].push_back(sample->timestamp);
+        observed[sample->key].push_back(sample->coord);
     }
     std::size_t traversed = 0;
     for (const auto& name : {"sample_video", "sample_data"}) {

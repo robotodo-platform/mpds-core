@@ -29,7 +29,7 @@ flowchart TD
 
 ## 3. Metadata
 
-The `mpds_metadata` value **MUST** be a JSON object containing `version`, `index`, and `columns`. The root, index, and column declarations **MAY** contain arbitrary JSON `user_data`.
+The `mpds_metadata` value **MUST** be a JSON object containing `version`, `index`, and `columns`. The schema contains only structural declarations; application metadata is separate.
 
 ### 3.1. Version
 
@@ -64,7 +64,7 @@ For `datetime` and `timedelta`, `precision` **MUST** be `s`, `ms`, `us`, or `ns`
 | `fraction` | Rational number | — |
 | `string` | Text | — |
 | `bytes` | Binary data | — |
-| `object` | Structured data | — |
+| `object` | Any JSON value | — |
 | `image` | Raster image | `shape`, `format` |
 | `tensor` | Multidimensional array | `shape`, `dtype` |
 
@@ -97,7 +97,11 @@ Codec and track options are separate from the logical schema.
 }
 ```
 
-## 4. Indexing
+## 4. User Metadata
+
+A file **MAY** additionally contain a UTF-8 JSON value under the file-level `mdta` key `mpds_userdata`. Its contents are opaque to MPDS.
+
+## 5. Indexing
 
 Conformant implementations **MUST** produce complete and accurate MP4 sample indexing tables (`stbl`) for every track they write.
 
@@ -111,7 +115,7 @@ Samples are indexed by their presentation timestamps, not decode timestamps or s
 | `1/25` | Frame B | — | — |
 | `2/25` | Frame C | `[0.3, 0.4]` | — |
 
-## 5. Encoding
+## 6. Encoding
 
 Each track **MUST** identify its encoding in the MP4 sample description (`stsd`). Samples **MUST** reference the description required to decode them, including any codec configuration changes.
 
@@ -122,10 +126,10 @@ The MP4 handler (`trak/mdia/hdlr`) identifies the track kind:
 
 **Example — data encoding:** `urn:ietf:rfc:8259` identifies JSON; a `sample_object` sample could contain `{"sample_field":true}`.
 
-## 6. File Extension
+## 7. File Extension
 
 The **RECOMMENDED** filename extension is `.mpds.mp4`. Other extensions do not affect format conformance.
 
-## 7. Compatibility
+## 8. Compatibility
 
 Backward compatibility with MPDS V1 is **RECOMMENDED**, but not required for conformance.

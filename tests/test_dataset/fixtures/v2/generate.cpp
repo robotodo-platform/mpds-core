@@ -83,8 +83,8 @@ int main(int argc, char** argv) {
     });
 
     mpds::CreateOptions options;
-    options.spec.v2().columns.emplace("sample_data", mpds::ScalarSpec{mpds::DataType::Object});
-    options.spec.v2().columns.emplace(
+    options.spec.columns.emplace("sample_data", mpds::ScalarSpec{mpds::DataType::Object});
+    options.spec.columns.emplace(
         "sample_video",
         mpds::ImageSpec{.shape = std::vector<std::size_t>{height, width, 3},
                         .format = mpds::ImageFormat::RGB24});
@@ -102,7 +102,7 @@ int main(int argc, char** argv) {
 
     auto writer = mpds::Dataset::create(output, std::move(options)).get();
     for (auto& sample : samples)
-        writer->write(sample.time, {{sample.column, std::move(sample.value)}}).get();
+        writer->write_sample({sample.time, sample.column, std::move(sample.value)}).get();
     writer->close().get();
     return 0;
 }

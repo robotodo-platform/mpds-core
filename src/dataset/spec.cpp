@@ -82,8 +82,6 @@ IndexSpec IndexSpec::parse(const Json& value) {
         throw std::invalid_argument("invalid MPDS index type: " + name);
     if (value.contains("precision"))
         spec.precision = string_field(value, "precision");
-    if (value.contains("user_data"))
-        spec.user_data = value.at("user_data");
     spec.validate();
     return spec;
 }
@@ -117,16 +115,14 @@ Json IndexSpec::serialize() const {
     }
     if (precision)
         result["precision"] = *precision;
-    if (user_data)
-        result["user_data"] = *user_data;
     return result;
 }
 
-DatasetSpecV2 DatasetSpecV1::to_v2() const {
+DatasetSpec DatasetSpecV1::to_v2() const {
     const auto& features = field(this->fields, "features");
     if (!features.is_object())
         throw std::invalid_argument("legacy MPDS features must be an object");
-    DatasetSpecV2 result;
+    DatasetSpec result;
     for (const auto& entry : features.items()) {
         const auto name = std::string(entry.key());
         const auto& feature = entry.value();
@@ -174,65 +170,32 @@ std::map<std::string, LegacyColumnOptions> DatasetSpecV1::resolve_legacy_column_
     return result;
 }
 
-void DatasetSpecV2::validate() const {
+void DatasetSpec::validate() const {
     this->index.validate();
     for (const auto& column : this->columns)
         std::visit([](const auto& type) { type.validate(); }, column.second);
 }
 
-DatasetSpecV2& DatasetSpec::v2() {
-    return std::get<DatasetSpecV2>(this->data);
-}
-
-const DatasetSpecV2& DatasetSpec::v2() const {
-    return std::get<DatasetSpecV2>(this->data);
-}
-
-void DatasetSpec::validate() const {
-    if ((this->version.major == 1 && !std::holds_alternative<DatasetSpecV1>(this->data)) ||
-        (this->version.major == 2 && !std::holds_alternative<DatasetSpecV2>(this->data)))
-        throw std::invalid_argument("MPDS schema version and payload disagree");
-    if (this->version.major != 1 && this->version.major != 2)
-        throw std::invalid_argument("unsupported MPDS schema version");
-    if (this->version.major == 2) {
-        if (this->version.minor != 0)
-            throw std::invalid_argument("unsupported MPDS schema minor version");
-        this->v2().validate();
-    }
-}
-
 std::string DatasetSpec::serialize() const {
     this->validate();
-    if (const auto* v1 = std::get_if<DatasetSpecV1>(&this->data)) {
-        Json document = v1->fields;
-        document["version"] = this->version.to_string();
-        return document.dump();
-    }
-
-    const auto& spec = this->v2();
     Json document = Json::object();
-    document["version"] = this->version.to_string();
-    document["index"] = spec.index.serialize();
+    document["index"] = index.serialize();
     document["columns"] = Json::object();
-    for (const auto& [name, type] : spec.columns)
+    for (const auto& [name, type] : columns)
         document["columns"][name] = encode_dtype(type);
-    if (spec.user_data)
-        document["user_data"] = *spec.user_data;
     return document.dump();
 }
 
 namespace {
-DatasetSpecV2 parse_v2(const Json& document) {
+DatasetSpec parse_v2(const Json& document) {
     const auto& index = field(document, "index");
     const auto index_spec = IndexSpec::parse(index);
 
     const auto& columns = field(document, "columns");
     if (!columns.is_object())
         throw std::invalid_argument("MPDS columns must be an object");
-    DatasetSpecV2 spec;
+    DatasetSpec spec;
     spec.index = index_spec;
-    if (document.contains("user_data"))
-        spec.user_data = document.at("user_data");
     for (const auto& column : columns.items()) {
         auto name = std::string(column.key());
         spec.columns.emplace(std::move(name), decode_dtype(column.value()));
@@ -282,41 +245,16 @@ DatasetSpec DatasetSpec::parse(std::string_view serialized_spec) {
     auto version = document.contains("version")
                        ? DatasetVersion::parse(string_field(document, "version"))
                        : DatasetVersion{};
-    DatasetSpec result;
-    result.version = version;
-    switch (version.major) {
-    case 1: {
-        if (!field(document, "features").is_object())
-            throw std::invalid_argument("legacy MPDS features must be an object");
-        document.erase("version");
-        result.data = DatasetSpecV1{.fields = std::move(document)};
-        break;
-    }
-    case 2:
-        result.data = parse_v2(document);
-        break;
-    default:
-        throw UnsupportedError("unsupported MPDS schema version: " + version.to_string());
-    }
+    if (version.major != 2 || version.minor != 0)
+        throw std::invalid_argument("unsupported MPDS schema version: " + version.to_string());
+    auto result = parse_v2(document);
     result.validate();
     return result;
 }
 
-DatasetSpec DatasetSpec::normalize_v2() const {
-    if (this->version.major == 2)
-        return *this;
-    this->validate();
-    DatasetSpec result;
-    result.data = std::get<DatasetSpecV1>(this->data).to_v2();
-    return result;
-}
-
 std::optional<DataType> DatasetSpec::column_type(const std::string& column) const {
-    const auto* spec = std::get_if<DatasetSpecV2>(&this->data);
-    if (!spec)
-        return std::nullopt;
-    const auto found = spec->columns.find(column);
-    if (found == spec->columns.end())
+    const auto found = columns.find(column);
+    if (found == columns.end())
         return std::nullopt;
     return data_type(found->second);
 }

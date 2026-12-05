@@ -55,17 +55,11 @@ void check_frame(const Value& value, std::uint8_t expected) {
                 "Dataset returned the wrong or corrupted frame");
 }
 
-template <class Map> auto previous_sample(const Map& samples, Fraction timestamp) {
-    const auto after = samples.upper_bound(timestamp);
-    return after == samples.begin() ? samples.end() : std::prev(after);
-}
-
-void check_row(const Row& row, Fraction timestamp, ReadMode mode, const ExpectedFrames& a,
-               const ExpectedFrames& b) {
+void check_row(const std::map<std::string, Value>& row, Fraction timestamp,
+               const ExpectedFrames& a, const ExpectedFrames& b) {
     std::size_t expected_columns = 0;
     const auto check = [&](const char* name, const ExpectedFrames& frames) {
-        const auto found =
-            mode == ReadMode::Exact ? frames.find(timestamp) : previous_sample(frames, timestamp);
+        const auto found = frames.find(timestamp);
         require(row.contains(name) == (found != frames.end()),
                 "Dataset returned a missing or spurious column");
         if (found != frames.end()) {
@@ -98,18 +92,17 @@ void test_main(int, char**) {
             const auto tb = b_time(i);
             a.emplace(ta, a_pixel(i));
             b.emplace(tb, b_pixel(i));
-            writer->write(ta, {{"a", video_frame(a_pixel(i))}}).get();
-            writer->write(tb, {{"b", video_frame(b_pixel(i))}}).get();
+            writer->write_sample({ta, "a", video_frame(a_pixel(i))}).get();
+            writer->write_sample({tb, "b", video_frame(b_pixel(i))}).get();
         }
         writer->close().get();
     }
 
     // Verify decoded frames and their timestamps.
     auto reader = open_dataset(file);
-    const auto origins = reader->get_coord_range();
-    require(origins.at("a").first == a_time(0) && origins.at("b").first == b_time(0) &&
-                origins.at("a").first > Fraction{} && origins.at("b").first > Fraction{} &&
-                origins.at("a").first != origins.at("b").first,
+    const auto positions = collect_coords(*reader);
+    require(positions.size() == 2 * frame_count &&
+                positions.front().coord == std::min(a_time(0), b_time(0)),
             "Dataset did not preserve distinct nonzero column origins");
     std::vector<Fraction> queries;
     for (const auto& [timestamp, value] : a)
@@ -131,28 +124,30 @@ void test_main(int, char**) {
     std::mt19937 rng(784);
     for (int repeat = 0; repeat < 2; ++repeat) {
         std::shuffle(queries.begin(), queries.end(), rng);
-        for (const auto timestamp : queries) {
-            for (const auto mode : {ReadMode::Exact, ReadMode::Previous})
-                check_row(reader->read(timestamp, std::nullopt, mode).get(), timestamp, mode, a, b);
-        }
+        for (const auto timestamp : queries)
+            check_row(read_at(*reader, timestamp), timestamp, a, b);
     }
 
-    // Batch preserves request order and repeated timestamps, unlike read_range
-    // which yields actual stored samples in presentation order.
+    // Discrete selection returns existing positions in chronological order, once.
     const std::vector<Fraction> batch_times{
         b_time(frame_count - 1), a_time(0), b_time(8), a_time(18), b_time(8), Fraction(1, 100),
         a_time(frame_count - 1)};
-    for (const auto mode : {ReadMode::Exact, ReadMode::Previous}) {
-        const auto batch = reader->read_batch(batch_times, std::nullopt, mode).get();
-        require(batch.size() == batch_times.size(), "Dataset read_batch size changed");
-        for (std::size_t i = 0; i < batch.size(); ++i)
-            check_row(batch[i], batch_times[i], mode, a, b);
-        require(batch[2].size() == batch[4].size(),
-                "Repeated batch timestamp returned different columns");
-        for (const auto& [name, value] : batch[2])
-            require(image_bytes(value) == image_bytes(batch[4].at(name)),
-                    "Repeated batch timestamp returned different frames");
+    auto discrete = reader->read_samples({.coords = batch_times});
+    auto unique_times = batch_times;
+    std::sort(unique_times.begin(), unique_times.end());
+    unique_times.erase(std::unique(unique_times.begin(), unique_times.end()), unique_times.end());
+    for (const auto& time : unique_times) {
+        for (const auto& [name, frames] :
+             std::vector<std::pair<std::string, const ExpectedFrames*>>{{"a", &a}, {"b", &b}}) {
+            if (const auto it = frames->find(time); it != frames->end()) {
+                auto sample = discrete.next().get();
+                require(sample && sample->coord == time && sample->key == name,
+                        "Discrete selection returned a misplaced frame");
+                check_frame(sample->value, it->second);
+            }
+        }
     }
+    require(!discrete.next().get(), "Discrete selection yielded duplicate samples");
 
     struct ExpectedSample {
         Fraction timestamp;
@@ -180,11 +175,11 @@ void test_main(int, char**) {
                   return lhs.column < rhs.column;
               });
 
-    auto range = reader->read_range();
+    auto range = reader->read_samples();
     for (const auto& expected : expected_samples) {
         const auto sample = range.next().get();
         require(sample.has_value(), "Dataset range ended before the last frame");
-        require(sample->timestamp == expected.timestamp && sample->key == expected.column,
+        require(sample->coord == expected.timestamp && sample->key == expected.column,
                 "Dataset range returned a misplaced frame");
         check_frame(sample->value, expected.value);
     }
@@ -194,6 +189,6 @@ void test_main(int, char**) {
     // A fresh decoder session must not depend on state from earlier reads.
     auto reopened = open_dataset(file);
     for (const auto timestamp : {a_time(0), b_time(31), b_time(0), a_time(31), b_time(16)})
-        check_row(reopened->read(timestamp).get(), timestamp, ReadMode::Exact, a, b);
+        check_row(read_at(*reopened, timestamp), timestamp, a, b);
     reopened->close().get();
 }

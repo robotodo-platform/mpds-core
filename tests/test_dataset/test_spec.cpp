@@ -22,7 +22,6 @@ void test_main(int, char**) {
     using namespace mpds;
 
     DatasetSpec spec{
-        .data = DatasetSpecV2{
             .index = IndexSpec{IndexType::Fraction},
             .columns =
                 {
@@ -41,10 +40,10 @@ void test_main(int, char**) {
                     {"label", ScalarSpec{DataType::String}},
                     {"blob", ScalarSpec{DataType::Bytes}},
                 },
-        }};
+    };
     const auto json = spec.serialize();
     const auto document = nlohmann::ordered_json::parse(json);
-    assert(document.at("version") == "2.0.0");
+    assert(!document.contains("version"));
     assert(document.at("index").at("type") == "fraction");
     const auto& columns = document.at("columns");
     assert(columns.at("camera").at("format") == "rgb24");
@@ -57,35 +56,32 @@ void test_main(int, char**) {
     assert(!columns.at("any_tensor").contains("shape"));
     assert(!columns.at("any_tensor").contains("dtype"));
     const auto parsed = DatasetSpec::parse(json);
-    assert(parsed.v2().index.type == IndexType::Fraction);
-    assert(parsed.v2().columns == spec.v2().columns);
-    assert(parsed.version == DatasetVersion::parse("2.0.0"));
-    assert(parsed.version.to_string() == "2.0.0");
+    assert(parsed.index.type == IndexType::Fraction);
+    assert(parsed.columns == spec.columns);
+    assert(DatasetVersion::parse("2.0.0").to_string() == "2.0.0");
     // All standard index declarations are valid schema, regardless of which
     // logical index domains the Dataset runtime currently implements.
     for (const auto& index : {R"({"type":"fraction"})", R"({"type":"int"})",
                               R"({"type":"datetime","precision":"ms"})",
-                              R"({"type":"timedelta","precision":"ns","user_data":{}})"}) {
+                              R"({"type":"timedelta","precision":"ns"})"}) {
         const auto schema = DatasetSpec::parse(
             std::string(R"({"version":"2.0.0","index":)") + index + R"(,"columns":{}})");
-        assert(DatasetSpec::parse(schema.serialize()).v2().index == schema.v2().index);
+        assert(DatasetSpec::parse(schema.serialize()).index == schema.index);
     }
     assert(
         DatasetSpec::parse(
             R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"shape_only":{"type":"tensor","shape":[3]},"dtype_only":{"type":"tensor","dtype":"float32"}}})")
-            .v2()
-            .columns.size() == 2);
+                    .columns.size() == 2);
 
     // Image schema fields are independently optional, with no inferred defaults.
     DatasetSpec partial{
-        .data = DatasetSpecV2{
             .columns =
                 {
                     {"none", ImageSpec{}},
                     {"shape_only", ImageSpec{.shape = std::vector<std::size_t>{32, 48, 3}}},
                     {"format_only", ImageSpec{.format = ImageFormat::L}},
                 },
-        }};
+    };
     const auto partial_json = partial.serialize();
     const auto partial_columns = nlohmann::ordered_json::parse(partial_json).at("columns");
     assert(!partial_columns.at("none").contains("shape"));
@@ -95,7 +91,7 @@ void test_main(int, char**) {
     assert(!partial_columns.at("shape_only").contains("format"));
     assert(partial_columns.at("format_only").at("format") == "gray");
     assert(!partial_columns.at("format_only").contains("shape"));
-    assert(DatasetSpec::parse(partial_json).v2().columns == partial.v2().columns);
+    assert(DatasetSpec::parse(partial_json).columns == partial.columns);
     assert(ImageFormat::RGB == ImageFormat::RGB24);
     assert(ImageFormat::L == ImageFormat::GRAY8);
     ImageSpec{}.validate();
@@ -113,9 +109,8 @@ void test_main(int, char**) {
     });
     rejects([] { ImageSpec{.format = static_cast<ImageFormat>(255)}.validate(); });
     rejects([] {
-        DatasetSpec{
-            .data = DatasetSpecV2{.columns = {{"invalid",
-                                               ImageSpec{.shape = std::vector<std::size_t>{8}}}}}}
+        DatasetSpec{.columns = {{"invalid",
+                                               ImageSpec{.shape = std::vector<std::size_t>{8}}}}}
             .serialize();
     });
 
@@ -157,36 +152,17 @@ void test_main(int, char**) {
             "some_state": {"type": "object"}
         }
     })");
-    assert(example.v2().columns.size() == 2);
-    const auto& camera_type = example.v2().columns.at("some_camera");
-    const auto& state_type = example.v2().columns.at("some_state");
+    assert(example.columns.size() == 2);
+    const auto& camera_type = example.columns.at("some_camera");
+    const auto& state_type = example.columns.at("some_state");
     const DataSpec expected_camera =
         ImageSpec{.shape = std::vector<std::size_t>{480, 640, 3}, .format = ImageFormat::RGB24};
     assert(camera_type == expected_camera);
     assert(state_type == DataSpec{ScalarSpec{DataType::Object}});
-    assert(DatasetSpec::parse(example.serialize()).v2().columns == example.v2().columns);
-
-    const auto with_user_data = DatasetSpec::parse(R"({
-        "index": {"type": "fraction", "user_data": {"unit": "seconds"}},
-        "columns": {
-            "state": {"type": "object", "user_data": {"description": "opaque payload"}},
-            "image": {"type": "image", "user_data": {"position": "front"}},
-            "tensor": {"type": "tensor", "user_data": {"units": ["m", null]}}
-        },
-        "user_data": {"source": "test", "tags": [1, null, true]}
-    })");
-    const auto user_data_roundtrip = nlohmann::ordered_json::parse(with_user_data.serialize());
-    assert(user_data_roundtrip.at("version") == "2.0.0");
-    assert(user_data_roundtrip.at("index").at("user_data").at("unit") == "seconds");
-    assert(user_data_roundtrip.at("columns").at("state").at("user_data").at("description") ==
-           "opaque payload");
-    assert(user_data_roundtrip.at("columns").at("image").at("user_data").at("position") == "front");
-    assert(user_data_roundtrip.at("columns").at("tensor").at("user_data").at("units").size() == 2);
-    assert(user_data_roundtrip.at("user_data").at("source") == "test");
-    assert(user_data_roundtrip.at("user_data").at("tags").size() == 3);
+    assert(DatasetSpec::parse(example.serialize()).columns == example.columns);
 
     // V1 is parsed as V1, then explicitly normalized; its track binding is separate.
-    const auto imported = DatasetSpec::parse(R"({
+    const DatasetSpecV1 legacy{.fields = Object::parse(R"({
         "version": "1.1.0",
         "features": {
             "camera": {"type": "video/mp4", "index": 3, "image.mode": "RGB"},
@@ -194,9 +170,7 @@ void test_main(int, char**) {
             "array": {"type": "application/vnd.mpds.arraycodec", "index": 2},
             "numpy": {"type": "application/x-npy", "index": 4}
         }
-    })");
-    assert((imported.version == DatasetVersion{1, 1, 0}));
-    const auto& legacy = std::get<DatasetSpecV1>(imported.data);
+    })")};
     const auto converted = legacy.to_v2();
     assert(converted.columns.size() == 4);
     assert(converted.columns.at("camera") == DataSpec{ImageSpec{.format = ImageFormat::RGB}});
@@ -210,11 +184,9 @@ void test_main(int, char**) {
     assert(bindings.at("array").codec_uri == "urn:mpds:arraycodec");
     assert(bindings.at("numpy").track_index == 4);
     assert(bindings.at("numpy").codec_uri == "urn:mpds:npy:v1");
-    assert(nlohmann::ordered_json::parse(imported.serialize()).at("version") == "1.1.0");
 
-    const auto unnamed = DatasetSpec::parse(
-        R"({"version":"1.1.0","features":{"":{"type":"application/json","index":0}}})");
-    const auto& unnamed_v1 = std::get<DatasetSpecV1>(unnamed.data);
+    const DatasetSpecV1 unnamed_v1{.fields = Object::parse(
+        R"({"version":"1.1.0","features":{"":{"type":"application/json","index":0}}})")};
     assert(unnamed_v1.to_v2().columns.contains(""));
     assert(unnamed_v1.resolve_legacy_column_options().contains(""));
 

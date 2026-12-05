@@ -23,8 +23,6 @@ ImageSpec ImageSpec::parse(const nlohmann::ordered_json& value) {
         parse_data_type(value.at("type").get<std::string>()) != DataType::Image)
         throw std::invalid_argument("invalid MPDS image specification");
     ImageSpec spec;
-    if (value.contains("user_data"))
-        spec.user_data = value.at("user_data");
     if (value.contains("shape"))
         spec.shape = parse_shape(value.at("shape"));
     if (value.contains("format")) {
@@ -51,8 +49,6 @@ nlohmann::ordered_json ImageSpec::serialize() const {
     validate();
     auto result = nlohmann::ordered_json::object();
     result["type"] = "image";
-    if (user_data)
-        result["user_data"] = *user_data;
     if (shape)
         result["shape"] = serialize_shape(*shape);
     if (format) {

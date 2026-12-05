@@ -13,7 +13,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <exception>
 #include <filesystem>
 #include <map>
@@ -42,18 +41,33 @@ namespace mpds {
 class DatasetCodecRegistry;
 
 using Timestamp = utils::Fraction;
-using Row = std::unordered_map<std::string, Value>;
 
 // One stored sample from one Dataset column.
 struct DatasetSample {
-    Timestamp timestamp;
+    Timestamp coord;
     std::string key;
     Value value;
 };
 
-// Exact requires a sample at the requested timestamp. Previous selects the
-// latest sample at or before it independently for each selected column.
-enum class ReadMode { Exact, Previous };
+struct SampleCoord {
+    Timestamp coord;
+    std::string key;
+    bool operator==(const SampleCoord&) const = default;
+};
+
+struct Interval {
+    std::optional<Timestamp> begin;
+    std::optional<Timestamp> end;
+    bool include_begin = true;
+    bool include_end = false;
+};
+
+using CoordSelection = std::variant<Interval, std::vector<Timestamp>>;
+
+struct Selection {
+    std::optional<CoordSelection> coords;
+    std::optional<std::vector<std::string>> keys;
+};
 
 struct ColumnCreateOptions {
     std::optional<std::string> encoder;
@@ -67,6 +81,7 @@ struct ColumnCreateOptions {
 
 struct CreateOptions {
     DatasetSpec spec;
+    std::optional<Object> userdata;
     std::map<std::string, ColumnCreateOptions> column_options;
     std::shared_ptr<const DatasetCodecRegistry> codec_registry;
     // Default data placement device; per-column device wins.
@@ -102,28 +117,19 @@ class Dataset {
     Dataset& operator=(const Dataset&) = delete;
 
     const DatasetSpec& spec() const noexcept;
-    utils::Task<void> write(Timestamp timestamp, Row values);
-    // Deferred operations own their input collections.
-    utils::Task<Row> read(Timestamp timestamp,
-                          std::optional<std::vector<std::string>> columns = std::nullopt,
-                          ReadMode mode = ReadMode::Exact);
+    // Application-owned JSON value; writable until the writer is closed.
+    std::optional<Object> userdata() const;
+    void set_userdata(std::optional<Object> value);
+    utils::Task<void> write_sample(DatasetSample sample);
+    class AsyncIterator;
 
-    // Metadata-only queries over stored coordinates, per selected column.
-    std::map<std::string, std::size_t>
-    count(std::optional<Timestamp> begin = {}, std::optional<Timestamp> end = {},
-          bool include_begin = true, bool include_end = true,
-          std::optional<std::vector<std::string>> columns = std::nullopt);
-    std::map<std::string, std::pair<Timestamp, Timestamp>>
-    get_coord_range(std::optional<Timestamp> begin = {}, std::optional<Timestamp> end = {},
-                    bool include_begin = true, bool include_end = true,
-                    std::optional<std::vector<std::string>> columns = std::nullopt);
-
-    class AsyncIterator {
+    class CoordIterator {
       public:
-        utils::Task<std::optional<DatasetSample>> next();
+        utils::Task<std::optional<SampleCoord>> next();
 
       private:
         friend class Dataset;
+        friend class AsyncIterator;
 
         struct NextState {
             std::atomic_flag active = ATOMIC_FLAG_INIT;
@@ -136,21 +142,33 @@ class Dataset {
             std::size_t count;
         };
 
-        AsyncIterator(Dataset* owner, std::vector<TrackCursor> tracks);
+        CoordIterator(Dataset* owner, Selection selection);
+        void select_interval(const Interval& interval);
+        std::optional<SampleCoord> next_impl();
         Dataset* owner_;
+        Selection selection_;
         std::vector<TrackCursor> tracks_;
+        std::size_t next_discrete_ = 0;
         std::shared_ptr<NextState> next_state_ = std::make_shared<NextState>();
     };
 
-    // Lazily traverses actual samples in [begin, end). Samples from different
-    // columns are returned independently; no timestamps or rows are synthesized.
-    AsyncIterator read_range(std::optional<Timestamp> begin = {}, std::optional<Timestamp> end = {},
-                             std::optional<std::vector<std::string>> columns = std::nullopt,
-                             bool include_begin = true, bool include_end = false);
-    utils::Task<std::vector<Row>>
-    read_batch(std::vector<Timestamp> timestamps,
-               std::optional<std::vector<std::string>> columns = std::nullopt,
-               ReadMode mode = ReadMode::Exact);
+    class AsyncIterator {
+      public:
+        utils::Task<std::optional<DatasetSample>> next();
+
+      private:
+        friend class Dataset;
+        explicit AsyncIterator(CoordIterator coords) : coords_(std::move(coords)) {}
+        CoordIterator coords_;
+        std::optional<SampleCoord> pending_;
+    };
+
+    // Both iterators traverse selected sample positions in coordinate/key order.
+    // Discrete coordinates are sorted and deduplicated. Empty keys/coords select nothing.
+    // Keep the dataset and iterator alive until all next() tasks complete.
+    AsyncIterator read_samples(Selection selection = {});
+    CoordIterator read_coords(Selection selection = {});
+
     utils::Task<void> close();
 
   private:
@@ -162,37 +180,30 @@ class Dataset {
                      std::optional<codecs::CodecConfig> config_override = {});
     void _open_v1(const DatasetSpecV1& spec, const OpenOptions& options,
                   std::shared_ptr<const DatasetCodecRegistry> registry);
-    void _open_v2(const DatasetSpecV2& spec, const OpenOptions& options,
+    void _open_v2(const DatasetSpec& spec, const OpenOptions& options,
                   std::shared_ptr<const DatasetCodecRegistry> registry);
     void set_schema(DatasetSpec spec);
     Dataset();
-    utils::Task<Row> read_impl(Timestamp timestamp, std::optional<std::vector<std::string>> columns,
-                               ReadMode mode);
     std::map<std::string, std::pair<std::size_t, std::size_t>>
     index_bounds(std::optional<Timestamp> begin, std::optional<Timestamp> end, bool include_begin,
                  bool include_end, std::optional<std::vector<std::string>> columns);
     void begin_operation();
     void finish_operation();
     void abandon_close();
-    utils::Task<void> acquire_write();
-    void cancel_write(std::uint64_t ticket);
-    void release_write();
     std::unique_ptr<container::MP4Container> storage_;
     mutable std::mutex state_mutex_;
     std::shared_ptr<utils::AsyncEvent> state_changed_;
     std::size_t active_operations_ = 0;
     bool closing_ = false;
     bool close_in_progress_ = false;
-    bool write_active_ = false;
-    std::uint64_t next_write_ticket_ = 0;
-    std::deque<std::uint64_t> write_waiters_;
     std::exception_ptr close_error_;
     DatasetSpec spec_;
+    std::optional<Object> userdata_;
     std::map<std::string, DataSpec> columns_;
     std::unordered_map<std::string, std::unique_ptr<container::MP4TrackEncoder>> writers_;
     std::unordered_map<std::string, std::unique_ptr<container::MP4TrackDecoder>> readers_;
     bool closed_ = false;
-    bool writer_failed_ = false;
+    std::atomic<bool> writer_failed_ = false;
 };
 
 } // namespace mpds

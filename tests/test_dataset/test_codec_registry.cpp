@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "mpds/codecs/data_json.hpp"
-#include "mpds/dataset.hpp"
+#include "../support/dataset_test_support.hpp"
 #include "mpds/dataset/codec_registry.hpp"
 #include "mpds/utils/io.hpp"
 
@@ -8,6 +8,7 @@
 #include <memory>
 
 using namespace mpds;
+using namespace mpds::test;
 
 void test_main(int, char**) {
     // A registered user-selected codec must round-trip through the public
@@ -47,13 +48,13 @@ void test_main(int, char**) {
     auto file = std::make_shared<utils::MemoryFile>();
     const Object source = Object::parse(R"({"label":"café","items":[true,null,12]})");
     CreateOptions create;
-    create.spec.v2().columns.emplace(
+    create.spec.columns.emplace(
         "annotations", ScalarSpec{DataType::Object});
     create.codec_registry = registry;
     create.column_options["annotations"].encoder = "example:json";
     {
         auto writer = Dataset::create(file, std::move(create)).get();
-        writer->write(Timestamp(0, 1), {{"annotations", source}}).get();
+        writer->write_sample({{0, 1}, "annotations", source}).get();
         writer->close().get();
     }
 
@@ -62,33 +63,33 @@ void test_main(int, char**) {
     open.column_options["annotations"].decoder = "example:json";
     {
         auto reader = Dataset::open(file, std::move(open)).get();
-        assert(std::get<Object>(reader->read(Timestamp(0, 1)).get().at("annotations")) == source);
+        assert(std::get<Object>(read_at(*reader, Timestamp(0, 1)).at("annotations")) == source);
         reader->close().get();
     }
 
     // A stored self-describing format remains readable by default without
     // re-registering or specifying the user-selected implementation.
     auto reader = Dataset::open(file).get();
-    assert(std::get<Object>(reader->read(Timestamp(0, 1)).get().at("annotations")) == source);
+    assert(std::get<Object>(read_at(*reader, Timestamp(0, 1)).at("annotations")) == source);
     reader->close().get();
 
     // A specified empty selector must not fall back to the default backend.
     registry->register_default_encoder(DataType::Object, "not-registered");
     auto empty_selector_file = std::make_shared<utils::MemoryFile>();
     CreateOptions selected;
-    selected.spec.v2().columns.emplace(
+    selected.spec.columns.emplace(
         "annotations", ScalarSpec{DataType::Object});
     selected.codec_registry = registry;
     selected.column_options["annotations"].encoder = "";
     {
         auto writer = Dataset::create(empty_selector_file, std::move(selected)).get();
-        writer->write(Timestamp(0, 1), {{"annotations", source}}).get();
+        writer->write_sample({{0, 1}, "annotations", source}).get();
         writer->close().get();
     }
     OpenOptions selected_open;
     selected_open.codec_registry = registry;
     selected_open.column_options["annotations"].decoder = "";
     auto selected_reader = Dataset::open(empty_selector_file, std::move(selected_open)).get();
-    assert(std::get<Object>(selected_reader->read(Timestamp(0, 1)).get().at("annotations")) == source);
+    assert(std::get<Object>(read_at(*selected_reader, Timestamp(0, 1)).at("annotations")) == source);
     selected_reader->close().get();
 }

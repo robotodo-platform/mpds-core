@@ -51,7 +51,7 @@ double run_once(std::size_t tracks, int bframes) {
         {"key-int-max", "16"}};
     for (std::size_t track = 0; track < tracks; ++track) {
         const auto name = "camera" + std::to_string(track);
-        options.spec.v2().columns.emplace(name, mpds::ImageSpec{.format = mpds::ImageFormat::RGB});
+        options.spec.columns.emplace(name, mpds::ImageSpec{.format = mpds::ImageFormat::RGB});
         options.column_options.emplace(
             name, mpds::ColumnCreateOptions{.encoder = "gstreamer:x264enc",
                                             .encoder_options = encoder_options,
@@ -61,11 +61,10 @@ double run_once(std::size_t tracks, int bframes) {
     auto dataset = mpds::Dataset::create(file, std::move(options)).get();
     const auto begin = Clock::now();
     for (std::size_t frame = 0; frame < frame_count; ++frame) {
-        mpds::Row row;
         for (std::size_t track = 0; track < tracks; ++track)
-            row.emplace("camera" + std::to_string(track), frames[track][frame % warm_frames]);
-        dataset->write(mpds::Timestamp(static_cast<std::int64_t>(frame), fps), std::move(row))
-            .get();
+            dataset->write_sample({mpds::Timestamp(static_cast<std::int64_t>(frame), fps),
+                                   "camera" + std::to_string(track),
+                                   frames[track][frame % warm_frames]}).get();
     }
     dataset->close().get();
     const auto elapsed = std::chrono::duration<double>(Clock::now() - begin).count();

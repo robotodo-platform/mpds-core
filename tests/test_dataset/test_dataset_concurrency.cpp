@@ -57,8 +57,7 @@ class Pause {
     bool entered_ = false;
 };
 
-// Hold a writer after it acquires the Dataset row gate. Validation rejects
-// this image before submitting it to any codec.
+// Hold a sample in schema validation before submitting it to a codec.
 class PausingInvalidImage final : public Image {
   public:
     explicit PausingInvalidImage(Pause& pause) : pause_(pause) {}
@@ -124,41 +123,30 @@ void test_main(int, char**) {
     CreateOptions create;
     create.spec = video_schema({"front", "rear"});
     // The invalid-image gate below deliberately exercises shape validation.
-    create.spec.v2().columns.at("front") =
+    create.spec.columns.at("front") =
         ImageSpec{.shape = std::vector<std::size_t>{video_height, video_width},
                   .format = ImageFormat::L};
     auto writer = Dataset::create(file, std::move(create)).get();
 
-    // Cancel an actual waiter while a previous write owns the FIFO row gate.
-    // The first input fails schema validation before any codec side effects.
+    // A paused invalid sample must not block writes to independent columns.
     Pause write_pause;
     write_pause.arm();
-    Row invalid{{"front",
-                 std::shared_ptr<const Image>(std::make_shared<PausingInvalidImage>(write_pause))}};
-    auto first_write = writer->write(Timestamp(0, 25), std::move(invalid));
+    auto first_write = writer->write_sample({{0, 25}, "front",
+        std::shared_ptr<const Image>(std::make_shared<PausingInvalidImage>(write_pause))});
     std::thread writer_thread([&] { first_write.start(); });
     write_pause.wait_until_blocked();
-
-    auto cancelled_write = std::make_unique<utils::Task<void>>(
-        writer->write(Timestamp(1, 25), {{"front", video_frame(21)}}));
-    cancelled_write->start();
-    assert(!cancelled_write->ready());
-    cancelled_write.reset();
-
+    writer->write_sample({{0, 25}, "rear", video_frame(80)}).get();
     write_pause.release();
     writer_thread.join();
     rejects([&] { first_write.get(); });
-    writer->write(Timestamp(0, 25), {{"front", video_frame(20)}, {"rear", video_frame(80)}}).get();
+    writer->write_sample({{0, 25}, "front", video_frame(20)}).get();
 
-    // Ordered partial-row submissions and MP4 round-trip after cancellation.
     std::vector<utils::Task<void>> writes;
-    writes.reserve(frame_count - 1);
     for (std::size_t i = 1; i < frame_count; ++i) {
-        Row row{{"front", video_frame(static_cast<std::uint8_t>(20 + i))}};
+        const Timestamp coord(static_cast<std::int64_t>(i), 25);
+        writes.emplace_back(writer->write_sample({coord, "front", video_frame(20 + i)}));
         if (i % 2 == 0)
-            row.emplace("rear", video_frame(static_cast<std::uint8_t>(80 + i)));
-        writes.emplace_back(
-            writer->write(Timestamp(static_cast<std::int64_t>(i), 25), std::move(row)));
+            writes.emplace_back(writer->write_sample({coord, "rear", video_frame(80 + i)}));
     }
     for (auto& write : writes)
         write.start();
@@ -168,7 +156,7 @@ void test_main(int, char**) {
     for (auto& write : writes)
         write.get();
     write_close.get();
-    rejects([&] { writer->write(Timestamp(25, 25), {{"front", video_frame(1)}}).get(); });
+    rejects([&] { writer->write_sample({{25, 25}, "front", video_frame(1)}).get(); });
 
     Pause read_pause;
     auto source = std::make_shared<PausingFile>(file, read_pause);
@@ -176,13 +164,13 @@ void test_main(int, char**) {
 
     // A destroyed unstarted read must not acquire a Dataset operation lease.
     {
-        auto cancelled_read =
-            std::make_unique<utils::Task<Row>>(reader->read(Timestamp(0, 25)));
+        auto stream = reader->read_samples();
+        auto cancelled_read = stream.next();
     }
 
     // Iterator concurrent next() calls must reject overlap while one is
     // genuinely blocked on sample I/O.
-    auto range = reader->read_range();
+    auto range = reader->read_samples();
     auto first_next = range.next();
     auto overlapping_next = range.next();
     read_pause.arm();
@@ -193,14 +181,19 @@ void test_main(int, char**) {
     read_pause.release();
     range_thread.join();
     const auto first_sample = first_next.get();
-    assert(first_sample && first_sample->timestamp == Timestamp(0, 25) &&
+    assert(first_sample && first_sample->coord == Timestamp(0, 25) &&
            first_sample->key == "front");
 
-    // Parallel reads on independent decoder contexts and the same MP4 index.
-    std::vector<utils::Task<Row>> reads;
-    reads.reserve(frame_count);
+    // Parallel reads on independent iterators sharing the same MP4 index.
+    std::vector<Dataset::AsyncIterator> streams;
+    streams.reserve(frame_count);
     for (std::size_t i = 0; i < frame_count; ++i)
-        reads.emplace_back(reader->read(Timestamp(static_cast<std::int64_t>(i), 25)));
+        streams.emplace_back(reader->read_samples({
+            .coords = std::vector<Timestamp>{{static_cast<std::int64_t>(i), 25}},
+            .keys = std::vector<std::string>{"front"}}));
+    std::vector<utils::Task<std::optional<DatasetSample>>> reads;
+    for (auto& stream : streams)
+        reads.emplace_back(stream.next());
     std::barrier read_start(static_cast<std::ptrdiff_t>(reads.size()));
     std::vector<std::thread> starters;
     starters.reserve(reads.size());
@@ -211,31 +204,28 @@ void test_main(int, char**) {
             reads[i].start();
         });
     read_pause.wait_until_blocked();
-
     read_pause.release();
     for (auto& starter : starters)
         starter.join();
     for (std::size_t i = 0; i < reads.size(); ++i) {
-        const auto row = reads[i].get();
-        assert(row.contains("front"));
-        check_pixel(row.at("front"), static_cast<std::uint8_t>(20 + i));
-        if (i % 2 == 0) {
-            assert(row.contains("rear"));
-            check_pixel(row.at("rear"), static_cast<std::uint8_t>(80 + i));
-        } else {
-            assert(!row.contains("rear"));
-        }
+        const auto sample = reads[i].get();
+        assert(sample && sample->key == "front" &&
+               sample->coord == Timestamp(static_cast<std::int64_t>(i), 25));
+        check_pixel(sample->value, static_cast<std::uint8_t>(20 + i));
+        assert(!streams[i].next().get());
     }
+    for (std::size_t i = 0; i < frame_count; i += 2)
+        check_pixel(read_at(*reader, Timestamp(i, 25)).at("rear"), 80 + i);
     reader->close().get();
-    rejects([&] { reader->read(Timestamp(0, 25)).get(); });
+    rejects([&] { reader->read_samples(); });
 
     // A cancelled close leader hands responsibility to another close caller,
     // even though a sample read remains blocked in the underlying FileIO.
     auto retry_reader = Dataset::open(source).get();
     read_pause.arm();
-    auto pending_read =
-        std::make_unique<utils::Task<Row>>(retry_reader->read(Timestamp(0, 25)));
-    std::thread pending_thread([&] { pending_read->start(); });
+    auto pending_stream = retry_reader->read_samples();
+    auto pending_read = pending_stream.next();
+    std::thread pending_thread([&] { pending_read.start(); });
     read_pause.wait_until_blocked();
 
     auto cancelled_close = std::make_unique<utils::Task<void>>(retry_reader->close());
@@ -246,7 +236,7 @@ void test_main(int, char**) {
 
     read_pause.release();
     pending_thread.join();
-    assert(pending_read->get().contains("front"));
+    assert(pending_read.get()->key == "front");
     replacement_close->get();
-    rejects([&] { retry_reader->read(Timestamp(0, 25)).get(); });
+    rejects([&] { retry_reader->read_samples(); });
 }
