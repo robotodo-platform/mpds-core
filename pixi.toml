@@ -12,5 +12,5 @@ vcs_versioning = "==2.6.0"
 clang-format = "*"
 
 [tasks]
-build = 'rattler-build build --experimental -c robotodo-platform/label/dev -c conda-forge --variant "mpds_version=$(vcs-versioning)" --output-dir dist'
+build = 'rattler-build build --experimental -c robotodo-platform/label/dev -c conda-forge --variant "mpds_version=$(vcs-versioning)" --variant "mpds_build_number=$(date +%s)" --output-dir dist'
 format = "clang-format -i include/**/*.hpp src/**/*.hpp src/**/*.cpp tests/**/*.hpp tests/**/*.cpp"

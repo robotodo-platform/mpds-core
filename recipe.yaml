@@ -4,7 +4,7 @@ recipe:
   version: ${{ mpds_version }}
 
 build:
-  number: 10
+  number: ${{ mpds_build_number }}
   string: ${{ "portable_" if mpds_variant == "portable" else "" }}${{ hash }}_${{ build_number }}
   variant:
     down_prioritize_variant: ${{ 1 if mpds_variant == "portable" else 0 }}
@@ -20,7 +20,7 @@ outputs:
       submodules: false
 
     build:
-      number: 0
+      number: ${{ mpds_build_number }}
       string: h${{ hash }}_${{ build_number }}
       variant:
         down_prioritize_variant: 0

@@ -48,7 +48,9 @@ pixi run build
 ```
 
 Distributable package versions are derived from Git history and tags by
-`vcs-versioning` and passed as a required Rattler-build variant.
+`vcs-versioning` and passed as a required Rattler-build variant. The build
+number is the Unix timestamp at the start of the build, shared by all
+outputs to avoid overwriting local packages.
 
 Rattler-build installs each generated runtime/development package pair into
 an isolated test environment and runs the standalone consumer tests as part of
