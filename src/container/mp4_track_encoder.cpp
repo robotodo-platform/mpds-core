@@ -44,10 +44,10 @@ utils::Fraction rescale_codec_time(utils::Fraction value, std::int64_t timescale
 
 } // namespace
 
-MP4TrackEncoder::MP4TrackEncoder(MP4Container& container, TrackIndex track_index,
-                                 codecs::Encoder encoder, utils::Fraction time_base)
-    : container_(container), track_index_(track_index), encoder_(std::move(encoder)),
-      time_base_(time_base),
+MP4TrackEncoder::MP4TrackEncoder(MP4Container& container, std::string title,
+                                 codecs::Encoder encoder, std::optional<utils::Fraction> time_base)
+    : container_(container), encoder_(std::move(encoder)),
+      time_base_(time_base.value_or(utils::Fraction(1, MP4Container::DefaultTimescale))),
       state_changed_(std::make_shared<utils::AsyncEvent>()) {
     std::visit(
         [](const auto& encoder) {
@@ -55,6 +55,21 @@ MP4TrackEncoder::MP4TrackEncoder(MP4Container& container, TrackIndex track_index
                 throw std::invalid_argument("track encoder requires an encoder");
         },
         this->encoder_);
+    const auto timescale = time_base_.denominator();
+    if (time_base_.numerator() <= 0)
+        throw std::invalid_argument("MP4 track time base must be positive");
+    if (timescale > std::numeric_limits<std::uint32_t>::max())
+        throw std::overflow_error("MP4 track clock cannot represent the requested time base");
+    const auto kind = std::holds_alternative<std::unique_ptr<VideoEncoder>>(encoder_)
+                          ? TrackKind::Video
+                          : TrackKind::Data;
+    if (auto* data = std::get_if<std::unique_ptr<codecs::DataEncoder>>(&encoder_))
+        (*data)->configure();
+    track_index_ = container_.add_track({
+        .title = std::move(title),
+        .kind = kind,
+        .timescale = static_cast<std::uint32_t>(timescale),
+    });
 }
 
 MP4TrackEncoder::~MP4TrackEncoder() {

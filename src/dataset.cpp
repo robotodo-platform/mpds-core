@@ -10,8 +10,10 @@
 #include <algorithm>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <stdexcept>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -21,9 +23,10 @@ using utils::Fraction;
 namespace {
 
 void require_supported_index(const DatasetSpec& spec) {
-    if (spec.index.type != IndexType::Fraction)
+    const auto type = std::get<ScalarSpec>(spec.index).type;
+    if (type != DataType::Fraction)
         throw UnsupportedError("MPDS Dataset index type is not implemented: " +
-                               spec.index.serialize().at("type").get<std::string>());
+                               std::string(data_type_name(type)));
 }
 
 void validate_value(const DataSpec& spec, const Value& value) {
@@ -133,29 +136,58 @@ void Dataset::set_userdata(std::optional<Object> value) {
     this->userdata_ = std::move(value);
 }
 
-void Dataset::_open_v1(const DatasetSpecV1& spec, const OpenOptions& options,
-                       std::shared_ptr<const DatasetCodecRegistry> registry) {
-    const auto bindings = spec.resolve_legacy_column_options();
+namespace {
+namespace legacy {
+
+struct V1ColumnInfo {
+    std::size_t track_index;
+    std::optional<std::string> codec_uri;
+};
+
+std::map<std::string, V1ColumnInfo> _resolve_v1_column_info(const Object& fields) {
+    std::map<std::string, V1ColumnInfo> result;
+    std::unordered_set<std::size_t> assigned;
+    for (const auto& entry : fields.at("features").items()) {
+        const auto& feature = entry.value();
+        const auto& value = feature.at("index");
+        if (!value.is_number_integer() ||
+            (!value.is_number_unsigned() && value.get<std::int64_t>() < 0))
+            throw std::invalid_argument("legacy MPDS track index must be a nonnegative integer");
+        const auto index = value.get<std::uint64_t>();
+        if (index > std::numeric_limits<std::size_t>::max())
+            throw std::invalid_argument("legacy MPDS track index is out of range");
+        if (!assigned.insert(static_cast<std::size_t>(index)).second)
+            throw std::invalid_argument("multiple legacy MPDS features reference one track");
+        const auto type = feature.at("type").get<std::string>();
+        V1ColumnInfo setting{.track_index = static_cast<std::size_t>(index)};
+        if (type == "application/json")
+            setting.codec_uri = "urn:ietf:rfc:8259";
+        else if (type == "application/vnd.mpds.arraycodec")
+            setting.codec_uri = "urn:mpds:arraycodec";
+        else if (type == "application/x-npy")
+            setting.codec_uri = "urn:mpds:npy:v1";
+        result.emplace(entry.key(), std::move(setting));
+    }
+    return result;
+}
+
+void _open_v1(const DatasetSpec& spec, const OpenOptions& options, auto&& open_column) {
+    const auto bindings = _resolve_v1_column_info(*spec.raw_fields);
     for (const auto& [name, setting] : options.column_options)
-        if (!this->spec_.columns.contains(name))
+        if (!spec.columns.contains(name))
             throw std::invalid_argument("unknown MPDS column option: " + name);
 
-    const auto tracks = this->storage_->tracks();
-    for (const auto& [name, dtype] : this->spec_.columns) {
+    for (const auto& [name, dtype] : spec.columns) {
         const auto& binding = bindings.at(name);
-        if (binding.track_index >= tracks.size())
-            throw std::invalid_argument("legacy MPDS track index is out of range");
-        const auto expected_kind = std::holds_alternative<ImageSpec>(dtype)
-                                       ? container::TrackKind::Video
-                                       : container::TrackKind::Data;
-        if (tracks[binding.track_index].kind != expected_kind)
-            throw std::invalid_argument("legacy MPDS feature maps to the wrong track kind");
         std::optional<codecs::CodecConfig> config;
         if (binding.codec_uri)
             config = codecs::DataConfig{.codec_uri = *binding.codec_uri};
-        this->open_column(name, dtype, binding.track_index, options, registry, std::move(config));
+        open_column(name, dtype, binding.track_index, std::move(config));
     }
 }
+
+} // namespace legacy
+} // namespace
 
 void Dataset::_open_v2(const DatasetSpec& spec, const OpenOptions& options,
                        std::shared_ptr<const DatasetCodecRegistry> registry) {
@@ -180,20 +212,15 @@ utils::Task<std::unique_ptr<Dataset>> Dataset::create(const std::filesystem::pat
 
 utils::Task<std::unique_ptr<Dataset>> Dataset::create(std::shared_ptr<utils::FileIO> file,
                                                       CreateOptions options) {
-    if (!file)
-        throw std::invalid_argument("Dataset requires a non-null FileIO");
     options.spec.validate();
     require_supported_index(options.spec);
-    // Validate every option before creating an MP4 track.
-    for (const auto& [name, setting] : options.column_options) {
-        const auto entry = options.spec.columns.find(name);
-        if (entry == options.spec.columns.end())
+    for (const auto& [name, setting] : options.column_options)
+        if (!options.spec.columns.contains(name))
             throw std::invalid_argument("unknown MPDS column option: " + name);
-        if (setting.time_base &&
-            (setting.time_base->numerator() <= 0 || setting.time_base->denominator() > UINT32_MAX))
-            throw std::invalid_argument("invalid MPDS column time_base: " + name);
-    }
     auto spec = std::move(options.spec);
+    if (spec.version.major == 1)
+        spec.version = DatasetVersion{};
+    spec.raw_fields.reset();
     auto dataset = std::unique_ptr<Dataset>(new Dataset());
     dataset->storage_ = std::make_unique<container::MP4Container>(
         std::move(file), container::MP4Container::Mode::Write);
@@ -212,41 +239,27 @@ utils::Task<std::unique_ptr<Dataset>> Dataset::open(const std::filesystem::path&
 
 utils::Task<std::unique_ptr<Dataset>> Dataset::open(std::shared_ptr<utils::FileIO> file,
                                                     OpenOptions options) {
-    if (!file)
-        throw std::invalid_argument("Dataset requires a non-null FileIO");
-
     auto dataset = std::unique_ptr<Dataset>(new Dataset());
     dataset->storage_ = std::make_unique<container::MP4Container>(
         std::move(file), container::MP4Container::Mode::Read);
     auto raw = dataset->storage_->metadata("mpds_metadata");
     if (!raw)
         throw std::invalid_argument("file is not an MPDS dataset");
-    auto document = Object::parse(*raw);
-    const auto version = DatasetVersion::parse(document.at("version").get<std::string>());
+    dataset->spec_ = DatasetSpec::parse(Object::parse(*raw));
+    require_supported_index(dataset->spec_);
     if (auto userdata = dataset->storage_->metadata("mpds_userdata"))
         dataset->userdata_ = Object::parse(*userdata);
     const auto registry =
         options.codec_registry ? options.codec_registry : DatasetCodecRegistry::defaults();
-    switch (version.major) {
-    case 1: {
-        DatasetSpecV1 legacy{.fields = std::move(document)};
-        auto spec = legacy.to_v2();
-        require_supported_index(spec);
-        dataset->spec_ = std::move(spec);
-        dataset->_open_v1(legacy, options, registry);
-        break;
-    }
-    case 2: {
-        auto spec = DatasetSpec::parse(document);
-        require_supported_index(spec);
-        dataset->spec_ = std::move(spec);
+    if (dataset->spec_.version.major == 1) {
+        legacy::_open_v1(dataset->spec_, options,
+                         [&](const std::string& name, const DataSpec& dtype, std::size_t track,
+                             std::optional<codecs::CodecConfig> config) {
+                             dataset->open_column(name, dtype, track, options, registry,
+                                                  std::move(config));
+                         });
+    } else
         dataset->_open_v2(dataset->spec_, options, registry);
-        break;
-    }
-    default:
-        throw UnsupportedError("unsupported MPDS metadata version: " +
-                               version.to_string());
-    }
     co_return dataset;
 }
 
@@ -432,28 +445,10 @@ void Dataset::initialize(DatasetSpec spec,
             }
             if (!setting.device)
                 setting.device = device;
-            const auto time_base = setting.time_base.value_or(Timestamp(1, 1'000'000));
-            // The selected encoder determines storage media kind, not the schema.
             auto encoder = registry.make_encoder(dtype, setting);
-            if (auto* data = std::get_if<std::unique_ptr<codecs::DataEncoder>>(&encoder))
-                (*data)->configure();
-            const auto kind = std::visit(
-                [](const auto& instance) {
-                    using Codec = typename std::decay_t<decltype(instance)>::element_type;
-                    if constexpr (std::is_same_v<Codec, codecs::VideoEncoder>)
-                        return container::MP4Container::TrackKind::Video;
-                    else
-                        return container::MP4Container::TrackKind::Data;
-                },
-                encoder);
-            const auto track = this->storage_->add_track({
-                .title = name,
-                .kind = kind,
-                .timescale = static_cast<std::uint32_t>(time_base.denominator()),
-            });
             this->writers_.emplace(
-                name, std::make_unique<container::MP4TrackEncoder>(*this->storage_, track,
-                                                                   std::move(encoder), time_base));
+                name, std::make_unique<container::MP4TrackEncoder>(
+                          *this->storage_, name, std::move(encoder), setting.time_base));
         }
         this->storage_->set_metadata("mpds_metadata", this->spec_.serialize().dump());
     } catch (...) {

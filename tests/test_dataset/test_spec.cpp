@@ -23,7 +23,7 @@ void test_main(int, char**) {
     using namespace mpds;
 
     DatasetSpec spec{
-            .index = IndexSpec{IndexType::Fraction},
+            .index = ScalarSpec{DataType::Fraction},
             .columns =
                 {
                     {"", ScalarSpec{DataType::Object}},
@@ -58,17 +58,26 @@ void test_main(int, char**) {
     assert(!columns.at("any_tensor").contains("dtype"));
     const auto parsed = DatasetSpec::parse(json);
     assert(parsed.version == spec.version);
+    assert(DatasetVersion::parse("2.0.0") == DatasetVersion{});
+    assert(DatasetVersion::parse("2.0.1") > DatasetVersion::parse("2.0.0"));
+    assert(DatasetVersion::parse("2.1.0") > DatasetVersion::parse("2.0.99"));
+    assert(DatasetVersion::parse("1.99.99") < DatasetVersion::parse("2.0.0"));
+    const auto version = DatasetVersion::parse("2.10.3");
+    assert(version.serialize() == "2.10.3");
+    assert(std::string(version) == "2.10.3");
+    const std::string repr = version;
+    assert(repr == version.serialize());
+    assert(!parsed.raw_fields);
     auto revision = document;
     revision["version"] = "2.0.1";
     assert(DatasetSpec::parse(revision).serialize() == revision);
-    assert(parsed.index.type == IndexType::Fraction);
+    revision["version"] = "2.1.0";
+    assert(DatasetSpec::parse(revision).serialize() == revision);
+    assert(parsed.index == IndexSpec{ScalarSpec{DataType::Fraction}});
     assert(parsed.columns == spec.columns);
-    assert(DatasetVersion::parse("2.0.0").to_string() == "2.0.0");
-    // All standard index declarations are valid schema, regardless of which
+    // Index declarations reuse scalar specifications, independently of which
     // logical index domains the Dataset runtime currently implements.
-    for (const auto& index : {R"({"type":"fraction"})", R"({"type":"int"})",
-                              R"({"type":"datetime","precision":"ms"})",
-                              R"({"type":"timedelta","precision":"ns"})"}) {
+    for (const auto& index : {R"({"type":"fraction"})", R"({"type":"int64"})"}) {
         const auto schema = DatasetSpec::parse(
             Object::parse(std::string(R"({"version":"2.0.0","index":)") + index + R"(,"columns":{}})"));
         assert(DatasetSpec::parse(schema.serialize()).index == schema.index);
@@ -127,50 +136,57 @@ void test_main(int, char**) {
     assert(state_type == DataSpec{ScalarSpec{DataType::Object}});
     assert(DatasetSpec::parse(example.serialize()).columns == example.columns);
 
-    // V1 is parsed as V1, then explicitly normalized; its track binding is separate.
-    const DatasetSpecV1 legacy{.fields = Object::parse(R"({
+    // V1 is normalized through the same parser, retaining the original metadata.
+    const auto legacy = Object::parse(R"({
         "version": "1.1.0",
         "features": {
-            "camera": {"type": "video/mp4", "index": 3, "image.mode": "RGB"},
+            "camera": {"type": "video/mp4", "index": 3, "image.mode": "RGB", "calibration": {"fx": 500}},
             "state": {"type": "application/json", "index": 1},
             "array": {"type": "application/vnd.mpds.arraycodec", "index": 2},
             "numpy": {"type": "application/x-npy", "index": 4}
-        }
-    })")};
-    const auto converted = legacy.to_v2();
+        },
+        "episode_id": 42
+    })");
+    const auto converted = DatasetSpec::parse(legacy);
+    assert(converted.version == DatasetVersion::parse("1.1.0"));
     assert(converted.columns.size() == 4);
     assert(converted.columns.at("camera") == DataSpec{ImageSpec{.format = ImageFormat::RGB}});
     assert(converted.columns.at("array") == DataSpec{TensorSpec{}});
     assert(converted.columns.at("numpy") == DataSpec{TensorSpec{}});
     assert(converted.columns.at("state") == DataSpec{ScalarSpec{DataType::Object}});
-    const auto bindings = legacy.resolve_legacy_column_options();
-    assert(bindings.at("camera").track_index == 3);
-    assert(!bindings.at("camera").codec_uri);
-    assert(bindings.at("state").codec_uri == "urn:ietf:rfc:8259");
-    assert(bindings.at("array").codec_uri == "urn:mpds:arraycodec");
-    assert(bindings.at("numpy").track_index == 4);
-    assert(bindings.at("numpy").codec_uri == "urn:mpds:npy:v1");
-
-    const DatasetSpecV1 unnamed_v1{.fields = Object::parse(
-        R"({"version":"1.1.0","features":{"":{"type":"application/json","index":0}}})")};
-    assert(unnamed_v1.to_v2().columns.contains(""));
-    assert(unnamed_v1.resolve_legacy_column_options().contains(""));
-    const DatasetSpecV1 unsupported{.fields = Object::parse(
-        R"({"version":"1.1.0","features":{"legacy":{"type":"application/octet-stream","index":0}}})")};
+    assert(converted.raw_fields == legacy);
+    const auto normalized = converted.serialize();
+    assert(normalized.at("version") == "2.0.0");
+    assert(!normalized.contains("episode_id"));
+    assert(!normalized.contains("features"));
+    assert(!normalized.contains("raw_fields"));
+    assert(DatasetSpec::parse(normalized).columns == converted.columns);
+    const auto unnamed_v1 = DatasetSpec::parse(Object::parse(
+        R"({"version":"1.1.0","features":{"":{"type":"application/json","index":0}}})"));
+    assert(unnamed_v1.columns.contains(""));
+    const auto unsupported = Object::parse(
+        R"({"version":"1.1.0","features":{"legacy":{"type":"application/octet-stream","index":0}}})");
     bool rejected = false;
     try {
-        (void)unsupported.to_v2();
+        (void)DatasetSpec::parse(unsupported);
     } catch (const UnsupportedError&) {
         rejected = true;
     }
     assert(rejected);
 
-    rejects([] { (void)DatasetVersion::parse("1.x.0"); });
-    rejects([] { (void)DatasetVersion::parse("2.0.0-extra"); });
-    rejects([] { (void)DatasetVersion::parse("1.0"); });
-    rejects([] { (void)DatasetVersion::parse("1.0.0.0"); });
-    rejects([] { (void)DatasetVersion::parse("1..0"); });
-    rejects([] { (void)DatasetVersion::parse("999999999999999999999.0.0"); });
+    for (const auto* version :
+         {"1.x.0", "2.0.0-extra", "1.0", "1.0.0.0", "1..0", "999999999999999999999.0.0"}) {
+        auto invalid = document;
+        invalid["version"] = version;
+        rejects([&] { (void)DatasetVersion::parse(version); });
+        rejects([&] { (void)DatasetSpec::parse(invalid); });
+    }
+    auto versionless = legacy;
+    versionless.erase("version");
+    rejects([&] { (void)DatasetSpec::parse(versionless); });
+    versionless = document;
+    versionless.erase("version");
+    rejects([&] { (void)DatasetSpec::parse(versionless); });
 
     for (
         const auto invalid : {

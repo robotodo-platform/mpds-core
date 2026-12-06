@@ -137,6 +137,44 @@ void test_main(int, char**) {
         reader->close().get();
     }
 
+    // The MP4 backend must not silently narrow an unrepresentable clock.
+    {
+        CreateOptions options;
+        options.spec.columns.emplace("data", ScalarSpec{DataType::Object});
+        for (const auto time_base : {Timestamp(0, 1), Timestamp(-1, 1000),
+                                     Timestamp(1, 4'294'967'297LL)}) {
+            options.column_options["data"].time_base = time_base;
+            rejects([&] {
+                Dataset::create(std::make_shared<utils::MemoryFile>(), options).get();
+            });
+        }
+        // A large unreduced denominator is fine when the exact clock fits.
+        options.column_options["data"].time_base = Timestamp(5'000'000, 5'000'000'000LL);
+        auto file = std::make_shared<utils::MemoryFile>();
+        auto writer = create_dataset(file, options);
+        writer->write_sample({{1, 1000}, "data", Object(42)}).get();
+        writer->close().get();
+        auto reader = open_dataset(file);
+        assert(std::get<Object>(read_at(*reader, Timestamp(1, 1000)).at("data")) == 42);
+        reader->close().get();
+    }
+    // A legacy schema can be used to create a new V2 dataset.
+    {
+        auto file = std::make_shared<utils::MemoryFile>();
+        auto legacy = DatasetSpec::parse(Object::parse(
+            R"({"version":"1.1.0","features":{"data":{"type":"application/json","index":0}},"episode_id":42})"));
+        auto writer = create_dataset(file, {.spec = legacy});
+        assert(writer->spec().version == DatasetVersion{});
+        assert(!writer->spec().raw_fields);
+        writer->write_sample({{0, 1}, "data", Object(42)}).get();
+        writer->close().get();
+        auto reader = open_dataset(file);
+        assert(reader->spec().version == DatasetVersion{});
+        assert(!reader->spec().raw_fields);
+        assert(std::get<Object>(read_at(*reader, Timestamp(0, 1)).at("data")) == 42);
+        reader->close().get();
+    }
+
     // A tensor column needs no declared shape, element dtype, or codec
     // options. Both may change between samples and still round-trip.
     {

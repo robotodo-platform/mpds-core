@@ -38,18 +38,8 @@ In this specification, `major` **MUST** be `2`.
 
 ### 3.2. Index
 
-`index` declares the logical index type.
-
-`index.type` **MUST** be one of the following:
-
-| Type | Meaning | Example declaration |
-| --- | --- | --- |
-| `fraction` | Exact rational seconds | `{"type":"fraction"}` |
-| `int` | Integer-valued seconds | `{"type":"int"}` |
-| `datetime` | Absolute UTC time | `{"type":"datetime","precision":"ms"}` |
-| `timedelta` | Signed duration | `{"type":"timedelta","precision":"us"}` |
-
-For `datetime` and `timedelta`, `precision` **MUST** be `s`, `ms`, `us`, or `ns`.
+`index` declares a scalar datatype using the same declaration as in Section 3.3.
+The `fraction` type represents exact rational seconds. Other scalar index domains are not defined by this specification.
 
 ### 3.3. Columns
 

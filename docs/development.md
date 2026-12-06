@@ -166,8 +166,11 @@ measurements, methods and platform limitations.
 
 ## Dataset schema
 
-`DatasetSpec` contains only the logical index and column declarations. Creation
-serializes V2 storage metadata; opening also supports read-only V1 import.
+`DatasetSpec` contains the source format version, logical index and column
+declarations, and optional original metadata (`raw_fields`). Parsing normalizes
+V1 and V2 schemas; V1 import retains the original fields. Serialization emits V2
+metadata, preserving the version of V2 schemas. Creation writes V2 and does not
+persist `raw_fields`.
 Application-owned JSON userdata is stored separately under `mpds_userdata`. Python does not
 carry a second metadata parser or storage implementation.
 

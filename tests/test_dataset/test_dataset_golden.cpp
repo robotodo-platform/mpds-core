@@ -65,7 +65,20 @@ void check_version(const std::string& version, const Json& oracle) {
     const auto path =
         std::string(MPDS_DATASET_FIXTURE_DIR) + "/dataset_" + version + ".mpds.mp4";
     auto reader = Dataset::open(path).get();
-    const auto& schema = reader->spec().columns;
+    const auto& spec = reader->spec();
+    if (version == "v1") {
+        assert(spec.version == DatasetVersion::parse("1.1.0"));
+        assert(spec.raw_fields);
+        assert(spec.raw_fields->at("version") == "1.1.0");
+        assert(spec.raw_fields->at("fixture") == "golden-v1");
+        assert(spec.raw_fields->at("unicode_metadata") == "帧 / π / 😀");
+        assert(spec.raw_fields->at("features").contains("sample_video"));
+        assert(!reader->userdata());
+    } else {
+        assert(spec.version == DatasetVersion::parse("2.0.0"));
+        assert(!spec.raw_fields);
+    }
+    const auto& schema = spec.columns;
     assert(schema.size() == 2);
     assert(schema.contains("sample_video") && schema.contains("sample_data"));
     assert(schema.at("sample_data") == DataSpec{ScalarSpec{DataType::Object}});

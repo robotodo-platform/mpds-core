@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 
 namespace mpds::utils {
 class AsyncEvent;
@@ -22,8 +23,8 @@ namespace mpds::container {
 // Calls are thread-safe; Dataset orders submissions and each track checks timestamps.
 class MP4TrackEncoder final {
   public:
-    MP4TrackEncoder(MP4Container& container, TrackIndex track_index, codecs::Encoder encoder,
-                    utils::Fraction time_base);
+    MP4TrackEncoder(MP4Container& container, std::string title, codecs::Encoder encoder,
+                    std::optional<utils::Fraction> time_base);
     ~MP4TrackEncoder();
 
     MP4TrackEncoder(const MP4TrackEncoder&) = delete;

@@ -6,13 +6,11 @@
 #include "mpds/datatypes/scalar.hpp"
 #include "mpds/datatypes/tensor.hpp"
 #include <compare>
-#include <cstddef>
 #include <map>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <variant>
-#include <vector>
 
 namespace mpds {
 
@@ -22,18 +20,7 @@ inline DataType data_type(const DataSpec& spec) {
     return std::visit([](const auto& value) { return value.type; }, spec);
 }
 
-enum class IndexType { Fraction, Int, Datetime, Timedelta };
-
-struct IndexSpec {
-    IndexType type = IndexType::Fraction;
-    std::optional<std::string> precision;
-
-    static IndexSpec parse(const nlohmann::ordered_json&);
-    nlohmann::ordered_json serialize() const;
-    void validate() const;
-
-    bool operator==(const IndexSpec&) const = default;
-};
+using IndexSpec = std::variant<ScalarSpec>;
 
 struct DatasetVersion {
     unsigned major = 2;
@@ -41,36 +28,24 @@ struct DatasetVersion {
     unsigned patch = 0;
 
     static DatasetVersion parse(std::string_view);
-    std::string to_string() const;
+    std::string serialize() const;
+    operator std::string() const;
     auto operator<=>(const DatasetVersion&) const = default;
 };
 
-// Legacy bindings do not depend on the Dataset runtime.
-struct LegacyColumnOptions {
-    std::size_t track_index;
-    std::optional<std::string> codec_uri;
-};
-
-struct DatasetSpec;
-
-// V1 metadata is retained for explicit, read-only import.
-struct DatasetSpecV1 {
-    nlohmann::ordered_json fields = nlohmann::ordered_json::object();
-
-    DatasetSpec to_v2() const;
-    std::map<std::string, LegacyColumnOptions> resolve_legacy_column_options() const;
-};
-
-// Canonical V2 column descriptions. Runtime codec configuration is separate.
+// Logical schema with the source format version.
 struct DatasetSpec {
     DatasetVersion version{};
-    IndexSpec index;
+    IndexSpec index = ScalarSpec{DataType::Fraction};
     std::map<std::string, DataSpec> columns;
+    // Original metadata, when retained by the parser. Not serialized.
+    std::optional<Object> raw_fields = std::nullopt;
 
     void validate() const;
     Object serialize() const;
     static DatasetSpec parse(const Object&);
     std::optional<DataType> column_type(const std::string& column) const;
+
 };
 
 } // namespace mpds

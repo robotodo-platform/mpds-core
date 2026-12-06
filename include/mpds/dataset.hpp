@@ -181,8 +181,6 @@ class Dataset {
                      const OpenOptions& options,
                      std::shared_ptr<const DatasetCodecRegistry> registry,
                      std::optional<codecs::CodecConfig> config_override = {});
-    void _open_v1(const DatasetSpecV1& spec, const OpenOptions& options,
-                  std::shared_ptr<const DatasetCodecRegistry> registry);
     void _open_v2(const DatasetSpec& spec, const OpenOptions& options,
                   std::shared_ptr<const DatasetCodecRegistry> registry);
     Dataset();

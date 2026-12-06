@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "mpds/dataset/spec.hpp"
 #include "mpds/errors.hpp"
+#include <array>
 #include <charconv>
-#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <unordered_set>
 #include <utility>
 
 namespace mpds {
@@ -40,16 +39,7 @@ DataSpec decode_dtype(const Json& value) {
     return ScalarSpec::parse(value);
 }
 
-std::size_t legacy_track_index(const Json& feature) {
-    const auto& value = field(feature, "index");
-    if (!value.is_number_integer() ||
-        (!value.is_number_unsigned() && value.get<std::int64_t>() < 0))
-        throw std::invalid_argument("legacy MPDS track index must be a nonnegative integer");
-    const auto index = value.get<std::uint64_t>();
-    if (index > std::numeric_limits<std::size_t>::max())
-        throw std::invalid_argument("legacy MPDS track index is out of range");
-    return static_cast<std::size_t>(index);
-}
+namespace legacy {
 
 ImageSpec legacy_image_spec(const Json& feature) {
     ImageSpec image;
@@ -65,61 +55,8 @@ ImageSpec legacy_image_spec(const Json& feature) {
     return image;
 }
 
-} // namespace
-
-IndexSpec IndexSpec::parse(const Json& value) {
-    const auto name = string_field(value, "type");
-    IndexSpec spec;
-    if (name == "fraction")
-        spec.type = IndexType::Fraction;
-    else if (name == "int")
-        spec.type = IndexType::Int;
-    else if (name == "datetime")
-        spec.type = IndexType::Datetime;
-    else if (name == "timedelta")
-        spec.type = IndexType::Timedelta;
-    else
-        throw std::invalid_argument("invalid MPDS index type: " + name);
-    if (value.contains("precision"))
-        spec.precision = string_field(value, "precision");
-    spec.validate();
-    return spec;
-}
-
-void IndexSpec::validate() const {
-    switch (type) {
-    case IndexType::Fraction:
-    case IndexType::Int:
-        if (precision)
-            throw std::invalid_argument("MPDS index precision requires datetime or timedelta");
-        break;
-    case IndexType::Datetime:
-    case IndexType::Timedelta:
-        if (!precision || (*precision != "s" && *precision != "ms" && *precision != "us" &&
-                           *precision != "ns"))
-            throw std::invalid_argument("invalid MPDS index precision");
-        break;
-    default:
-        throw std::invalid_argument("invalid MPDS index type");
-    }
-}
-
-Json IndexSpec::serialize() const {
-    validate();
-    Json result = Json::object();
-    switch (type) {
-    case IndexType::Fraction: result["type"] = "fraction"; break;
-    case IndexType::Int: result["type"] = "int"; break;
-    case IndexType::Datetime: result["type"] = "datetime"; break;
-    case IndexType::Timedelta: result["type"] = "timedelta"; break;
-    }
-    if (precision)
-        result["precision"] = *precision;
-    return result;
-}
-
-DatasetSpec DatasetSpecV1::to_v2() const {
-    const auto& features = field(this->fields, "features");
+DatasetSpec _parse_v1(const Object& fields) {
+    const auto& features = field(fields, "features");
     if (!features.is_object())
         throw std::invalid_argument("legacy MPDS features must be an object");
     DatasetSpec result;
@@ -139,41 +76,17 @@ DatasetSpec DatasetSpecV1::to_v2() const {
         }();
         result.columns.emplace(name, std::move(dtype));
     }
-    result.validate();
+    result.raw_fields = fields;
     return result;
 }
 
-std::map<std::string, LegacyColumnOptions> DatasetSpecV1::resolve_legacy_column_options() const {
-    const auto& features = field(this->fields, "features");
-    if (!features.is_object())
-        throw std::invalid_argument("legacy MPDS features must be an object");
-    std::map<std::string, LegacyColumnOptions> result;
-    std::unordered_set<std::size_t> assigned;
-    for (const auto& entry : features.items()) {
-        const auto name = std::string(entry.key());
-        const auto& feature = entry.value();
-        const auto index = legacy_track_index(feature);
-        if (!assigned.insert(index).second)
-            throw std::invalid_argument("multiple legacy MPDS features reference one track");
-        const auto type = string_field(feature, "type");
-        LegacyColumnOptions setting{.track_index = index, .codec_uri = std::nullopt};
-        if (type == "application/json")
-            setting.codec_uri = "urn:ietf:rfc:8259";
-        else if (type == "application/vnd.mpds.arraycodec")
-            setting.codec_uri = "urn:mpds:arraycodec";
-        else if (type == "application/x-npy")
-            setting.codec_uri = "urn:mpds:npy:v1";
-        else if (type.rfind("video/", 0) != 0)
-            throw UnsupportedError("unsupported legacy MPDS feature type: " + type);
-        result.emplace(name, std::move(setting));
-    }
-    return result;
-}
+} // namespace legacy
+} // namespace
 
 void DatasetSpec::validate() const {
-    if (version.major != 2 || version.minor != 0)
-        throw std::invalid_argument("unsupported MPDS schema version: " + version.to_string());
-    this->index.validate();
+    if (version.major != 1 && version.major != 2)
+        throw UnsupportedError("unsupported MPDS metadata version: " + std::string(version));
+    std::visit([](const auto& type) { type.validate(); }, index);
     for (const auto& column : this->columns)
         std::visit([](const auto& type) { type.validate(); }, column.second);
 }
@@ -181,8 +94,9 @@ void DatasetSpec::validate() const {
 Object DatasetSpec::serialize() const {
     this->validate();
     Json document = Json::object();
-    document["version"] = version.to_string();
-    document["index"] = index.serialize();
+    // Serialization always produces V2 metadata, not the legacy representation.
+    document["version"] = (version.major == 1 ? DatasetVersion{} : version).serialize();
+    document["index"] = std::visit([](const auto& type) { return type.serialize(); }, index);
     document["columns"] = Json::object();
     for (const auto& [name, type] : columns)
         document["columns"][name] = encode_dtype(type);
@@ -190,19 +104,22 @@ Object DatasetSpec::serialize() const {
 }
 
 DatasetSpec DatasetSpec::parse(const Object& document) {
-    DatasetSpec spec;
-    if (document.contains("version"))
-        spec.version = DatasetVersion::parse(string_field(document, "version"));
-    const auto& index = field(document, "index");
-    spec.index = IndexSpec::parse(index);
-
-    const auto& columns = field(document, "columns");
-    if (!columns.is_object())
-        throw std::invalid_argument("MPDS columns must be an object");
-    for (const auto& column : columns.items()) {
-        auto name = std::string(column.key());
-        spec.columns.emplace(std::move(name), decode_dtype(column.value()));
-    }
+    const auto version = DatasetVersion::parse(string_field(document, "version"));
+    auto spec = [&] {
+        if (version.major == 1)
+            return legacy::_parse_v1(document);
+        if (version.major != 2)
+            throw UnsupportedError("unsupported MPDS metadata version: " + std::string(version));
+        DatasetSpec spec;
+        spec.index = ScalarSpec::parse(field(document, "index"));
+        const auto& columns = field(document, "columns");
+        if (!columns.is_object())
+            throw std::invalid_argument("MPDS columns must be an object");
+        for (const auto& column : columns.items())
+            spec.columns.emplace(column.key(), decode_dtype(column.value()));
+        return spec;
+    }();
+    spec.version = version;
     spec.validate();
     return spec;
 }
@@ -233,9 +150,13 @@ DatasetVersion DatasetVersion::parse(std::string_view version_text) {
     return result;
 }
 
-std::string DatasetVersion::to_string() const {
-    return std::to_string(this->major) + "." + std::to_string(this->minor) + "." +
-           std::to_string(this->patch);
+std::string DatasetVersion::serialize() const {
+    return std::to_string(major) + "." + std::to_string(minor) + "." +
+           std::to_string(patch);
+}
+
+DatasetVersion::operator std::string() const {
+    return serialize();
 }
 
 std::optional<DataType> DatasetSpec::column_type(const std::string& column) const {
