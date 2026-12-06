@@ -31,8 +31,7 @@ class MP4TrackDecoder final {
     MP4TrackDecoder(const MP4TrackDecoder&) = delete;
     MP4TrackDecoder& operator=(const MP4TrackDecoder&) = delete;
 
-    utils::Task<std::optional<Value>> read(utils::Fraction timestamp,
-                                                  MP4Container::SearchMode mode);
+    utils::Task<Value> read(std::size_t sample_index);
     utils::Task<void> close();
 
     TrackIndex track_index() const noexcept {

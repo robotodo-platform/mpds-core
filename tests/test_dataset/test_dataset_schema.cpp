@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../support/dataset_test_support.hpp"
-#include "mpds/container/mp4.hpp"
 #include "mpds/dataset/codec_registry.hpp"
 #include "mpds/errors.hpp"
 
@@ -195,32 +194,4 @@ void test_main(int, char**) {
         Dataset::create(std::make_shared<utils::MemoryFile>(), std::move(invalid)).get();
     });
 
-    {
-        auto legacy = std::make_shared<utils::MemoryFile>();
-        {
-            container::MP4Container writer(legacy, container::MP4Container::Mode::Write);
-            const auto track = writer.add_track({
-                .title = "legacy",
-                .kind = container::TrackKind::Data,
-                .timescale = 1000,
-            });
-            writer.write(track, {
-                                    .config =
-                                        codecs::DataConfig{
-                                            .codec_uri = "urn:ietf:rfc:8259",
-                                        },
-                                    .packet =
-                                        Packet{
-                                            .data = Bytes{1},
-                                            .timestamp = Timestamp(0, 1),
-                                        },
-                                });
-            writer.set_metadata(
-                "mpds_metadata",
-                R"({"version":"1.1.0","features":{"legacy":{"type":"application/octet-stream","index":0,"time_base":"1/1000"}}})");
-            writer.finalize();
-        }
-        // A legacy column with an unrecognized media type is unsupported.
-        rejects([&] { Dataset::open(legacy).get(); });
-    }
 }

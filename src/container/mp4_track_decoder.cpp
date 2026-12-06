@@ -199,8 +199,7 @@ codecs::EncodedSample MP4TrackDecoder::read_sample(std::size_t sample_index,
     return sample;
 }
 
-utils::Task<std::optional<Value>> MP4TrackDecoder::read(utils::Fraction timestamp,
-                                                        MP4Container::SearchMode mode) {
+utils::Task<Value> MP4TrackDecoder::read(std::size_t target) {
     {
         std::lock_guard lock(this->mutex_);
         if (this->closing_ || this->closed_)
@@ -208,19 +207,16 @@ utils::Task<std::optional<Value>> MP4TrackDecoder::read(utils::Fraction timestam
         ++this->active_reads_;
     }
     utils::ScopeExit operation([this] { this->finish_read(); });
-    const auto target = this->container_.find_sample_index(this->track_index_, timestamp, mode);
-    if (!target)
-        co_return std::nullopt;
     switch (this->kind_) {
     case MP4Container::TrackKind::Video: {
         auto context = co_await this->acquire_context();
-        auto image = co_await this->read_context(context.get(), *target);
+        auto image = co_await this->read_context(context.get(), target);
         if (!image)
             throw std::runtime_error("video decoder returned a null image");
         co_return Value{std::move(image)};
     }
     case MP4Container::TrackKind::Data: {
-        auto stored = this->read_sample(*target, true);
+        auto stored = this->read_sample(target, true);
         if (!stored.config || !std::holds_alternative<codecs::DataConfig>(*stored.config))
             throw UnsupportedError("MP4 data sample has no decoder configuration");
         auto config = std::get<codecs::DataConfig>(std::move(*stored.config));

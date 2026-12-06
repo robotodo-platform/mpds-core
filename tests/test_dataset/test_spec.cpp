@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "mpds/dataset/spec.hpp"
+#include "mpds/errors.hpp"
 #include <cassert>
 #include <stdexcept>
 #include <string>
@@ -42,8 +43,8 @@ void test_main(int, char**) {
                 },
     };
     const auto json = spec.serialize();
-    const auto document = nlohmann::ordered_json::parse(json);
-    assert(!document.contains("version"));
+    const auto document = json;
+    assert(document.at("version") == "2.0.0");
     assert(document.at("index").at("type") == "fraction");
     const auto& columns = document.at("columns");
     assert(columns.at("camera").at("format") == "rgb24");
@@ -56,6 +57,10 @@ void test_main(int, char**) {
     assert(!columns.at("any_tensor").contains("shape"));
     assert(!columns.at("any_tensor").contains("dtype"));
     const auto parsed = DatasetSpec::parse(json);
+    assert(parsed.version == spec.version);
+    auto revision = document;
+    revision["version"] = "2.0.1";
+    assert(DatasetSpec::parse(revision).serialize() == revision);
     assert(parsed.index.type == IndexType::Fraction);
     assert(parsed.columns == spec.columns);
     assert(DatasetVersion::parse("2.0.0").to_string() == "2.0.0");
@@ -65,12 +70,12 @@ void test_main(int, char**) {
                               R"({"type":"datetime","precision":"ms"})",
                               R"({"type":"timedelta","precision":"ns"})"}) {
         const auto schema = DatasetSpec::parse(
-            std::string(R"({"version":"2.0.0","index":)") + index + R"(,"columns":{}})");
+            Object::parse(std::string(R"({"version":"2.0.0","index":)") + index + R"(,"columns":{}})"));
         assert(DatasetSpec::parse(schema.serialize()).index == schema.index);
     }
     assert(
         DatasetSpec::parse(
-            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"shape_only":{"type":"tensor","shape":[3]},"dtype_only":{"type":"tensor","dtype":"float32"}}})")
+            Object::parse(R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"shape_only":{"type":"tensor","shape":[3]},"dtype_only":{"type":"tensor","dtype":"float32"}}})"))
                     .columns.size() == 2);
 
     // Image schema fields are independently optional, with no inferred defaults.
@@ -83,7 +88,7 @@ void test_main(int, char**) {
                 },
     };
     const auto partial_json = partial.serialize();
-    const auto partial_columns = nlohmann::ordered_json::parse(partial_json).at("columns");
+    const auto partial_columns = partial_json.at("columns");
     assert(!partial_columns.at("none").contains("shape"));
     assert(!partial_columns.at("none").contains("format"));
     assert(partial_columns.at("shape_only").at("shape").get<std::vector<int>>() ==
@@ -92,66 +97,27 @@ void test_main(int, char**) {
     assert(partial_columns.at("format_only").at("format") == "gray");
     assert(!partial_columns.at("format_only").contains("shape"));
     assert(DatasetSpec::parse(partial_json).columns == partial.columns);
-    assert(ImageFormat::RGB == ImageFormat::RGB24);
-    assert(ImageFormat::L == ImageFormat::GRAY8);
-    ImageSpec{}.validate();
-    ImageSpec{.shape = std::vector<std::size_t>{32, 48, 3}}.validate();
-    ImageSpec{.shape = std::vector<std::size_t>{32, 48}, .format = ImageFormat::YUV420P}.validate();
-    rejects([] { ImageSpec{.shape = std::vector<std::size_t>{32}}.validate(); });
-    rejects([] { ImageSpec{.shape = std::vector<std::size_t>{32, 48, 4}}.validate(); });
-    rejects([] {
-        ImageSpec{.shape = std::vector<std::size_t>{31, 48}, .format = ImageFormat::NV12}
-            .validate();
-    });
-    rejects([] {
-        ImageSpec{.shape = std::vector<std::size_t>{32, 48}, .format = ImageFormat::RGB24}
-            .validate();
-    });
-    rejects([] { ImageSpec{.format = static_cast<ImageFormat>(255)}.validate(); });
     rejects([] {
         DatasetSpec{.columns = {{"invalid",
                                                ImageSpec{.shape = std::vector<std::size_t>{8}}}}}
             .serialize();
     });
 
-    TensorImage rgb(48, 32, ImageFormat::RGB24, Buffer::from_vector(Bytes(48 * 32 * 3)));
-    ImageSpec{.shape = std::vector<std::size_t>{32, 48, 3}, .format = ImageFormat::RGB24}.validate(
-        rgb);
-    rejects([&] { ImageSpec{.shape = std::vector<std::size_t>{31, 48, 3}}.validate(rgb); });
-    rejects([&] { ImageSpec{.format = ImageFormat::GRAY8}.validate(rgb); });
-
-    auto native_tensor = Tensor::from_buffer(Buffer::from_vector(Bytes(8)), {kDLInt, 32, 1}, {2});
-    TensorSpec{.shape = std::vector<std::size_t>{2}, .dtype = DataType::Int32}.validate(
-        *native_tensor);
-    rejects([&] { TensorSpec{.shape = std::vector<std::size_t>{3}}.validate(*native_tensor); });
-    auto scalar = Tensor::from_buffer(Buffer::from_vector(Bytes{42}), {kDLUInt, 8, 1}, {});
-    TensorSpec{.shape = std::vector<std::size_t>{}}.validate(*scalar);
-    rejects([&] { TensorSpec{.shape = std::vector<std::size_t>{}}.validate(*native_tensor); });
-    assert(TensorSpec{.shape = std::vector<std::size_t>{}}.serialize().at("shape").empty());
-    assert(!TensorSpec{}.serialize().contains("shape"));
-    rejects([] { (void)TensorSpec::parse(nlohmann::ordered_json::parse(R"({"type":"tensor","shape":[-1]})")); });
-    rejects([] { (void)TensorSpec::parse(nlohmann::ordered_json::parse(R"({"type":"tensor","shape":[1.5]})")); });
-    auto empty_tensor = Tensor::from_buffer(Buffer::from_vector({}), {kDLUInt, 8, 1}, {0, 2});
-    TensorSpec{.shape = std::vector<std::size_t>{0, 2}}.validate(*empty_tensor);
-    rejects([&] { TensorSpec{.dtype = DataType::Float32}.validate(*native_tensor); });
-
     // V2 format strings follow FFmpeg naming; no legacy-name parse path.
     for (const auto name : {"Gray8", "RGB24", "I420", "NV12"}) {
         auto legacy = partial_json;
-        const auto start = legacy.find("\"gray\"");
-        assert(start != std::string::npos);
-        legacy.replace(start, 6, std::string("\"") + name + "\"");
+        legacy["columns"]["format_only"]["format"] = name;
         rejects([&] { (void)DatasetSpec::parse(legacy); });
     }
     // Parse a schema written independently of our serializer.
-    const auto example = DatasetSpec::parse(R"({
+    const auto example = DatasetSpec::parse(Object::parse(R"({
         "version": "2.0.0",
         "index": {"type": "fraction"},
         "columns": {
             "some_camera": {"type": "image", "shape": [480, 640, 3], "format": "rgb24"},
             "some_state": {"type": "object"}
         }
-    })");
+    })"));
     assert(example.columns.size() == 2);
     const auto& camera_type = example.columns.at("some_camera");
     const auto& state_type = example.columns.at("some_state");
@@ -189,6 +155,15 @@ void test_main(int, char**) {
         R"({"version":"1.1.0","features":{"":{"type":"application/json","index":0}}})")};
     assert(unnamed_v1.to_v2().columns.contains(""));
     assert(unnamed_v1.resolve_legacy_column_options().contains(""));
+    const DatasetSpecV1 unsupported{.fields = Object::parse(
+        R"({"version":"1.1.0","features":{"legacy":{"type":"application/octet-stream","index":0}}})")};
+    bool rejected = false;
+    try {
+        (void)unsupported.to_v2();
+    } catch (const UnsupportedError&) {
+        rejected = true;
+    }
+    assert(rejected);
 
     rejects([] { (void)DatasetVersion::parse("1.x.0"); });
     rejects([] { (void)DatasetVersion::parse("2.0.0-extra"); });
@@ -210,6 +185,6 @@ void test_main(int, char**) {
             R"({"version":"2.0.0","index":{"type":{"name":"fraction"}},"columns":{}})",
             R"({"version":"2.0.0","index":{"type":"fraction"},"columns":[{"name":"x","type":{"name":"object"}}]})",
         }) {
-        rejects([&] { (void)DatasetSpec::parse(invalid); });
+        rejects([&] { (void)DatasetSpec::parse(Object::parse(invalid)); });
     }
 }

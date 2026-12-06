@@ -240,6 +240,13 @@ void test_main(int, char**) {
     assert(reader.read(0, 2).packet->timestamp == ticks(10));
     assert(reader.presentation_times(0) ==
            (std::vector<utils::Fraction>{ticks(0), ticks(10), ticks(20)}));
+    assert((reader.presentation_sample_at(0, 0) == std::pair{ticks(0), std::size_t{0}}));
+    assert((reader.presentation_sample_at(0, 1) == std::pair{ticks(10), std::size_t{2}}));
+    assert((reader.presentation_sample_at(0, 2) == std::pair{ticks(20), std::size_t{1}}));
+    assert(reader.presentation_index_bound(0, ticks(0), false, 1) == 1);
+    assert(reader.presentation_index_bound(0, ticks(10)) == 1);
+    assert(reader.presentation_index_bound(0, ticks(10), true) == 2);
+    assert(reader.presentation_index_bound(0, ticks(20), true) == 3);
     assert(reader.find_sample_index(0, ticks(10), MP4Container::SearchMode::Exact) == 2);
     assert(reader.find_sample_index(0, ticks(15), MP4Container::SearchMode::Before) == 2);
     assert(reader.find_sample_index(0, ticks(15), MP4Container::SearchMode::After) == 1);

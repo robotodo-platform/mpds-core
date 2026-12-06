@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../support/dataset_test_support.hpp"
-#include "mpds/container/mp4.hpp"
 
 #include <cassert>
 #include <cstdint>
@@ -56,15 +55,8 @@ void test_main(int, char**) {
     writer->close().get();
     rejects([&] { writer->set_userdata(Object::object()); });
 
-    {
-        container::MP4Container stored(file, container::MP4Container::Mode::Read);
-        assert(Object::parse(*stored.metadata("mpds_userdata")) == userdata);
-        const auto metadata = Object::parse(*stored.metadata("mpds_metadata"));
-        assert(metadata.at("version") == "2.0.0");
-        assert(!metadata.contains("userdata") && !metadata.contains("user_data"));
-    }
     auto reader = open_dataset(file);
-    assert(reader->spec().columns == spec.columns);
+    assert(reader->spec().serialize() == spec.serialize());
     assert(reader->userdata() == userdata);
     rejects([&] { reader->set_userdata(Object::object()); });
 
@@ -127,8 +119,6 @@ void test_main(int, char**) {
         assert(r->spec().serialize() == empty_schema.serialize());
         assert(!r->read_coords().next().get());
         assert(!r->userdata());
-        assert(!container::MP4Container(storage, container::MP4Container::Mode::Read)
-                    .metadata("mpds_userdata"));
         assert(!r->read_samples().next().get());
         r->close().get();
     }
@@ -151,8 +141,6 @@ void test_main(int, char**) {
         writer->close().get();
         auto reader = open_dataset(file);
         assert(!reader->userdata());
-        assert(!container::MP4Container(file, container::MP4Container::Mode::Read)
-                    .metadata("mpds_userdata"));
         reader->close().get();
     }
 

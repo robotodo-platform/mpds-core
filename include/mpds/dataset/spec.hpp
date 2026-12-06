@@ -63,12 +63,13 @@ struct DatasetSpecV1 {
 
 // Canonical V2 column descriptions. Runtime codec configuration is separate.
 struct DatasetSpec {
+    DatasetVersion version{};
     IndexSpec index;
     std::map<std::string, DataSpec> columns;
 
     void validate() const;
-    std::string serialize() const;
-    static DatasetSpec parse(std::string_view);
+    Object serialize() const;
+    static DatasetSpec parse(const Object&);
     std::optional<DataType> column_type(const std::string& column) const;
 };
 

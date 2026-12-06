@@ -75,12 +75,14 @@ class MP4Container final {
     // Safe decode restart for a presentation target, accounting for open GOPs.
     std::optional<std::size_t> find_decode_start_index(TrackIndex track_index,
                                                        std::size_t target_index) const;
-    // Lower bound in presentation order, not decode order.
-    std::size_t lower_bound_presentation_index(TrackIndex track_index, utils::Fraction timestamp);
+    // First presentation index at or after timestamp, or strictly after it if upper.
+    std::size_t presentation_index_bound(TrackIndex track_index, utils::Fraction timestamp,
+                                          bool upper = false, std::size_t first = 0);
     // Read a sample's presentation timestamp without loading its payload.
     utils::Fraction presentation_time(TrackIndex track_index, std::size_t sample_index) const;
-    // Read a timestamp by presentation-order index (not decode-order sample index).
-    utils::Fraction presentation_time_at(TrackIndex track_index, std::size_t presentation_index);
+    // Presentation timestamp and zero-based decode-order sample index.
+    std::pair<utils::Fraction, std::size_t>
+    presentation_sample_at(TrackIndex track_index, std::size_t presentation_index);
     std::vector<utils::Fraction> presentation_times(TrackIndex track_index);
     std::optional<std::string> metadata(std::string_view key) const;
     void set_metadata(std::string_view key, std::string_view value);

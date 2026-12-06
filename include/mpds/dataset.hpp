@@ -138,17 +138,21 @@ class Dataset {
         struct TrackCursor {
             std::size_t track;
             std::string column;
+            container::MP4TrackDecoder* decoder;
+            const DataSpec* spec;
             std::size_t next;
             std::size_t count;
+            std::size_t next_discrete = 0;
+            std::optional<std::pair<Timestamp, std::size_t>> head = std::nullopt;
         };
 
         CoordIterator(Dataset* owner, Selection selection);
-        void select_interval(const Interval& interval);
-        std::optional<SampleCoord> next_impl();
+        void refresh(TrackCursor& cursor);
+        TrackCursor* next_impl();
+        void advance(TrackCursor& cursor);
         Dataset* owner_;
         Selection selection_;
         std::vector<TrackCursor> tracks_;
-        std::size_t next_discrete_ = 0;
         std::shared_ptr<NextState> next_state_ = std::make_shared<NextState>();
     };
 
@@ -160,7 +164,6 @@ class Dataset {
         friend class Dataset;
         explicit AsyncIterator(CoordIterator coords) : coords_(std::move(coords)) {}
         CoordIterator coords_;
-        std::optional<SampleCoord> pending_;
     };
 
     // Both iterators traverse selected sample positions in coordinate/key order.
@@ -182,11 +185,7 @@ class Dataset {
                   std::shared_ptr<const DatasetCodecRegistry> registry);
     void _open_v2(const DatasetSpec& spec, const OpenOptions& options,
                   std::shared_ptr<const DatasetCodecRegistry> registry);
-    void set_schema(DatasetSpec spec);
     Dataset();
-    std::map<std::string, std::pair<std::size_t, std::size_t>>
-    index_bounds(std::optional<Timestamp> begin, std::optional<Timestamp> end, bool include_begin,
-                 bool include_end, std::optional<std::vector<std::string>> columns);
     void begin_operation();
     void finish_operation();
     void abandon_close();
@@ -199,7 +198,6 @@ class Dataset {
     std::exception_ptr close_error_;
     DatasetSpec spec_;
     std::optional<Object> userdata_;
-    std::map<std::string, DataSpec> columns_;
     std::unordered_map<std::string, std::unique_ptr<container::MP4TrackEncoder>> writers_;
     std::unordered_map<std::string, std::unique_ptr<container::MP4TrackDecoder>> readers_;
     bool closed_ = false;

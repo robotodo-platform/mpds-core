@@ -973,24 +973,32 @@ utils::Fraction MP4Container::presentation_time(TrackIndex track, std::size_t sa
                            infos_[track].timescale);
 }
 
-utils::Fraction MP4Container::presentation_time_at(TrackIndex track,
-                                                   std::size_t presentation_index) {
+std::pair<utils::Fraction, std::size_t>
+MP4Container::presentation_sample_at(TrackIndex track, std::size_t presentation_index) {
     std::lock_guard lock(mutex_);
     ensure_pts_index(track);
     const auto& entries = shared_index_ ? shared_index_->pts[track] : indices_[track];
     if (presentation_index >= entries.size())
         throw std::out_of_range("MP4 presentation-order index");
     const auto& [timestamp, sample_index] = entries[presentation_index];
-    return utils::Fraction(timestamp, infos_[track].timescale);
+    return {utils::Fraction(timestamp, infos_[track].timescale), sample_index - 1};
 }
 
-std::size_t MP4Container::lower_bound_presentation_index(TrackIndex track,
-                                                         utils::Fraction timestamp) {
+std::size_t MP4Container::presentation_index_bound(TrackIndex track,
+                                                   utils::Fraction timestamp,
+                                                   bool upper, std::size_t first) {
     std::lock_guard lock(mutex_);
     ensure_pts_index(track);
     const auto& entries = shared_index_ ? shared_index_->pts[track] : indices_[track];
     const auto scale = infos_[track].timescale;
-    return std::lower_bound(entries.begin(), entries.end(), timestamp,
+    if (first > entries.size())
+        throw std::out_of_range("MP4 presentation-order index");
+    if (upper)
+        return std::upper_bound(entries.begin() + first, entries.end(), timestamp,
+                                [scale](utils::Fraction value, const auto& entry) {
+                                    return value < utils::Fraction(entry.first, scale);
+                                }) - entries.begin();
+    return std::lower_bound(entries.begin() + first, entries.end(), timestamp,
                             [scale](const auto& entry, utils::Fraction value) {
                                 const auto& [timestamp, sample_index] = entry;
                                 return utils::Fraction(timestamp, scale) < value;

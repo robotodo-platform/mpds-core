@@ -203,4 +203,42 @@ void test_main(int, char**) {
     assert(gpu_roundtrip->view().data == reinterpret_cast<void*>(0x1000));
     assert(gpu_roundtrip->view().shape[0] == 4 && gpu_roundtrip->view().shape[1] == 8);
     rejects([&] { (void)gpu_image.buffer().bytes(); });
+
+    assert(ImageFormat::RGB == ImageFormat::RGB24);
+    assert(ImageFormat::L == ImageFormat::GRAY8);
+    ImageSpec{}.validate();
+    ImageSpec{.shape = std::vector<std::size_t>{32, 48, 3}}.validate();
+    ImageSpec{.shape = std::vector<std::size_t>{32, 48}, .format = ImageFormat::YUV420P}.validate();
+    rejects([] { ImageSpec{.shape = std::vector<std::size_t>{32}}.validate(); });
+    rejects([] { ImageSpec{.shape = std::vector<std::size_t>{32, 48, 4}}.validate(); });
+    rejects([] {
+        ImageSpec{.shape = std::vector<std::size_t>{31, 48}, .format = ImageFormat::NV12}
+            .validate();
+    });
+    rejects([] {
+        ImageSpec{.shape = std::vector<std::size_t>{32, 48}, .format = ImageFormat::RGB24}
+            .validate();
+    });
+    rejects([] { ImageSpec{.format = static_cast<ImageFormat>(255)}.validate(); });
+
+    TensorImage rgb(48, 32, ImageFormat::RGB24, Buffer::from_vector(Bytes(48 * 32 * 3)));
+    ImageSpec{.shape = std::vector<std::size_t>{32, 48, 3}, .format = ImageFormat::RGB24}.validate(
+        rgb);
+    rejects([&] { ImageSpec{.shape = std::vector<std::size_t>{31, 48, 3}}.validate(rgb); });
+    rejects([&] { ImageSpec{.format = ImageFormat::GRAY8}.validate(rgb); });
+
+    auto native_tensor = Tensor::from_buffer(Buffer::from_vector(Bytes(8)), {kDLInt, 32, 1}, {2});
+    TensorSpec{.shape = std::vector<std::size_t>{2}, .dtype = DataType::Int32}.validate(
+        *native_tensor);
+    rejects([&] { TensorSpec{.shape = std::vector<std::size_t>{3}}.validate(*native_tensor); });
+    auto scalar = Tensor::from_buffer(Buffer::from_vector(Bytes{42}), {kDLUInt, 8, 1}, {});
+    TensorSpec{.shape = std::vector<std::size_t>{}}.validate(*scalar);
+    rejects([&] { TensorSpec{.shape = std::vector<std::size_t>{}}.validate(*native_tensor); });
+    assert(TensorSpec{.shape = std::vector<std::size_t>{}}.serialize().at("shape").empty());
+    assert(!TensorSpec{}.serialize().contains("shape"));
+    rejects([] { (void)TensorSpec::parse(nlohmann::ordered_json::parse(R"({"type":"tensor","shape":[-1]})")); });
+    rejects([] { (void)TensorSpec::parse(nlohmann::ordered_json::parse(R"({"type":"tensor","shape":[1.5]})")); });
+    auto empty_tensor = Tensor::from_buffer(Buffer::from_vector({}), {kDLUInt, 8, 1}, {0, 2});
+    TensorSpec{.shape = std::vector<std::size_t>{0, 2}}.validate(*empty_tensor);
+    rejects([&] { TensorSpec{.dtype = DataType::Float32}.validate(*native_tensor); });
 }

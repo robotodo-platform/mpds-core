@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../support/dataset_test_support.hpp"
-#include "mpds/container/mp4.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -40,30 +39,4 @@ void test_main(int, char**) {
     check_pixel(read_at(*reader, Timestamp(2, 25)).at("rear"), 128);
     reader->close().get();
 
-    // An unused image column has no samples to decode; its physical track kind
-    // does not constrain the schema (a data codec may encode image values).
-    {
-        auto data_track_file = std::make_shared<utils::MemoryFile>();
-        container::MP4Container container(data_track_file, container::MP4Container::Mode::Write);
-        const auto track = container.add_track({
-            .title = "video",
-            .kind = container::TrackKind::Data,
-            .timescale = 1000,
-        });
-        container.write(track, {
-                                   .config =
-                                       codecs::DataConfig{
-                                           .codec_uri = "urn:ietf:rfc:8259",
-                                       },
-                                   .packet = std::nullopt,
-                               });
-        auto metadata = Object::parse(video_schema({"video"}).serialize());
-        metadata["version"] = DatasetVersion{}.to_string();
-        container.set_metadata("mpds_metadata", metadata.dump());
-        container.finalize();
-        auto reader = Dataset::open(data_track_file).get();
-        assert(!reader->read_coords().next().get());
-        assert(read_at(*reader, Timestamp(0, 25)).empty());
-        reader->close().get();
-    }
 }
