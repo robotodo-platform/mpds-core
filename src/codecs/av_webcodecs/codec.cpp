@@ -27,14 +27,14 @@
 namespace mpds::codecs {
 using detail::WebCodecsImage;
 
-std::shared_ptr<const Tensor> detail::WebCodecsImage::tensor() const {
+std::shared_ptr<const Tensor> detail::WebCodecsImage::to_tensor() const {
     const auto count = static_cast<std::size_t>(width_) * height_;
     if (format_ == ImageFormat::RGB24) {
         std::vector<std::uint8_t> rgb(count * 3);
         for (std::size_t i = 0; i < count; ++i)
             std::copy_n(pixels_->data() + i * 4, 3, rgb.data() + i * 3);
-        return Tensor::from_buffer(Buffer::from_vector(std::move(rgb)), {kDLUInt, 8, 1},
-                                   {height_, width_, 3});
+        return Tensor::from_buffer(Buffer::from_vector(std::move(rgb)),
+                                   {TensorDTypeCode::UInt, 8, 1}, {height_, width_, 3});
     }
     if (format_ == ImageFormat::GRAY8) {
         std::vector<std::uint8_t> gray(count);
@@ -43,8 +43,8 @@ std::shared_ptr<const Tensor> detail::WebCodecsImage::tensor() const {
             gray[i] = static_cast<std::uint8_t>(
                 (54u * pixel[0] + 183u * pixel[1] + 19u * pixel[2] + 128u) >> 8);
         }
-        return Tensor::from_buffer(Buffer::from_vector(std::move(gray)), {kDLUInt, 8, 1},
-                                   {height_, width_});
+        return Tensor::from_buffer(Buffer::from_vector(std::move(gray)),
+                                   {TensorDTypeCode::UInt, 8, 1}, {height_, width_});
     }
     throw std::logic_error("tensor() supports RGB24 and GRAY8 only");
 }
@@ -616,6 +616,8 @@ make_webcodecs_encoder_session(WebCodecsEncoderConfig config) {
             input.frame.image->height() != height)
             throw std::invalid_argument("raw frame dimensions do not match encoder");
         const bool rgb = input.frame.image->format() == ImageFormat::RGB;
+        if (!rgb && input.frame.image->format() != ImageFormat::GRAY8)
+            throw UnsupportedError("WebCodecs encoder requires RGB24 or GRAY8 input");
         std::vector<std::uint8_t> packed;
         std::span<const std::uint8_t> rgba;
         if (const auto* native = dynamic_cast<const WebCodecsImage*>(input.frame.image.get());
@@ -623,12 +625,9 @@ make_webcodecs_encoder_session(WebCodecsEncoderConfig config) {
             rgba = native->rgba_bytes();
         } else {
             const auto count = static_cast<std::size_t>(width) * height;
-            const auto* cpu = dynamic_cast<const mpds::TensorImage*>(input.frame.image.get());
-            if (!cpu)
-                throw std::invalid_argument(
-                    "WebCodecs encoder requires a CPU Image or a native WebCodecs frame");
-            const auto* source = cpu->buffer().data();
-            const auto stride = cpu->row_stride();
+            const auto image_buffer = input.frame.image->to_buffer();
+            const auto* source = image_buffer.data();
+            const auto stride = static_cast<std::size_t>(width) * (rgb ? 3u : 1u);
             const auto channels = rgb ? 3u : 1u;
             packed.resize(count * 4);
             for (std::size_t i = 0; i < count; ++i) {
@@ -1266,16 +1265,16 @@ void register_av_webcodecs(DatasetCodecRegistry& registry) {
                                                           options.encoder_options);
                 },
         });
-    registry.register_decoder(
-        "webcodecs:", DecoderRegistration{
-                          .codecs = {"avc1", "avc3", "hvc1", "hev1", "av01"},
-                          .factory =
-                              [](std::string_view codec, const ColumnOpenOptions& options) {
-                                  // TODO: Honor the requested decoded data placement.
-                                  return codecs::make_webcodecs_decoder(codec,
-                                                                        options.decoder_options);
-                              },
-                      });
+    registry.register_decoder("webcodecs:",
+                              DecoderRegistration{
+                                  .codecs = {"avc1", "avc3", "hvc1", "hev1", "av01"},
+                                  .factory =
+                                      [](std::string_view codec, const ColumnOpenOptions& options) {
+                                          // TODO: Honor the requested decoded data placement.
+                                          return codecs::make_webcodecs_decoder(
+                                              codec, options.decoder_options);
+                                      },
+                              });
     const auto register_format = [&registry](std::string name, std::string codec,
                                              std::vector<std::string> identifiers) {
         registry.register_encoder(
@@ -1293,14 +1292,13 @@ void register_av_webcodecs(DatasetCodecRegistry& registry) {
                 },
             });
         registry.register_decoder(
-            name,
-            DecoderRegistration{
-                .codecs = std::move(identifiers),
-                .factory = [](std::string_view, const ColumnOpenOptions& options) -> Decoder {
-                    // TODO: Honor the requested decoded data placement.
-                    return make_webcodecs_decoder({}, options.decoder_options);
-                },
-            });
+            name, DecoderRegistration{
+                      .codecs = std::move(identifiers),
+                      .factory = [](std::string_view, const ColumnOpenOptions& options) -> Decoder {
+                          // TODO: Honor the requested decoded data placement.
+                          return make_webcodecs_decoder({}, options.decoder_options);
+                      },
+                  });
     };
     register_format("h264", "avc1", {"avc1", "avc3"});
     register_format("h265", "hvc1", {"hvc1", "hev1"});

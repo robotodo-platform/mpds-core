@@ -45,9 +45,11 @@ utils::Fraction rescale_codec_time(utils::Fraction value, std::int64_t timescale
 } // namespace
 
 MP4TrackEncoder::MP4TrackEncoder(MP4Container& container, std::string title,
-                                 codecs::Encoder encoder, std::optional<utils::Fraction> time_base)
+                                 codecs::Encoder encoder, std::optional<utils::Fraction> time_base,
+                                 bool time_rounding)
     : container_(container), encoder_(std::move(encoder)),
       time_base_(time_base.value_or(utils::Fraction(1, MP4Container::DefaultTimescale))),
+      time_rounding_(time_rounding),
       state_changed_(std::make_shared<utils::AsyncEvent>()) {
     std::visit(
         [](const auto& encoder) {
@@ -185,10 +187,31 @@ void MP4TrackEncoder::write_outputs_locked() {
         this->encoder_);
 }
 
-utils::Task<void> MP4TrackEncoder::write(utils::Fraction timestamp, Value value) {
+utils::Task<void> MP4TrackEncoder::write(std::optional<utils::Fraction> coord, Value value) {
     this->begin_operation();
     utils::ScopeExit operation([this] { this->finish_operation(); });
     std::lock_guard lock(this->mutex_);
+    auto timestamp = coord ? *coord : this->last_written_
+                                          ? *this->last_written_ + this->time_base_
+                                          : utils::Fraction{};
+    if (coord && this->time_rounding_) {
+        const auto numerator = static_cast<__int128>(timestamp.numerator()) *
+                               this->time_base_.denominator();
+        const auto denominator = static_cast<__int128>(timestamp.denominator()) *
+                                 this->time_base_.numerator();
+        if (numerator < 0)
+            throw std::invalid_argument("negative presentation time is not supported");
+        auto ticks = numerator / denominator;
+        const auto remainder = numerator % denominator;
+        if (remainder > denominator - remainder ||
+            (remainder == denominator - remainder && ticks % 2 != 0))
+            ++ticks;
+        const auto media_ticks = ticks * this->time_base_.numerator();
+        if (media_ticks > INT64_MAX)
+            throw std::overflow_error("rounded timestamp exceeds MP4 track clock");
+        timestamp = utils::Fraction(static_cast<std::int64_t>(media_ticks),
+                                    this->time_base_.denominator());
+    }
     this->validate_timestamp_value_locked(timestamp);
     try {
         this->configure_locked(value);

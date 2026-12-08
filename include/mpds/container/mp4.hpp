@@ -123,7 +123,7 @@ class MP4Container final {
     mutable std::vector<std::vector<std::size_t>> sync_indices_;
     mutable std::vector<bool> sync_index_ready_;
     std::vector<Timestamp> origins_;
-    std::uint32_t movie_timescale_ = 1000;
+    std::uint32_t movie_timescale_ = 1;
     void configure_track(TrackIndex, const codecs::CodecConfig&);
     void ensure_pts_index(TrackIndex track_index);
     void ensure_sync_index(TrackIndex track_index);

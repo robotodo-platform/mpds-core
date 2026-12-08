@@ -75,7 +75,7 @@ class PausingInvalidImage final : public Image {
         return video_height;
     }
 
-    std::shared_ptr<const Tensor> tensor() const override {
+    std::shared_ptr<const Tensor> to_tensor() const override {
         throw std::logic_error("invalid test image must never reach a codec");
     }
 
@@ -123,16 +123,17 @@ void test_main(int, char**) {
     CreateOptions create;
     create.spec = video_schema({"front", "rear"});
     // The invalid-image gate below deliberately exercises shape validation.
-    create.spec.columns.at("front") =
-        ImageSpec{.shape = std::vector<std::size_t>{video_height, video_width},
-                  .format = ImageFormat::L};
+    create.spec.columns.at("front") = ImageSpec{
+        .shape = std::vector<std::size_t>{video_height, video_width}, .format = ImageFormat::L};
     auto writer = Dataset::create(file, std::move(create)).get();
 
     // A paused invalid sample must not block writes to independent columns.
     Pause write_pause;
     write_pause.arm();
-    auto first_write = writer->write_sample({{0, 25}, "front",
-        std::shared_ptr<const Image>(std::make_shared<PausingInvalidImage>(write_pause))});
+    auto first_write = writer->write_sample(
+        {{0, 25},
+         "front",
+         std::shared_ptr<const Image>(std::make_shared<PausingInvalidImage>(write_pause))});
     std::thread writer_thread([&] { first_write.start(); });
     write_pause.wait_until_blocked();
     writer->write_sample({{0, 25}, "rear", video_frame(80)}).get();
@@ -181,16 +182,15 @@ void test_main(int, char**) {
     read_pause.release();
     range_thread.join();
     const auto first_sample = first_next.get();
-    assert(first_sample && first_sample->coord == Timestamp(0, 25) &&
-           first_sample->key == "front");
+    assert(first_sample && first_sample->coord == Timestamp(0, 25) && first_sample->key == "front");
 
     // Parallel reads on independent iterators sharing the same MP4 index.
     std::vector<Dataset::AsyncIterator> streams;
     streams.reserve(frame_count);
     for (std::size_t i = 0; i < frame_count; ++i)
-        streams.emplace_back(reader->read_samples({
-            .coords = std::vector<Timestamp>{{static_cast<std::int64_t>(i), 25}},
-            .keys = std::vector<std::string>{"front"}}));
+        streams.emplace_back(reader->read_samples(
+            {.coords = std::vector<Timestamp>{{static_cast<std::int64_t>(i), 25}},
+             .keys = std::vector<std::string>{"front"}}));
     std::vector<utils::Task<std::optional<DatasetSample>>> reads;
     for (auto& stream : streams)
         reads.emplace_back(stream.next());

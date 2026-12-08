@@ -5,6 +5,7 @@
 #include "mpds/datatypes/object.hpp"
 #include "mpds/utils/fraction.hpp"
 #include <cstdint>
+#include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
 #include <string_view>

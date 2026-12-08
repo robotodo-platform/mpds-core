@@ -2,6 +2,7 @@
 #include "mpds/datatypes/image.hpp"
 #include "mpds/datatypes/common.hpp"
 #include "mpds/datatypes/tensor.hpp"
+#include "mpds/errors.hpp"
 #include <array>
 #include <limits>
 #include <stdexcept>
@@ -15,6 +16,73 @@ constexpr std::array formats{
     std::pair{ImageFormat::RGB24, "rgb24"},
     std::pair{ImageFormat::YUV420P, "yuv420p"},
     std::pair{ImageFormat::NV12, "nv12"},
+};
+
+std::size_t image_buffer_size(std::uint32_t width, std::uint32_t height, ImageFormat format) {
+    if (!width || !height)
+        throw std::invalid_argument("Image dimensions must be positive");
+    const auto pixels = static_cast<std::uint64_t>(width) * height;
+    if (pixels > SIZE_MAX)
+        throw std::overflow_error("Image size exceeds addressable memory");
+    switch (format) {
+    case ImageFormat::GRAY8:
+        return static_cast<std::size_t>(pixels);
+    case ImageFormat::RGB24:
+        if (pixels > SIZE_MAX / 3)
+            throw std::overflow_error("Image size exceeds addressable memory");
+        return static_cast<std::size_t>(pixels * 3);
+    case ImageFormat::YUV420P:
+    case ImageFormat::NV12:
+        if ((width | height) & 1)
+            throw std::invalid_argument("4:2:0 image dimensions must be even");
+        if (pixels > SIZE_MAX - pixels / 2)
+            throw std::overflow_error("Image size exceeds addressable memory");
+        return static_cast<std::size_t>(pixels + pixels / 2);
+    }
+    throw std::invalid_argument("unsupported image format");
+}
+
+class BufferImage final : public Image {
+  public:
+    BufferImage(Buffer buffer, std::uint32_t width, std::uint32_t height, ImageFormat format)
+        : buffer_(std::move(buffer)), width_(width), height_(height), format_(format) {
+        const auto expected = image_buffer_size(width_, height_, format_);
+        if (buffer_.size() != expected)
+            throw std::invalid_argument(
+                "image Buffer size does not match its format and dimensions");
+        if (buffer_.device().type != DeviceType::CPU)
+            throw UnsupportedError("planar Image Buffer storage requires CPU memory");
+    }
+
+    ImageFormat format() const noexcept override {
+        return format_;
+    }
+
+    std::uint32_t width() const noexcept override {
+        return width_;
+    }
+
+    std::uint32_t height() const noexcept override {
+        return height_;
+    }
+
+    std::shared_ptr<const Tensor> to_tensor() const override {
+        if (format_ == ImageFormat::YUV420P || format_ == ImageFormat::NV12)
+            throw std::logic_error("planar Image has no single tensor view");
+        if (format_ == ImageFormat::RGB24)
+            return Tensor::from_buffer(buffer_, {TensorDTypeCode::UInt, 8, 1},
+                                       {height_, width_, 3});
+        return Tensor::from_buffer(buffer_, {TensorDTypeCode::UInt, 8, 1}, {height_, width_});
+    }
+
+    Buffer to_buffer() const override {
+        return buffer_;
+    }
+
+  private:
+    Buffer buffer_;
+    std::uint32_t width_, height_;
+    ImageFormat format_;
 };
 } // namespace
 
@@ -90,24 +158,29 @@ void ImageSpec::validate(const Image& image) const {
         throw std::invalid_argument("image does not match ImageSpec");
 }
 
-std::shared_ptr<const Image> Image::cast(std::shared_ptr<const Image> image) {
-    if (!image)
-        throw std::invalid_argument("cannot cast null image");
-    return image;
+Buffer Image::to_buffer() const {
+    return to_tensor()->to_buffer();
 }
 
-const Image& Image::cast(const Image& image) noexcept {
-    return image;
+std::shared_ptr<const Image> Image::from_tensor(const Tensor& tensor,
+                                                std::optional<ImageFormat> format) {
+    return std::make_shared<TensorImage>(tensor, format);
 }
 
-std::shared_ptr<const Image> Image::cast(const Tensor& tensor) {
-    return std::make_shared<TensorImage>(tensor);
-}
-
-std::shared_ptr<const Image> Image::cast(std::shared_ptr<const Tensor> tensor) {
+std::shared_ptr<const Image> Image::from_tensor(std::shared_ptr<const Tensor> tensor,
+                                                std::optional<ImageFormat> format) {
     if (!tensor)
-        throw std::invalid_argument("cannot cast null tensor to image");
-    return std::make_shared<TensorImage>(std::move(tensor));
+        throw std::invalid_argument("cannot construct Image from null Tensor");
+    return std::make_shared<TensorImage>(std::move(tensor), format);
+}
+
+std::shared_ptr<const Image> Image::from_buffer(Buffer buffer, std::uint32_t width,
+                                                std::uint32_t height, ImageFormat format) {
+    if (buffer.size() != image_buffer_size(width, height, format))
+        throw std::invalid_argument("image Buffer size does not match its format and dimensions");
+    if (format == ImageFormat::GRAY8 || format == ImageFormat::RGB24)
+        return std::make_shared<TensorImage>(width, height, format, std::move(buffer));
+    return std::make_shared<BufferImage>(std::move(buffer), width, height, format);
 }
 
 TensorImage::TensorImage(std::uint32_t width, std::uint32_t height, ImageFormat format, Buffer data,
@@ -125,8 +198,9 @@ TensorImage::TensorImage(std::uint32_t width, std::uint32_t height, ImageFormat 
         stride_ = row_bytes;
     if (stride_ < row_bytes || stride_ > std::numeric_limits<int>::max())
         throw std::invalid_argument("invalid Image row stride");
-    if (data_.device().type != DeviceType::CPU && data_.device().type != DeviceType::CUDA)
-        throw std::invalid_argument("TensorImage requires CPU or CUDA storage");
+    if (data_.device().type != DeviceType::CPU && data_.device().type != DeviceType::CUDA &&
+        data_.device().type != DeviceType::WebGPU)
+        throw UnsupportedError("unsupported TensorImage storage device");
     if (row_bytes > SIZE_MAX / height_)
         throw std::overflow_error("Image size exceeds addressable memory");
     if (static_cast<std::size_t>(height_ - 1) > (SIZE_MAX - row_bytes) / stride_)
@@ -150,7 +224,9 @@ TensorImage::TensorImage(std::shared_ptr<const Tensor> tensor, std::optional<Ima
 }
 
 void TensorImage::init_from_tensor(const Tensor& tensor, std::optional<ImageFormat> format) {
-    const auto& view = tensor.view();
+    std::shared_ptr<DLManagedTensorVersioned> managed(
+        tensor.to_dlpack(), [](DLManagedTensorVersioned* p) { p->deleter(p); });
+    const auto& view = managed->dl_tensor;
     if (!format) {
         if (view.ndim == 2)
             format = ImageFormat::GRAY8;
@@ -160,9 +236,16 @@ void TensorImage::init_from_tensor(const Tensor& tensor, std::optional<ImageForm
             throw std::invalid_argument("cannot infer image pixel format from tensor shape");
     }
     format_ = *format;
-    if (view.device.device_type != kDLCPU && view.device.device_type != kDLCUDA)
-        throw std::invalid_argument("TensorImage requires CPU or CUDA storage");
-    if (view.dtype.code != kDLUInt || view.dtype.bits != 8 || view.dtype.lanes != 1)
+    DeviceSpec device;
+    if (view.device.device_type == kDLCPU)
+        device = {DeviceType::CPU, view.device.device_id};
+    else if (view.device.device_type == kDLCUDA)
+        device = {DeviceType::CUDA, view.device.device_id};
+    else if (view.device.device_type == kDLWebGPU)
+        device = {DeviceType::WebGPU, view.device.device_id};
+    else
+        throw UnsupportedError("TensorImage does not support this DLPack device");
+    if (tensor.dtype() != TensorDType{TensorDTypeCode::UInt, 8, 1})
         throw std::invalid_argument("TensorImage requires uint8 pixels");
     const bool rgb = format_ == ImageFormat::RGB24;
     if (format_ != ImageFormat::GRAY8 && !rgb)
@@ -188,28 +271,24 @@ void TensorImage::init_from_tensor(const Tensor& tensor, std::optional<ImageForm
     // needs an independent DLPack owner so the resulting Image can outlive it.
     std::shared_ptr<const void> owner = source_tensor_;
     if (!owner)
-        owner = std::shared_ptr<DLManagedTensorVersioned>(
-            tensor.to_dlpack(), [](DLManagedTensorVersioned* p) { p->deleter(p); });
+        owner = managed;
     const auto* first = reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(view.data) +
                                                       view.byte_offset);
     const auto size = (static_cast<std::size_t>(height) - 1) * row_stride + row_bytes;
-    data_ = Buffer::wrap(std::move(owner), first, size,
-                         {view.device.device_type == kDLCUDA ? DeviceType::CUDA : DeviceType::CPU,
-                          view.device.device_id},
-                         tensor.stream());
+    data_ = Buffer::wrap(std::move(owner), first, size, device);
     width_ = width;
     height_ = height;
     stride_ = row_stride;
 }
 
-std::shared_ptr<const Tensor> TensorImage::tensor() const {
+std::shared_ptr<const Tensor> TensorImage::to_tensor() const {
     if (source_tensor_)
         return source_tensor_;
     if (format_ == ImageFormat::RGB24)
         return Tensor::from_buffer(
-            data_, {kDLUInt, 8, 1}, {height_, width_, 3},
+            data_, {TensorDTypeCode::UInt, 8, 1}, {height_, width_, 3},
             std::vector<std::int64_t>{static_cast<std::int64_t>(stride_), 3, 1});
-    return Tensor::from_buffer(data_, {kDLUInt, 8, 1}, {height_, width_},
+    return Tensor::from_buffer(data_, {TensorDTypeCode::UInt, 8, 1}, {height_, width_},
                                std::vector<std::int64_t>{static_cast<std::int64_t>(stride_), 1});
 }
 

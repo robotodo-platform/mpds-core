@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <bit>
 #include <charconv>
-#include <cstring>
 #include <limits>
 #include <msgpack.hpp>
 #include <stdexcept>
@@ -22,21 +21,21 @@ namespace {
 // See docs/_internal/todos/arraycodec-uri.md.
 constexpr std::string_view CodecUri = "urn:mpds:arraycodec";
 
-std::size_t element_size(DLDataType dtype) {
+std::size_t element_size(TensorDType dtype) {
     if (dtype.lanes != 1 || dtype.bits % 8)
         throw UnsupportedError("arraycodec requires single-lane, byte-aligned tensor elements");
     const auto bits = dtype.bits;
     switch (dtype.code) {
-    case kDLBool:
+    case TensorDTypeCode::Bool:
         if (bits == 8)
             return 1;
         break;
-    case kDLInt:
-    case kDLUInt:
+    case TensorDTypeCode::Int:
+    case TensorDTypeCode::UInt:
         if (bits == 8 || bits == 16 || bits == 32 || bits == 64)
             return bits / 8;
         break;
-    case kDLFloat:
+    case TensorDTypeCode::Float:
         if (bits == 16 || bits == 32 || bits == 64)
             return bits / 8;
         break;
@@ -46,12 +45,12 @@ std::size_t element_size(DLDataType dtype) {
     throw UnsupportedError("unsupported arraycodec tensor dtype");
 }
 
-std::string dtype_string(DLDataType dtype) {
+std::string dtype_string(TensorDType dtype) {
     const auto size = element_size(dtype);
-    const char kind = dtype.code == kDLBool   ? 'b'
-                      : dtype.code == kDLInt  ? 'i'
-                      : dtype.code == kDLUInt ? 'u'
-                                              : 'f';
+    const char kind = dtype.code == TensorDTypeCode::Bool   ? 'b'
+                      : dtype.code == TensorDTypeCode::Int  ? 'i'
+                      : dtype.code == TensorDTypeCode::UInt ? 'u'
+                                                            : 'f';
     const char byte_order = size == 1                                    ? '|'
                             : std::endian::native == std::endian::little ? '<'
                                                                          : '>';
@@ -59,7 +58,7 @@ std::string dtype_string(DLDataType dtype) {
 }
 
 struct ParsedDType {
-    DLDataType dtype;
+    TensorDType dtype;
     bool swap_bytes;
 };
 
@@ -71,25 +70,29 @@ ParsedDType parse_dtype(std::string_view text) {
     const auto [end, error] = std::from_chars(number.data(), number.data() + number.size(), size);
     if (error != std::errc{} || end != number.data() + number.size() || !size)
         throw std::invalid_argument("invalid arraycodec numpy dtype width");
+    if (size > 8)
+        throw UnsupportedError("unsupported arraycodec numpy dtype width");
 
-    DLDataType dtype{};
+    TensorDType dtype{};
     switch (text[1]) {
     case 'b':
-        dtype = DLDataType{.code = kDLBool, .bits = 8, .lanes = 1};
+        dtype = TensorDType{.code = TensorDTypeCode::Bool, .bits = 8, .lanes = 1};
         break;
     case 'i':
-        dtype = DLDataType{.code = kDLInt, .bits = static_cast<std::uint8_t>(size * 8), .lanes = 1};
+        dtype = TensorDType{
+            .code = TensorDTypeCode::Int, .bits = static_cast<std::uint8_t>(size * 8), .lanes = 1};
         break;
     case 'u':
-        dtype =
-            DLDataType{.code = kDLUInt, .bits = static_cast<std::uint8_t>(size * 8), .lanes = 1};
+        dtype = TensorDType{
+            .code = TensorDTypeCode::UInt, .bits = static_cast<std::uint8_t>(size * 8), .lanes = 1};
         break;
     case 'f':
-        dtype =
-            DLDataType{.code = kDLFloat, .bits = static_cast<std::uint8_t>(size * 8), .lanes = 1};
+        dtype = TensorDType{.code = TensorDTypeCode::Float,
+                            .bits = static_cast<std::uint8_t>(size * 8),
+                            .lanes = 1};
         break;
     default:
-        throw UnsupportedError("arraycodec numpy dtype is not representable in DLPack");
+        throw UnsupportedError("unsupported arraycodec numpy dtype");
     }
     if (size > 8 || element_size(dtype) != size || (text[1] == 'b' && size != 1))
         throw UnsupportedError("unsupported arraycodec numpy dtype width");
@@ -99,68 +102,6 @@ ParsedDType parse_dtype(std::string_view text) {
     const bool swap = size > 1 && order != '=' &&
                       ((order == '<') != (std::endian::native == std::endian::little));
     return ParsedDType{.dtype = dtype, .swap_bytes = swap};
-}
-
-std::size_t element_count(const DLTensor& view) {
-    if (view.ndim < 0 || (view.ndim && !view.shape))
-        throw std::invalid_argument("invalid arraycodec tensor shape");
-    std::size_t count = 1;
-    for (int i = 0; i < view.ndim; ++i) {
-        if (view.shape[i] < 0)
-            throw std::invalid_argument("negative arraycodec tensor dimension");
-        auto dim = static_cast<std::size_t>(view.shape[i]);
-        if (dim && count > std::numeric_limits<std::size_t>::max() / dim)
-            throw std::overflow_error("arraycodec tensor element count overflow");
-        count *= dim;
-    }
-    return count;
-}
-
-std::vector<std::uint8_t> pack_tensor(const Tensor& tensor) {
-    const auto cpu = tensor.to_cpu();
-    const auto& view = cpu->view();
-    const auto item = element_size(view.dtype);
-    const auto count = element_count(view);
-    if (count > std::numeric_limits<std::size_t>::max() / item)
-        throw std::overflow_error("arraycodec tensor byte count overflow");
-    std::vector<std::uint8_t> bytes(count * item);
-    if (bytes.empty())
-        return bytes;
-
-    const auto* source = static_cast<const std::uint8_t*>(view.data) + view.byte_offset;
-    bool contiguous = true;
-    std::size_t stride = 1;
-    for (int i = view.ndim; i-- > 0;) {
-        if (view.strides && view.strides[i] != static_cast<std::int64_t>(stride)) {
-            contiguous = false;
-            break;
-        }
-        const auto dim = static_cast<std::size_t>(view.shape[i]);
-        if (dim && stride > std::numeric_limits<std::size_t>::max() / dim) {
-            contiguous = false;
-            break;
-        }
-        stride *= dim;
-    }
-    if (contiguous) {
-        std::memcpy(bytes.data(), source, bytes.size());
-    } else {
-        std::vector<std::size_t> coords(view.ndim, 0);
-        for (std::size_t n = 0; n < count; ++n) {
-            std::size_t index = 0;
-            for (int axis = 0; axis < view.ndim; ++axis) {
-                const auto step = view.strides ? static_cast<std::size_t>(view.strides[axis]) : 0;
-                index += coords[axis] * step;
-            }
-            std::memcpy(bytes.data() + n * item, source + index * item, item);
-            for (int axis = view.ndim; axis-- > 0;) {
-                if (++coords[axis] < static_cast<std::size_t>(view.shape[axis]))
-                    break;
-                coords[axis] = 0;
-            }
-        }
-    }
-    return bytes;
 }
 
 struct ArrayRecord {
@@ -184,10 +125,12 @@ struct MessagePackBuffer {
 
 std::vector<std::uint8_t> serialize(const Tensor& tensor) {
     const auto shape = tensor.shape();
+    const auto packed = tensor.to_buffer();
+    const auto bytes = packed.bytes();
     const ArrayRecord record{
         .dtype = dtype_string(tensor.dtype()),
         .shape = {shape.begin(), shape.end()},
-        .data = pack_tensor(tensor),
+        .data = {bytes.begin(), bytes.end()},
     };
     MessagePackBuffer output;
     msgpack::pack(output, record);
@@ -208,10 +151,6 @@ std::shared_ptr<const Tensor> deserialize(const std::vector<std::uint8_t>& paylo
     const auto& object = handle.get();
     if (offset != payload.size() || object.type != msgpack::type::ARRAY ||
         object.via.array.size != 3)
-        throw std::invalid_argument("arraycodec record must be [dtype, shape, binary data]");
-    const auto* fields = object.via.array.ptr;
-    if (fields[0].type != msgpack::type::STR || fields[1].type != msgpack::type::ARRAY ||
-        fields[2].type != msgpack::type::BIN)
         throw std::invalid_argument("arraycodec record must be [dtype, shape, binary data]");
     ArrayRecord record;
     try {
@@ -340,27 +279,26 @@ void ArrayCodecDecoder::close() noexcept {
 }
 
 void register_data_arraycodec(DatasetCodecRegistry& registry) {
-    registry.register_encoder(
-        "arraycodec",
-        EncoderRegistration{
-            .codecs = {std::string(CodecUri)},
-            .factory =
-                [](std::string_view, const ColumnCreateOptions&) {
-                    // TODO: Honor encoder options and device placement.
-                    // Serialization currently stages through CPU memory.
-                    return std::make_unique<codecs::ArrayCodecEncoder>();
-                },
-        });
-    registry.register_decoder(
-        "arraycodec",
-        DecoderRegistration{
-            .codecs = {std::string(CodecUri)},
-            .factory =
-                [](std::string_view, const ColumnOpenOptions&) {
-                    // TODO: Honor decoder options and allocate decoded tensors on the requested device.
-                    return std::make_unique<codecs::ArrayCodecDecoder>();
-                },
-        });
+    registry.register_encoder("arraycodec",
+                              EncoderRegistration{
+                                  .codecs = {std::string(CodecUri)},
+                                  .factory =
+                                      [](std::string_view, const ColumnCreateOptions&) {
+                                          // TODO: Honor encoder options and device placement.
+                                          // Serialization currently stages through CPU memory.
+                                          return std::make_unique<codecs::ArrayCodecEncoder>();
+                                      },
+                              });
+    registry.register_decoder("arraycodec",
+                              DecoderRegistration{
+                                  .codecs = {std::string(CodecUri)},
+                                  .factory =
+                                      [](std::string_view, const ColumnOpenOptions&) {
+                                          // TODO: Honor decoder options and allocate decoded
+                                          // tensors on the requested device.
+                                          return std::make_unique<codecs::ArrayCodecDecoder>();
+                                      },
+                              });
     registry.register_default_encoder(DataType::Tensor, "arraycodec");
     registry.register_default_decoder(DataType::Tensor, "arraycodec");
 }

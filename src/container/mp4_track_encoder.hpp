@@ -24,7 +24,7 @@ namespace mpds::container {
 class MP4TrackEncoder final {
   public:
     MP4TrackEncoder(MP4Container& container, std::string title, codecs::Encoder encoder,
-                    std::optional<utils::Fraction> time_base);
+                    std::optional<utils::Fraction> time_base, bool time_rounding);
     ~MP4TrackEncoder();
 
     MP4TrackEncoder(const MP4TrackEncoder&) = delete;
@@ -32,7 +32,7 @@ class MP4TrackEncoder final {
 
     void validate_timestamp(utils::Fraction timestamp) const;
     utils::Task<void> configure(const Value& value);
-    utils::Task<void> write(utils::Fraction timestamp, Value value);
+    utils::Task<void> write(std::optional<utils::Fraction> coord, Value value);
     utils::Task<void> flush();
     bool configured() const;
     utils::Task<void> close();
@@ -54,6 +54,7 @@ class MP4TrackEncoder final {
     TrackIndex track_index_;
     codecs::Encoder encoder_;
     utils::Fraction time_base_;
+    bool time_rounding_;
 
     mutable std::mutex mutex_;
     std::optional<utils::Fraction> last_written_;

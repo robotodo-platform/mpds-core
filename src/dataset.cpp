@@ -264,17 +264,21 @@ utils::Task<std::unique_ptr<Dataset>> Dataset::open(std::shared_ptr<utils::FileI
 }
 
 utils::Task<void> Dataset::write_sample(DatasetSample sample) {
+    return this->write_sample(sample.coord, std::move(sample.key), std::move(sample.value));
+}
+
+utils::Task<void> Dataset::write_sample(std::optional<Timestamp> coord, std::string key, Value input) {
     this->begin_operation();
     utils::ScopeExit operation([this] { this->finish_operation(); });
     if (this->writer_failed_ || this->storage_->mode() != container::MP4Container::Mode::Write)
         throw std::logic_error("dataset is not writable");
-    const auto writer = this->writers_.find(sample.key);
+    const auto writer = this->writers_.find(key);
     if (writer == this->writers_.end())
-        throw std::out_of_range("unknown column: " + sample.key);
-    const auto& type = this->spec_.columns.at(sample.key);
-    auto value = cast_value(data_type(type), std::move(sample.value));
+        throw std::out_of_range("unknown column: " + key);
+    const auto& type = this->spec_.columns.at(key);
+    auto value = cast_value(data_type(type), std::move(input));
     validate_value(type, value);
-    co_await writer->second->write(sample.coord, std::move(value));
+    co_await writer->second->write(coord, std::move(value));
 }
 
 Dataset::CoordIterator::CoordIterator(Dataset* owner, Selection selection)
@@ -448,7 +452,8 @@ void Dataset::initialize(DatasetSpec spec,
             auto encoder = registry.make_encoder(dtype, setting);
             this->writers_.emplace(
                 name, std::make_unique<container::MP4TrackEncoder>(
-                          *this->storage_, name, std::move(encoder), setting.time_base));
+                          *this->storage_, name, std::move(encoder), setting.time_base,
+                          setting.time_rounding));
         }
         this->storage_->set_metadata("mpds_metadata", this->spec_.serialize().dump());
     } catch (...) {

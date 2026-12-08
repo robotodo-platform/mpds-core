@@ -77,6 +77,8 @@ struct ColumnCreateOptions {
     std::optional<DeviceSpec> device;
     // Timestamp unit in seconds; MP4's integer track timescale is derived internally.
     std::optional<utils::Fraction> time_base;
+    // Round off-grid coordinates to the nearest time-base tick (ties to even).
+    bool time_rounding = false;
 };
 
 struct CreateOptions {
@@ -121,6 +123,8 @@ class Dataset {
     std::optional<Object> userdata() const;
     void set_userdata(std::optional<Object> value);
     utils::Task<void> write_sample(DatasetSample sample);
+    // An omitted coordinate advances this column by one effective time-base tick.
+    utils::Task<void> write_sample(std::optional<Timestamp> coord, std::string key, Value value);
     class AsyncIterator;
 
     class CoordIterator {

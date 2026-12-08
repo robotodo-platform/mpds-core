@@ -84,8 +84,8 @@ void test_main(int, char**) {
              {"shape_only", ImageSpec{.shape = std::vector<std::size_t>{64, 64, 3}}},
              {"spatial_only", ImageSpec{.shape = std::vector<std::size_t>{64, 64}}},
              {"format_only", ImageSpec{.format = ImageFormat::L}},
-             {"both", ImageSpec{.shape = std::vector<std::size_t>{64, 64},
-                                .format = ImageFormat::L}},
+             {"both",
+              ImageSpec{.shape = std::vector<std::size_t>{64, 64}, .format = ImageFormat::L}},
          }) {
         const auto rgb = name == "shape_only";
         auto make_image = [rgb](std::uint8_t value) -> std::shared_ptr<const Image> {
@@ -100,17 +100,19 @@ void test_main(int, char**) {
             auto writer = create_dataset(storage, {.spec = schema});
             assert(writer->spec().columns == schema.columns);
             if (name == "shape_only")
-                rejects(
-                    [&] { writer->write_sample({{0, 25}, "camera", video_frame(20)}).get(); });
+                rejects([&] { writer->write_sample({{0, 25}, "camera", video_frame(20)}).get(); });
             if (constraint.format && *constraint.format == ImageFormat::L)
                 rejects([&] {
-                    writer->write_sample({{0, 25}, "camera",
-                        std::shared_ptr<const Image>(std::make_shared<TensorImage>(
-                            64, 64, ImageFormat::RGB,
-                            Buffer::from_vector(Bytes(64 * 64 * 3, 33))))}).get();
+                    writer
+                        ->write_sample({{0, 25},
+                                        "camera",
+                                        std::shared_ptr<const Image>(std::make_shared<TensorImage>(
+                                            64, 64, ImageFormat::RGB,
+                                            Buffer::from_vector(Bytes(64 * 64 * 3, 33))))})
+                        .get();
                 });
             // A native Tensor supplied for an image column is interpreted by Dataset.
-            writer->write_sample({{0, 25}, "camera", make_image(48)->tensor()}).get();
+            writer->write_sample({{0, 25}, "camera", make_image(48)->to_tensor()}).get();
             writer->write_sample({{1, 25}, "camera", make_image(80)}).get();
             writer->close().get();
         }
@@ -119,8 +121,7 @@ void test_main(int, char**) {
         const auto decoded = read_at(*reader, Timestamp(1, 25)).at("camera");
         const auto& image = std::get<std::shared_ptr<const Image>>(decoded);
         assert(image && image->width() == 64 && image->height() == 64);
-        assert(image->format() ==
-               (constraint.format ? *constraint.format : ImageFormat::RGB));
+        assert(image->format() == (constraint.format ? *constraint.format : ImageFormat::RGB));
         assert(std::abs(int(pixel(decoded)) - 80) <= 12);
         reader->close().get();
     }
@@ -141,12 +142,10 @@ void test_main(int, char**) {
     {
         CreateOptions options;
         options.spec.columns.emplace("data", ScalarSpec{DataType::Object});
-        for (const auto time_base : {Timestamp(0, 1), Timestamp(-1, 1000),
-                                     Timestamp(1, 4'294'967'297LL)}) {
+        for (const auto time_base :
+             {Timestamp(0, 1), Timestamp(-1, 1000), Timestamp(1, 4'294'967'297LL)}) {
             options.column_options["data"].time_base = time_base;
-            rejects([&] {
-                Dataset::create(std::make_shared<utils::MemoryFile>(), options).get();
-            });
+            rejects([&] { Dataset::create(std::make_shared<utils::MemoryFile>(), options).get(); });
         }
         // A large unreduced denominator is fine when the exact clock fits.
         options.column_options["data"].time_base = Timestamp(5'000'000, 5'000'000'000LL);
@@ -182,42 +181,88 @@ void test_main(int, char**) {
         const Bytes second{5, 6, 7};
         auto storage = std::make_shared<utils::MemoryFile>();
         {
-            auto writer = Dataset::create(
-                storage, {.spec = DatasetSpec{.columns = {{"", TensorSpec{}}}}}).get();
-            writer->write_sample({{0, 25}, "", Tensor::from_buffer(Buffer::from_vector(first),
-                                             DLDataType{.code = kDLInt, .bits = 16, .lanes = 1},
-                                             {2, 2})}).get();
-            writer->write_sample({{1, 25}, "", Tensor::from_buffer(Buffer::from_vector(second),
-                                             DLDataType{.code = kDLUInt, .bits = 8, .lanes = 1},
-                                             {3})}).get();
-            writer->write_sample({{2, 25}, "", std::shared_ptr<const Image>(
-                std::make_shared<TensorImage>(2, 2, ImageFormat::GRAY8,
-                    Buffer::from_vector(Bytes{9, 8, 7, 6})))}).get();
+            auto writer =
+                Dataset::create(storage, {.spec = DatasetSpec{.columns = {{"", TensorSpec{}}}}})
+                    .get();
+            writer
+                ->write_sample({{0, 25},
+                                "",
+                                Tensor::from_buffer(Buffer::from_vector(first),
+                                                    {TensorDTypeCode::Int, 16, 1}, {2, 2})})
+                .get();
+            writer
+                ->write_sample({{1, 25},
+                                "",
+                                Tensor::from_buffer(Buffer::from_vector(second),
+                                                    {TensorDTypeCode::UInt, 8, 1}, {3})})
+                .get();
+            writer
+                ->write_sample(
+                    {{2, 25},
+                     "",
+                     std::shared_ptr<const Image>(std::make_shared<TensorImage>(
+                         2, 2, ImageFormat::GRAY8, Buffer::from_vector(Bytes{9, 8, 7, 6})))})
+                .get();
             writer->close().get();
         }
         auto reader = Dataset::open(storage).get();
-        for (const auto& [time, shape, code, bits, expected] :
-             std::vector<std::tuple<Timestamp, std::vector<std::int64_t>, std::uint8_t,
-                                    std::uint8_t, Bytes>>{
-                 {Timestamp(0, 25), {2, 2}, kDLInt, 16, first},
-                 {Timestamp(1, 25), {3}, kDLUInt, 8, second},
-                 {Timestamp(2, 25), {2, 2}, kDLUInt, 8, {9, 8, 7, 6}}}) {
+        for (const auto& [time, shape, dtype, expected] :
+             std::vector<std::tuple<Timestamp, std::vector<std::int64_t>, TensorDType, Bytes>>{
+                 {Timestamp(0, 25), {2, 2}, {TensorDTypeCode::Int, 16, 1}, first},
+                 {Timestamp(1, 25), {3}, {TensorDTypeCode::UInt, 8, 1}, second},
+                 {Timestamp(2, 25), {2, 2}, {TensorDTypeCode::UInt, 8, 1}, {9, 8, 7, 6}}}) {
             const auto row = read_at(*reader, time);
-            const auto& tensor = std::get<std::shared_ptr<const Tensor>>(row.at(""))->view();
-            assert(tensor.ndim == static_cast<int>(shape.size()));
+            const auto& tensor = *std::get<std::shared_ptr<const Tensor>>(row.at(""));
+            assert(tensor.shape().size() == shape.size());
             for (std::size_t i = 0; i < shape.size(); ++i)
-                assert(tensor.shape[i] == shape[i]);
-            assert(tensor.dtype.code == code && tensor.dtype.bits == bits);
-            const auto* bytes = static_cast<const std::uint8_t*>(tensor.data) + tensor.byte_offset;
-            assert(Bytes(bytes, bytes + expected.size()) == expected);
+                assert(tensor.shape()[i] == shape[i]);
+            assert(tensor.dtype() == dtype);
+            const auto bytes_buffer = tensor.to_buffer();
+            const auto bytes = bytes_buffer.bytes();
+            assert(Bytes(bytes.begin(), bytes.end()) == expected);
         }
+        reader->close().get();
+    }
+
+    // Column clocks independently round and advance; rejected writes do not advance.
+    {
+        auto file = std::make_shared<utils::MemoryFile>();
+        CreateOptions options;
+        options.spec.columns = {{"a", ScalarSpec{DataType::Object}},
+                                {"b", ScalarSpec{DataType::Object}},
+                                {"c", ScalarSpec{DataType::Object}}};
+        options.column_options["a"].time_base = Timestamp(2, 15);
+        options.column_options["a"].time_rounding = true;
+        options.column_options["b"].time_base = Timestamp(1, 30);
+        auto writer = create_dataset(file, std::move(options));
+        writer->write_sample(std::nullopt, "a", Object(0)).get();
+        writer->write_sample(std::nullopt, "a", Object(1)).get();
+        rejects([&] { writer->write_sample({{1, 10}, "a", Object(99)}).get(); });
+        writer->write_sample({{1, 3}, "a", Object(2)}).get(); // tie to even (2 ticks)
+        writer->write_sample(std::nullopt, "a", Object(3)).get();
+        rejects([&] { writer->write_sample({{1, 100}, "b", Object(99)}).get(); });
+        writer->write_sample(std::nullopt, "b", Object(0)).get();
+        writer->write_sample({{1, 10}, "b", Object(1)}).get();
+        writer->write_sample(std::nullopt, "b", Object(2)).get();
+        writer->write_sample(std::nullopt, "c", Object(0)).get();
+        writer->write_sample(std::nullopt, "c", Object(1)).get();
+        writer->close().get();
+        auto reader = open_dataset(file);
+        assert(collect_coords(*reader, {.keys = std::vector<std::string>{"a"}}) ==
+               (std::vector<SampleCoord>{{{0, 1}, "a"}, {{2, 15}, "a"},
+                                         {{4, 15}, "a"}, {{2, 5}, "a"}}));
+        assert(collect_coords(*reader, {.keys = std::vector<std::string>{"b"}}) ==
+               (std::vector<SampleCoord>{{{0, 1}, "b"}, {{1, 10}, "b"}, {{2, 15}, "b"}}));
+        assert(collect_coords(*reader, {.keys = std::vector<std::string>{"c"}}) ==
+               (std::vector<SampleCoord>{{{0, 1}, "c"}, {{1, 1000000}, "c"}}));
         reader->close().get();
     }
 
     // Scalar and bytes columns still have no registered default encoder.
     rejects([&] {
-        Dataset::create(std::make_shared<utils::MemoryFile>(),
-                        {.spec = DatasetSpec{.columns = {{"scalar", ScalarSpec{DataType::Float32}}}}})
+        Dataset::create(
+            std::make_shared<utils::MemoryFile>(),
+            {.spec = DatasetSpec{.columns = {{"scalar", ScalarSpec{DataType::Float32}}}}})
             .get();
     });
     rejects([&] {
@@ -231,5 +276,4 @@ void test_main(int, char**) {
         invalid.spec = video_schema({"a"});
         Dataset::create(std::make_shared<utils::MemoryFile>(), std::move(invalid)).get();
     });
-
 }

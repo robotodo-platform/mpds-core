@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <nlohmann/json.hpp>
 #include <optional>
 #include <vector>
 
@@ -27,16 +28,22 @@ enum class ImageFormat {
 class Image {
   public:
     virtual ~Image() = default;
-    // Preserve image ownership; tensor conversion shares the underlying storage.
-    static std::shared_ptr<const Image> cast(std::shared_ptr<const Image> image);
-    static const Image& cast(const Image& image) noexcept;
-    static std::shared_ptr<const Image> cast(const Tensor& tensor);
-    static std::shared_ptr<const Image> cast(std::shared_ptr<const Tensor> tensor);
     virtual ImageFormat format() const noexcept = 0;
     virtual std::uint32_t width() const noexcept = 0;
     virtual std::uint32_t height() const noexcept = 0;
-    // One tensor; conversion may allocate, but never implicitly changes device.
-    virtual std::shared_ptr<const Tensor> tensor() const = 0;
+    // A single-tensor view is available for packed GRAY8 and RGB24 images.
+    // Planar formats deliberately do not pretend to be one tensor.
+    virtual std::shared_ptr<const Tensor> to_tensor() const = 0;
+    // Canonical packed CPU bytes in the image's declared format.
+    virtual Buffer to_buffer() const;
+
+    static std::shared_ptr<const Image>
+    from_tensor(const Tensor& tensor, std::optional<ImageFormat> format = std::nullopt);
+    static std::shared_ptr<const Image>
+    from_tensor(std::shared_ptr<const Tensor> tensor,
+                std::optional<ImageFormat> format = std::nullopt);
+    static std::shared_ptr<const Image> from_buffer(Buffer buffer, std::uint32_t width,
+                                                    std::uint32_t height, ImageFormat format);
 };
 
 class TensorImage final : public Image {
@@ -59,15 +66,7 @@ class TensorImage final : public Image {
         return height_;
     }
 
-    std::shared_ptr<const Tensor> tensor() const override;
-
-    const Buffer& buffer() const noexcept {
-        return data_;
-    }
-
-    std::size_t row_stride() const noexcept {
-        return stride_;
-    }
+    std::shared_ptr<const Tensor> to_tensor() const override;
 
   private:
     void init_from_tensor(const Tensor& tensor, std::optional<ImageFormat> format);

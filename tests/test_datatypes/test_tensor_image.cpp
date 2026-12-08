@@ -3,7 +3,6 @@
 #include "mpds/datatypes/common.hpp"
 #include "mpds/datatypes/image.hpp"
 #include "mpds/datatypes/tensor.hpp"
-#include <array>
 #include <cassert>
 #include <cstdint>
 #include <memory>
@@ -23,8 +22,15 @@ template <class F> void rejects(F&& f) {
     assert(rejected);
 }
 
-// A caller-owned Tensor implementation must work without exposing its storage
-// representation to Image conversion, Value, or DLPack consumers.
+using Managed = std::unique_ptr<DLManagedTensorVersioned, void (*)(DLManagedTensorVersioned*)>;
+
+Managed export_tensor(const Tensor& tensor) {
+    return Managed(tensor.to_dlpack(), [](DLManagedTensorVersioned* value) {
+        if (value && value->deleter)
+            value->deleter(value);
+    });
+}
+
 struct ExternalTensor final : Tensor {
     explicit ExternalTensor(std::shared_ptr<const Tensor> source) : source(std::move(source)) {}
 
@@ -32,16 +38,8 @@ struct ExternalTensor final : Tensor {
         return source->shape();
     }
 
-    DLDataType dtype() const noexcept override {
+    TensorDType dtype() const noexcept override {
         return source->dtype();
-    }
-
-    const DLTensor& view() const noexcept override {
-        return source->view();
-    }
-
-    const std::optional<CudaStream>& stream() const noexcept override {
-        return source->stream();
     }
 
     DLManagedTensorVersioned* to_dlpack() const override {
@@ -53,81 +51,133 @@ struct ExternalTensor final : Tensor {
 } // namespace
 
 void test_main(int, char**) {
-    const DLDataType u8{kDLUInt, 8, 1};
+    const TensorDType u8{TensorDTypeCode::UInt, 8, 1};
+    const TensorDType i16{TensorDTypeCode::Int, 16, 1};
     auto pixels =
         Buffer::from_vector({1, 2, 3, 4, 5, 6, 0xee, 0xee, 7, 8, 9, 10, 11, 12, 0xee, 0xee});
     auto padded = Tensor::from_buffer(pixels, u8, {2, 2, 3}, std::vector<std::int64_t>{8, 3, 1});
     assert(padded->shape().size() == 3);
     assert(padded->shape()[0] == 2 && padded->shape()[1] == 2 && padded->shape()[2] == 3);
-    assert(padded->dtype().code == kDLUInt && padded->dtype().bits == 8 &&
-           padded->dtype().lanes == 1);
-    const auto& view = padded->view();
-    assert(view.device.device_type == kDLCPU && view.device.device_id == 0);
-    assert(view.dtype.code == kDLUInt && view.dtype.bits == 8);
-    assert(view.ndim == 3 && view.shape[0] == 2 && view.shape[1] == 2 && view.shape[2] == 3);
-    assert(view.strides[0] == 8 && view.strides[1] == 3 && view.strides[2] == 1);
-    assert(view.data == pixels.data());
-    assert(view.byte_offset == 0);
-    assert(padded->to_cpu()->view().data == view.data); // CPU view is zero-copy.
+    assert(padded->dtype() == u8);
 
+    auto view = export_tensor(*padded);
+    const auto& descriptor = view->dl_tensor;
+    assert(descriptor.device.device_type == kDLCPU && descriptor.device.device_id == 0);
+    assert(descriptor.dtype.code == kDLUInt && descriptor.dtype.bits == 8);
+    assert(descriptor.ndim == 3 && descriptor.shape[0] == 2 && descriptor.shape[1] == 2 &&
+           descriptor.shape[2] == 3);
+    assert(descriptor.strides[0] == 8 && descriptor.strides[1] == 3 && descriptor.strides[2] == 1);
+    assert(descriptor.data == pixels.data());
+    assert(descriptor.byte_offset == 0);
+
+    auto shallow = padded->copy();
+    auto shallow_view = export_tensor(*shallow);
+    assert(shallow_view->dl_tensor.data == descriptor.data);
+    auto cpu_alias = padded->copy(DeviceSpec{DeviceType::CPU, 0});
+    assert(export_tensor(*cpu_alias)->dl_tensor.data == descriptor.data);
+    rejects([&] { (void)padded->copy(DeviceSpec{DeviceType::CUDA, 0}); });
+    rejects([&] { (void)padded->copy(DeviceSpec{DeviceType::WebGPU, 0}); });
+    assert(shallow->to_buffer().bytes().size() == 12);
+    const auto packed_buffer = shallow->to_buffer();
+    const auto packed = packed_buffer.bytes();
+    assert(std::vector<std::uint8_t>(packed.begin(), packed.end()) ==
+           std::vector<std::uint8_t>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}));
+    rejects([&] { (void)padded->copy(std::nullopt, true); });
+
+    // Signed DLPack strides are retained and packed in logical C order.
+    auto reversed = Tensor::from_buffer(Buffer::from_vector({0, 1, 2, 3, 4, 5}), u8, {6},
+                                        std::vector<std::int64_t>{-1}, 5);
+    auto reversed_view = export_tensor(*reversed);
+    assert(reversed_view->dl_tensor.strides[0] == -1);
+    assert(reversed_view->dl_tensor.byte_offset == 5);
+    // External producers may use the first logical element as data.
+    auto* external_reversed = reversed->to_dlpack();
+    external_reversed->dl_tensor.data = static_cast<std::uint8_t*>(external_reversed->dl_tensor.data) + 5;
+    external_reversed->dl_tensor.byte_offset = 0;
+    auto imported = Tensor::from_dlpack(external_reversed);
+    const auto imported_buffer = imported->to_buffer();
+    assert(Bytes(imported_buffer.bytes().begin(), imported_buffer.bytes().end()) ==
+           Bytes({5, 4, 3, 2, 1, 0}));
+    const auto reversed_bytes_buffer = reversed->to_buffer();
+    const auto reversed_bytes = reversed_bytes_buffer.bytes();
+    assert(std::vector<std::uint8_t>(reversed_bytes.begin(), reversed_bytes.end()) ==
+           std::vector<std::uint8_t>({5, 4, 3, 2, 1, 0}));
+
+    auto reversed_rows =
+        Tensor::from_buffer(Buffer::from_vector({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}), u8, {3, 4},
+                            std::vector<std::int64_t>{-4, 1}, 8);
+    const auto reversed_rows_bytes_buffer = reversed_rows->to_buffer();
+    const auto reversed_rows_bytes = reversed_rows_bytes_buffer.bytes();
+    assert(std::vector<std::uint8_t>(reversed_rows_bytes.begin(), reversed_rows_bytes.end()) ==
+           std::vector<std::uint8_t>({8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3}));
+
+    auto reversed_columns = Tensor::from_buffer(Buffer::from_vector({0, 1, 2, 3, 4, 5}), u8, {2, 3},
+                                                std::vector<std::int64_t>{3, -1}, 2);
+    const auto reversed_columns_bytes_buffer = reversed_columns->to_buffer();
+    const auto reversed_columns_bytes = reversed_columns_bytes_buffer.bytes();
+    assert(
+        std::vector<std::uint8_t>(reversed_columns_bytes.begin(), reversed_columns_bytes.end()) ==
+        std::vector<std::uint8_t>({2, 1, 0, 5, 4, 3}));
+    rejects([&] {
+        (void)Tensor::from_buffer(Buffer::from_vector({0, 1, 2, 3, 4}), u8, {6},
+                                  std::vector<std::int64_t>{-1}, 4);
+    });
+
+    // External Tensor implementations need only expose shape, dtype and DLPack.
     const std::shared_ptr<const Tensor> external = std::make_shared<ExternalTensor>(padded);
     assert(external->shape().size() == 3 && external->shape()[2] == 3);
-    assert(external->dtype().bits == 8);
-    assert(external->to_cpu()->view().data == pixels.data());
-    assert(std::get<std::shared_ptr<const Tensor>>(Value{external})->view().data == pixels.data());
-    assert(Image::cast(external)->tensor()->view().data == pixels.data());
+    assert(external->dtype() == u8);
+    auto external_view = export_tensor(*external);
+    assert(external_view->dl_tensor.data == pixels.data());
+    assert(std::get<std::shared_ptr<const Tensor>>(Value{external}) == external);
 
     const auto image = TensorImage(*padded, ImageFormat::RGB24);
     assert(image.width() == 2 && image.height() == 2);
-    assert(image.row_stride() == 8 && image.buffer().data() == pixels.data());
-    assert(TensorImage(*padded).format() == ImageFormat::RGB24);
-    auto roundtrip = image.tensor();
-    assert(roundtrip->view().data == pixels.data());
-    assert(roundtrip->view().strides[0] == 8);
-    assert(roundtrip->view().shape[2] == 3);
+    auto image_tensor = image.to_tensor();
+    auto image_tensor_view = export_tensor(*image_tensor);
+    assert(image_tensor_view->dl_tensor.data == pixels.data());
+    assert(image_tensor_view->dl_tensor.strides[0] == 8);
+    assert(image_tensor_view->dl_tensor.shape[2] == 3);
+    const auto image_bytes_buffer = image.to_buffer();
+    const auto image_bytes = image_bytes_buffer.bytes();
+    assert(std::vector<std::uint8_t>(image_bytes.begin(), image_bytes.end()) ==
+           std::vector<std::uint8_t>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}));
 
-    auto cast_image = Image::cast(padded);
-    assert(cast_image->width() == 2 && cast_image->height() == 2);
-    auto cast_tensor = Tensor::cast(cast_image);
-    assert(cast_tensor->view().data == pixels.data());
-    assert(Tensor::cast(*cast_image)->view().strides[0] == 8);
-    assert(Tensor::cast(padded)->view().data == pixels.data());
-    rejects([&] { (void)Image::cast(std::shared_ptr<const Image>{}); });
-    rejects([&] { (void)Image::cast(std::shared_ptr<const Tensor>{}); });
-    rejects([&] { (void)Tensor::cast(std::shared_ptr<const Image>{}); });
+    auto shared_image = Image::from_tensor(external, ImageFormat::RGB24);
+    assert(shared_image->width() == 2 && shared_image->height() == 2);
+    assert(shared_image->to_tensor() == external);
+    auto cast_back = shared_image->to_tensor();
+    auto cast_back_view = export_tensor(*cast_back);
+    assert(cast_back_view->dl_tensor.data == pixels.data());
 
-    // Runtime Value casts are the same ownership-preserving API used by Dataset.
+    // Runtime Value conversion uses the explicit from/to API.
     auto image_value = cast_value(DataType::Image, Value{padded});
     const auto& value_image = std::get<std::shared_ptr<const Image>>(image_value);
     assert(value_image->width() == 2 && value_image->height() == 2);
     assert(value_image->format() == ImageFormat::RGB24);
     auto tensor_value = cast_value(DataType::Tensor, image_value);
-    const auto& value_tensor = std::get<std::shared_ptr<const Tensor>>(tensor_value)->view();
-    assert(value_tensor.data == pixels.data());
-    assert(value_tensor.strides[0] == 8);
-    assert(static_cast<const std::uint8_t*>(value_tensor.data)[8] == 7);
-    // Extension values remain codec-owned; casting never guesses their type.
+    auto value_tensor = std::get<std::shared_ptr<const Tensor>>(tensor_value);
+    auto value_view = export_tensor(*value_tensor);
+    assert(value_view->dl_tensor.data == pixels.data());
+    assert(value_view->dl_tensor.strides[0] == 8);
+    // Extension values remain codec-owned; conversion never guesses their type.
     auto opaque = cast_value(DataType::Tensor, Value{std::any{42}});
     assert(std::any_cast<int>(std::get<std::any>(opaque)) == 42);
     rejects([&] { (void)cast_value(DataType::Tensor, Value{std::shared_ptr<const Image>{}}); });
 
-    // An Image created from an owned Tensor retains the exact Tensor object
-    // even if the caller releases the original shared_ptr.
+    // An Image created from an owned Tensor retains it after the caller releases it.
     auto temporary_tensor =
         Tensor::from_buffer(pixels, u8, {2, 2, 3}, std::vector<std::int64_t>{8, 3, 1});
     std::weak_ptr<const Tensor> retained = temporary_tensor;
-    auto owned_image = Image::cast(temporary_tensor);
-    auto owned_tensor = owned_image->tensor();
-    owned_tensor.reset();
+    auto owned_image = Image::from_tensor(temporary_tensor, ImageFormat::RGB24);
     temporary_tensor.reset();
     assert(!retained.expired());
-    assert(owned_image->tensor()->view().data == pixels.data());
+    assert(owned_image->to_tensor() == retained.lock());
 
-    // A managed DLPack export retains the pixels even after its originating
-    // Tensor and Image are destroyed.
+    // Managed DLPack exports retain the allocation independently.
     DLManagedTensorVersioned* exported = nullptr;
     {
-        auto value = TensorImage(*padded, ImageFormat::RGB24).tensor();
+        auto value = TensorImage(*padded, ImageFormat::RGB24).to_tensor();
         exported = value->to_dlpack();
         assert(exported->version.major == DLPACK_MAJOR_VERSION);
         assert(exported->flags & DLPACK_FLAG_BITMASK_READ_ONLY);
@@ -135,11 +185,17 @@ void test_main(int, char**) {
     assert(exported->dl_tensor.data == pixels.data());
     assert(static_cast<const std::uint8_t*>(exported->dl_tensor.data)[8] == 7);
     {
-        auto adopted = Tensor::from_dlpack(exported); // Ownership transfer.
-        auto copy = adopted;                          // Shallow ownership share, not pixel copy.
-        assert(copy->view().data == pixels.data());
+        auto adopted = Tensor::from_dlpack(exported);
+        auto adopted_view = export_tensor(*adopted);
+        assert(adopted_view->dl_tensor.data == pixels.data());
         exported = nullptr;
     }
+
+    // Legacy DLPack remains interoperable.
+    auto legacy = padded->to_dlpack_legacy();
+    auto legacy_tensor = Tensor::from_dlpack(legacy);
+    auto legacy_view = export_tensor(*legacy_tensor);
+    assert(legacy_view->dl_tensor.data == pixels.data());
 
     std::weak_ptr<Bytes> released;
     DLManagedTensorVersioned* lifetime = nullptr;
@@ -155,17 +211,22 @@ void test_main(int, char**) {
     lifetime->deleter(lifetime);
     assert(released.expired());
 
-    // GRAY8 has a single HW tensor.
     auto gray = TensorImage(2, 2, ImageFormat::GRAY8, Buffer::from_vector({16, 32, 64, 235}));
-    auto g = gray.tensor();
-    assert(g->view().ndim == 2 && g->view().shape[0] == 2 && g->view().shape[1] == 2);
-    assert(g->view().data == gray.buffer().data());
-    assert(TensorImage(*g).format() == ImageFormat::GRAY8);
+    auto gray_tensor = gray.to_tensor();
+    assert(gray_tensor->shape().size() == 2);
+    assert(gray_tensor->shape()[0] == 2 && gray_tensor->shape()[1] == 2);
+    const auto gray_bytes_buffer = gray.to_buffer();
+    const auto gray_bytes = gray_bytes_buffer.bytes();
+    assert(std::vector<std::uint8_t>(gray_bytes.begin(), gray_bytes.end()) ==
+           std::vector<std::uint8_t>({16, 32, 64, 235}));
 
-    // A single tensor cannot represent the color planes of I420 or NV12.
-    for (auto fmt : {ImageFormat::YUV420P, ImageFormat::NV12}) {
-        rejects(
-            [&] { (void)TensorImage(2, 2, fmt, Buffer::from_vector({16, 81, 235, 16, 90, 240})); });
+    // Planar formats remain images; their canonical Buffer is not forced into one Tensor.
+    for (auto format : {ImageFormat::YUV420P, ImageFormat::NV12}) {
+        auto planar =
+            Image::from_buffer(Buffer::from_vector({16, 81, 235, 16, 90, 240}), 2, 2, format);
+        assert(planar->format() == format);
+        assert(planar->to_buffer().size() == 6);
+        rejects([&] { (void)planar->to_tensor(); });
     }
 
     rejects([&] { (void)TensorImage(*padded, ImageFormat::GRAY8); });
@@ -173,36 +234,76 @@ void test_main(int, char**) {
         (void)TensorImage(*Tensor::from_buffer(Buffer::from_vector({1, 2, 3, 4}), u8, {4}));
     });
     rejects([&] { (void)TensorImage(*padded, ImageFormat::YUV420P); });
-    rejects([&] { Tensor::from_buffer(pixels, {kDLUInt, 7, 1}, {2, 2}); });
+    rejects([&] { Tensor::from_buffer(pixels, {TensorDTypeCode::UInt, 7, 1}, {2, 2}); });
     rejects([&] { Tensor::from_buffer(pixels, u8, {2, 2, 3}, std::vector<std::int64_t>{8, 3}); });
     rejects(
         [&] { Tensor::from_buffer(pixels, u8, {2, 2, 3}, std::vector<std::int64_t>{20, 3, 1}); });
     rejects([&] { Tensor::from_buffer(pixels, u8, {2, 2, 3}, std::vector<std::int64_t>{}); });
     rejects([&] { Tensor::from_buffer(pixels, u8, {-1, 2}); });
 
-    // CUDA pointers remain opaque: their metadata can be exchanged without
-    // a CPU read or implicit staging copy.
-    auto gpu_owner = std::make_shared<int>(1);
-    auto cuda = Buffer::wrap(gpu_owner, reinterpret_cast<void*>(0x1000), 128,
-                             DeviceSpec{.type = DeviceType::CUDA, .id = 0});
+    // Buffer equality is byte-value equality for host-accessible storage.
+    const auto buffer_value = Buffer::from_vector({1, 2, 3});
+    assert(buffer_value == Buffer::copy(buffer_value.bytes()));
+    assert(!(buffer_value == Buffer::from_vector({1, 2, 4})));
     rejects([&] {
-        (void)Buffer::wrap(gpu_owner, reinterpret_cast<void*>(0x1000), 128,
+        (void)Buffer::wrap(buffer_value.owner(), buffer_value.opaque_address(), buffer_value.size(),
+                           DeviceSpec{DeviceType::CPU, 1});
+    });
+
+    // CUDA storage remains opaque to host code but keeps its DLPack device
+    // identity and supports same-device shallow aliases.
+    auto device_owner = std::make_shared<int>(1);
+    auto cuda = Buffer::wrap(device_owner, reinterpret_cast<void*>(0x1000), 128,
+                             DeviceSpec{DeviceType::CUDA, 0});
+    rejects([&] {
+        (void)Buffer::wrap(device_owner, reinterpret_cast<void*>(0x1000), 128,
                            DeviceSpec{DeviceType::Auto});
     });
-    auto gpu = Tensor::from_buffer(cuda, u8, {4, 8});
-    assert(gpu->view().device.device_type == kDLCUDA);
-    assert(gpu->view().data == reinterpret_cast<void*>(0x1000));
-    auto* gpu_export = gpu->to_dlpack();
-    assert(gpu_export->dl_tensor.device.device_type == kDLCUDA);
-    gpu_export->deleter(gpu_export);
+    auto cuda_tensor = Tensor::from_buffer(cuda, u8, {4, 8});
+    auto cuda_view = export_tensor(*cuda_tensor);
+    assert(cuda_view->dl_tensor.device.device_type == kDLCUDA);
+    assert(cuda_view->dl_tensor.device.device_id == 0);
+    assert(cuda_view->dl_tensor.data == cuda.opaque_address());
+    auto cuda_alias = cuda_tensor->copy();
+    auto cuda_alias_view = export_tensor(*cuda_alias);
+    assert(cuda_alias_view->dl_tensor.device.device_type == kDLCUDA);
+    assert(cuda_alias_view->dl_tensor.data == cuda_view->dl_tensor.data);
+    auto cuda_import = Tensor::from_dlpack(cuda_tensor->to_dlpack());
+    assert(export_tensor(*cuda_import)->dl_tensor.device.device_type == kDLCUDA);
+    auto cuda_device_alias = cuda_tensor->copy(DeviceSpec{DeviceType::CUDA, 0});
+    assert(export_tensor(*cuda_device_alias)->dl_tensor.data == cuda_view->dl_tensor.data);
+    rejects([&] { (void)cuda_tensor->copy(DeviceSpec{DeviceType::CPU, 0}); });
+    rejects([&] { (void)cuda_tensor->to_buffer(); });
+
+    auto cuda_pixels = Buffer::wrap(device_owner, reinterpret_cast<void*>(0x1000), 32,
+                                    DeviceSpec{DeviceType::CUDA, 0});
+    auto cuda_image = Image::from_buffer(cuda_pixels, 8, 4, ImageFormat::GRAY8);
+    assert(cuda_image->width() == 8 && cuda_image->height() == 4);
+    auto cuda_image_tensor = cuda_image->to_tensor();
+    auto cuda_image_view = export_tensor(*cuda_image_tensor);
+    assert(cuda_image_view->dl_tensor.device.device_type == kDLCUDA);
+    assert(cuda_image_view->dl_tensor.data == cuda_pixels.opaque_address());
+    rejects([&] { (void)cuda_image->to_buffer(); });
+    auto cuda_image_from_tensor = Image::from_tensor(cuda_tensor, ImageFormat::GRAY8);
+    assert(cuda_image_from_tensor->to_tensor() == cuda_tensor);
+
+    auto cuda_planar = Buffer::wrap(device_owner, reinterpret_cast<void*>(0x3000), 6,
+                                    DeviceSpec{DeviceType::CUDA, 0});
+    rejects([&] { (void)Image::from_buffer(cuda_planar, 2, 2, ImageFormat::YUV420P); });
     rejects([&] { (void)cuda.bytes(); });
-    auto gpu_image = TensorImage(*gpu, ImageFormat::GRAY8);
-    auto gpu_roundtrip = gpu_image.tensor();
-    assert(gpu_roundtrip->view().device.device_type == kDLCUDA);
-    assert(gpu_roundtrip->view().device.device_id == 0);
-    assert(gpu_roundtrip->view().data == reinterpret_cast<void*>(0x1000));
-    assert(gpu_roundtrip->view().shape[0] == 4 && gpu_roundtrip->view().shape[1] == 8);
-    rejects([&] { (void)gpu_image.buffer().bytes(); });
+    rejects([&] { (void)(cuda == cuda); });
+
+    auto webgpu = Buffer::wrap(device_owner, reinterpret_cast<void*>(0x2000), 128,
+                               DeviceSpec{DeviceType::WebGPU, 0});
+    auto webgpu_tensor = Tensor::from_buffer(webgpu, u8, {4, 8});
+    auto webgpu_view = export_tensor(*webgpu_tensor);
+    assert(webgpu_view->dl_tensor.device.device_type == kDLWebGPU);
+    assert(webgpu_view->dl_tensor.data == webgpu.opaque_address());
+    auto webgpu_import = Tensor::from_dlpack(webgpu_tensor->to_dlpack());
+    assert(export_tensor(*webgpu_import)->dl_tensor.device.device_type == kDLWebGPU);
+    assert(export_tensor(*webgpu_tensor->copy(DeviceSpec{DeviceType::WebGPU, 0}))
+               ->dl_tensor.data == webgpu.opaque_address());
+    rejects([&] { (void)webgpu_tensor->to_buffer(); });
 
     assert(ImageFormat::RGB == ImageFormat::RGB24);
     assert(ImageFormat::L == ImageFormat::GRAY8);
@@ -227,18 +328,23 @@ void test_main(int, char**) {
     rejects([&] { ImageSpec{.shape = std::vector<std::size_t>{31, 48, 3}}.validate(rgb); });
     rejects([&] { ImageSpec{.format = ImageFormat::GRAY8}.validate(rgb); });
 
-    auto native_tensor = Tensor::from_buffer(Buffer::from_vector(Bytes(8)), {kDLInt, 32, 1}, {2});
-    TensorSpec{.shape = std::vector<std::size_t>{2}, .dtype = DataType::Int32}.validate(
+    auto native_tensor = Tensor::from_buffer(Buffer::from_vector(Bytes(8)), i16, {4});
+    TensorSpec{.shape = std::vector<std::size_t>{4}, .dtype = DataType::Int16}.validate(
         *native_tensor);
     rejects([&] { TensorSpec{.shape = std::vector<std::size_t>{3}}.validate(*native_tensor); });
-    auto scalar = Tensor::from_buffer(Buffer::from_vector(Bytes{42}), {kDLUInt, 8, 1}, {});
+    auto scalar = Tensor::from_buffer(Buffer::from_vector(Bytes{42}), u8, {});
     TensorSpec{.shape = std::vector<std::size_t>{}}.validate(*scalar);
     rejects([&] { TensorSpec{.shape = std::vector<std::size_t>{}}.validate(*native_tensor); });
     assert(TensorSpec{.shape = std::vector<std::size_t>{}}.serialize().at("shape").empty());
     assert(!TensorSpec{}.serialize().contains("shape"));
-    rejects([] { (void)TensorSpec::parse(nlohmann::ordered_json::parse(R"({"type":"tensor","shape":[-1]})")); });
-    rejects([] { (void)TensorSpec::parse(nlohmann::ordered_json::parse(R"({"type":"tensor","shape":[1.5]})")); });
-    auto empty_tensor = Tensor::from_buffer(Buffer::from_vector({}), {kDLUInt, 8, 1}, {0, 2});
+    rejects([] {
+        (void)TensorSpec::parse(nlohmann::ordered_json::parse(R"({"type":"tensor","shape":[-1]})"));
+    });
+    rejects([] {
+        (void)TensorSpec::parse(
+            nlohmann::ordered_json::parse(R"({"type":"tensor","shape":[1.5]})"));
+    });
+    auto empty_tensor = Tensor::from_buffer(Buffer::from_vector({}), u8, {0, 2});
     TensorSpec{.shape = std::vector<std::size_t>{0, 2}}.validate(*empty_tensor);
     rejects([&] { TensorSpec{.dtype = DataType::Float32}.validate(*native_tensor); });
 }

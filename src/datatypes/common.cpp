@@ -33,10 +33,13 @@ nlohmann::ordered_json serialize_shape(const std::vector<std::size_t>& shape) {
 Value cast_value(DataType type, Value value) {
     if (type == DataType::Image) {
         if (const auto* tensor = std::get_if<std::shared_ptr<const Tensor>>(&value))
-            return Image::cast(*tensor);
+            return Image::from_tensor(*tensor);
     } else if (type == DataType::Tensor) {
-        if (const auto* image = std::get_if<std::shared_ptr<const Image>>(&value))
-            return Tensor::cast(*image);
+        if (const auto* image = std::get_if<std::shared_ptr<const Image>>(&value)) {
+            if (!*image)
+                throw std::invalid_argument("cannot convert null Image to Tensor");
+            return (*image)->to_tensor();
+        }
     }
     return value;
 }

@@ -8,6 +8,7 @@
 #include <any>
 #include <cstddef>
 #include <memory>
+#include <nlohmann/json.hpp>
 #include <variant>
 #include <vector>
 

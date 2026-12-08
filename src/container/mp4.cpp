@@ -546,9 +546,11 @@ MP4Container::MP4Container(std::shared_ptr<utils::FileIO> file, Mode mode,
             gf_isom_set_write_callback(backend_->file, IOContext::block_out, IOContext::block_patch,
                                        nullptr, &backend_->io, 65536) != GF_OK)
             throw std::runtime_error("gf_isom_set_write_callback failed");
-        movie_timescale_ = gf_isom_get_timescale(backend_->file);
-        if (movie_timescale_ == 0)
-            movie_timescale_ = 1000;
+        if (mode == Mode::Read) {
+            movie_timescale_ = gf_isom_get_timescale(backend_->file);
+            if (movie_timescale_ == 0)
+                movie_timescale_ = 1000;
+        }
         const auto count = gf_isom_get_track_count(backend_->file);
         if (shared_index_) {
             if (mode_ != Mode::Read || count != shared_index_->tracks.size())

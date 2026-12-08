@@ -402,6 +402,21 @@ void test_main(int, char**) {
         rejects([&] { (void)check.find_track_by_title("duplicate"); });
     }
 
+    // A valid media clock must not be rejected because of a millisecond LCM seed.
+    {
+        auto storage = std::make_shared<utils::MemoryFile>();
+        MP4Container writer(storage, MP4Container::Mode::Write);
+        constexpr std::uint32_t scale = 10000001;
+        const auto track = add_data_track(writer, scale, "exact");
+        writer.write(track, {.config = first, .packet = packet(7, {1}, scale)});
+        writer.write(track, {.packet = packet(10, {2}, scale)});
+        writer.finalize();
+        MP4Container reader(storage);
+        assert(reader.tracks()[track].timescale == scale);
+        assert(reader.read(track, 0).packet->timestamp == ticks(7, scale));
+        assert(reader.read(track, 1).packet->timestamp == ticks(10, scale));
+    }
+
     // Bad clock arithmetic and out-of-order DTS are rejected at the boundary.
     {
         auto failing = std::make_shared<utils::MemoryFile>();

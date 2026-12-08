@@ -17,13 +17,17 @@ class GStreamerImage final : public Image {
     ImageFormat format() const noexcept override {
         return format_;
     }
+
     std::uint32_t width() const noexcept override {
         return GST_VIDEO_INFO_WIDTH(&info_);
     }
+
     std::uint32_t height() const noexcept override {
         return GST_VIDEO_INFO_HEIGHT(&info_);
     }
-    std::shared_ptr<const Tensor> tensor() const override;
+
+    std::shared_ptr<const Tensor> to_tensor() const override;
+    Buffer to_buffer() const override;
 
   private:
     friend GstSample* native_image_sample(const Image&) noexcept;

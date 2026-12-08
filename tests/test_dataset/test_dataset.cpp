@@ -23,13 +23,15 @@ void test_main(int, char**) {
     options.spec = spec;
 
     auto make_tensor = [](std::uint8_t a, std::uint8_t b, std::uint8_t c) {
-        return Tensor::from_buffer(Buffer::from_vector({a, b, c}), {kDLUInt, 8, 1}, {3});
+        return Tensor::from_buffer(Buffer::from_vector({a, b, c}), {TensorDTypeCode::UInt, 8, 1},
+                                   {3});
     };
     auto check_tensor = [](const Value& value, Bytes expected) {
-        const auto& view = std::get<std::shared_ptr<const Tensor>>(value)->view();
-        assert(view.ndim == 1 && view.shape[0] == 3);
-        const auto* data = static_cast<const std::uint8_t*>(view.data) + view.byte_offset;
-        assert(Bytes(data, data + 3) == expected);
+        const auto& tensor = *std::get<std::shared_ptr<const Tensor>>(value);
+        assert(tensor.shape().size() == 1 && tensor.shape()[0] == 3);
+        const auto bytes_buffer = tensor.to_buffer();
+        const auto bytes = bytes_buffer.bytes();
+        assert(Bytes(bytes.begin(), bytes.end()) == expected);
     };
 
     const Object obj_zero = Object::parse(R"({"phase":"start"})");
@@ -61,9 +63,8 @@ void test_main(int, char**) {
     rejects([&] { reader->set_userdata(Object::object()); });
 
     const std::vector<SampleCoord> expected{
-        {{0, 25}, "sample_image"}, {{0, 25}, "sample_object"},
-        {{1, 25}, "sample_image"}, {{1, 25}, "sample_tensor"},
-        {{2, 25}, "sample_object"}, {{2, 25}, "sample_tensor"},
+        {{0, 25}, "sample_image"},  {{0, 25}, "sample_object"}, {{1, 25}, "sample_image"},
+        {{1, 25}, "sample_tensor"}, {{2, 25}, "sample_object"}, {{2, 25}, "sample_tensor"},
         {{3, 25}, "sample_image"},
     };
     assert(collect_coords(*reader) == expected);
@@ -72,11 +73,14 @@ void test_main(int, char**) {
         auto sample = samples.next().get();
         assert(sample && sample->coord == coord.coord && sample->key == coord.key);
         if (sample->key == "sample_image")
-            check_pixel(sample->value, sample->coord == Timestamp(0, 25) ? 20 :
-                                        sample->coord == Timestamp(1, 25) ? 60 : 140, 4);
+            check_pixel(sample->value,
+                        sample->coord == Timestamp(0, 25)   ? 20
+                        : sample->coord == Timestamp(1, 25) ? 60
+                                                            : 140,
+                        4);
         else if (sample->key == "sample_tensor")
-            check_tensor(sample->value, sample->coord == Timestamp(1, 25) ?
-                         Bytes{1, 2, 3} : Bytes{4, 5, 6});
+            check_tensor(sample->value,
+                         sample->coord == Timestamp(1, 25) ? Bytes{1, 2, 3} : Bytes{4, 5, 6});
         else
             assert(std::get<Object>(sample->value) ==
                    (sample->coord == Timestamp(0, 25) ? obj_zero : obj_two));
@@ -86,13 +90,13 @@ void test_main(int, char**) {
     // Both iterators share half-open interval and discrete selection semantics.
     for (const auto& [selection, positions] :
          std::vector<std::pair<Selection, std::vector<SampleCoord>>>{
-             {{.coords = Interval{Timestamp(1, 25), Timestamp(2, 25)}},
-              {expected[2], expected[3]}},
+             {{.coords = Interval{Timestamp(1, 25), Timestamp(2, 25)}}, {expected[2], expected[3]}},
              {{.coords = Interval{Timestamp(1, 25), Timestamp(2, 25), false, true}},
               {expected[4], expected[5]}},
              {{.coords = std::vector<Timestamp>{{3, 25}, {0, 25}, {3, 25}, {1, 100}}},
               {expected[0], expected[1], expected[6]}},
-             {{.keys = std::vector<std::string>{"sample_image"}}, {expected[0], expected[2], expected[6]}},
+             {{.keys = std::vector<std::string>{"sample_image"}},
+              {expected[0], expected[2], expected[6]}},
              {{.keys = std::vector<std::string>{}}, {}},
              {{.coords = std::vector<Timestamp>{}}, {}},
              {{.coords = Interval{Timestamp(1, 25), Timestamp(1, 25)}}, {}},

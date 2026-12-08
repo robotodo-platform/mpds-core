@@ -7,43 +7,58 @@
 #include <cstdint>
 #include <dlpack/dlpack.h>
 #include <memory>
+#include <nlohmann/json.hpp>
 #include <optional>
 #include <span>
 #include <vector>
 
 namespace mpds {
 
-class Image;
+enum class TensorDTypeCode : std::uint8_t {
+    Int,
+    UInt,
+    Float,
+    OpaqueHandle,
+    BFloat,
+    Complex,
+    Bool,
+};
 
-// Storage-agnostic tensor interface. DLPack is the interoperable descriptor;
-// implementations retain their own allocation and execution lifetimes.
+// Tensor element type, independent of any interchange protocol.
+struct TensorDType {
+    TensorDTypeCode code;
+    std::uint8_t bits;
+    std::uint16_t lanes = 1;
+
+    bool operator==(const TensorDType&) const = default;
+};
+
+// Tensor interface with DLPack as its interoperable descriptor. Storage may
+// reside on any supported DLPack device; implementations retain its lifetime.
 class Tensor {
   public:
     virtual ~Tensor() = default;
     virtual std::span<const std::int64_t> shape() const noexcept = 0;
-    virtual DLDataType dtype() const noexcept = 0;
-    virtual const DLTensor& view() const noexcept = 0;
-    virtual const std::optional<CudaStream>& stream() const noexcept = 0;
+    virtual TensorDType dtype() const noexcept = 0;
+
+    // Shallow alias by default. Deep copies and cross-device transfers are not
+    // implemented in v1a0.
+    std::shared_ptr<const Tensor> copy(std::optional<DeviceSpec> device = std::nullopt,
+                                       bool deep = false) const;
+    // Host Buffer view; requires CPU-resident tensor storage.
+    Buffer to_buffer() const;
+
     // Export independently owned DLPack descriptor, caller invokes its deleter.
     virtual DLManagedTensorVersioned* to_dlpack() const = 0;
-    DLManagedTensor* to_legacy_dlpack() const;
-
-    std::shared_ptr<const Tensor> to_cpu() const;
+    virtual DLManagedTensor* to_dlpack_legacy() const;
 
     static std::shared_ptr<const Tensor>
-    from_buffer(Buffer buffer, DLDataType dtype, std::vector<std::int64_t> shape,
+    from_buffer(Buffer buffer, TensorDType dtype, std::vector<std::int64_t> shape,
                 std::optional<std::vector<std::int64_t>> strides = std::nullopt,
                 std::size_t byte_offset = 0);
-    static std::shared_ptr<const Tensor>
-    from_dlpack(DLManagedTensorVersioned* handle, std::optional<CudaStream> stream = std::nullopt);
     // Take ownership and call the producer's deleter when released.
-    static std::shared_ptr<const Tensor>
-    from_dlpack(DLManagedTensor* handle, std::optional<CudaStream> stream = std::nullopt);
-
-    static std::shared_ptr<const Tensor> cast(std::shared_ptr<const Tensor> tensor);
-    static const Tensor& cast(const Tensor& tensor) noexcept;
-    static std::shared_ptr<const Tensor> cast(const Image& image);
-    static std::shared_ptr<const Tensor> cast(std::shared_ptr<const Image> image);
+    static std::shared_ptr<const Tensor> from_dlpack(DLManagedTensorVersioned* handle);
+    static std::shared_ptr<const Tensor> from_dlpack(DLManagedTensor* handle);
 };
 
 struct TensorSpec {

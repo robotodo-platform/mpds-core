@@ -2,7 +2,6 @@
 #include "../support/dataset_test_support.hpp"
 #include "mpds/datatypes/image.hpp"
 
-#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -12,6 +11,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <nlohmann/json.hpp>
 #include <span>
 #include <string>
 #include <vector>
@@ -38,32 +38,25 @@ void check_video(const Value& value, int marker) {
     const auto& image = std::get<std::shared_ptr<const Image>>(value);
     assert(image && image->width() == 96 && image->height() == 64);
     assert(image->format() == ImageFormat::RGB24);
-    const auto tensor = image->tensor();
-    const auto& view = tensor->view();
-    assert(view.device.device_type == kDLCPU);
-    assert(view.ndim == 3 && view.shape[0] == 64 && view.shape[1] == 96 &&
-           view.shape[2] == 3);
-    const auto* pixels = static_cast<const std::uint8_t*>(view.data) + view.byte_offset;
-    const auto row = static_cast<std::size_t>(view.strides[0]);
-    const auto col = static_cast<std::size_t>(view.strides[1]);
-    const auto channel = static_cast<std::size_t>(view.strides[2]);
+    const auto buffer = image->to_buffer();
+    const auto pixels = buffer.bytes();
+    assert(pixels.size() == 64 * 96 * 3);
     double sum = 0;
     int lowest = 255, highest = 0;
     for (std::size_t y = 0; y < 64; ++y)
         for (std::size_t x = 0; x < 96; ++x) {
-            const auto v = pixels[y * row + x * col];
+            const auto v = pixels[(y * 96 + x) * 3];
             lowest = std::min(lowest, static_cast<int>(v));
             highest = std::max(highest, static_cast<int>(v));
             if (y >= 14 && y < 26 && x >= 14 && x < 26)
-                sum += pixels[y * row + x * col + channel];
+                sum += pixels[(y * 96 + x) * 3 + 1];
         }
-    assert(highest - lowest > 120); // Real spatial noise, not a solid test image.
+    assert(highest - lowest > 120);                  // Real spatial noise, not a solid test image.
     assert(std::abs(sum / (12 * 12) - marker) < 45); // H.264 is lossy.
 }
 
 void check_version(const std::string& version, const Json& oracle) {
-    const auto path =
-        std::string(MPDS_DATASET_FIXTURE_DIR) + "/dataset_" + version + ".mpds.mp4";
+    const auto path = std::string(MPDS_DATASET_FIXTURE_DIR) + "/dataset_" + version + ".mpds.mp4";
     auto reader = Dataset::open(path).get();
     const auto& spec = reader->spec();
     if (version == "v1") {
