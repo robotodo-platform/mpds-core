@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../support/dataset_test_support.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -178,6 +180,150 @@ void run_nvcodec_cpu_roundtrip(std::string_view codec) {
     }
 }
 
+// Exercise timestamp reconstruction through the public Dataset API. Unique
+// spatial frame IDs distinguish frame identity from timestamp membership.
+void run_video_timing_roundtrip(std::string_view encoder, std::string_view decoder,
+                                const std::map<std::string, std::string>& options,
+                                Timestamp time_base, const std::vector<int>& gaps, int n,
+                                int origin) {
+    constexpr std::uint32_t width = 320, height = 240;
+    auto file = std::make_shared<utils::MemoryFile>();
+    CreateOptions create;
+    create.spec.columns.emplace("camera", ImageSpec{.format = ImageFormat::RGB24});
+    create.column_options["camera"] = {.encoder = std::string(encoder),
+                                        .encoder_options = options,
+                                        .time_base = time_base};
+    std::vector<SampleCoord> expected;
+    auto writer = create_dataset(file, std::move(create));
+    auto tick = origin;
+    for (int i = 0; i < n; ++i) {
+        const Timestamp time(tick * time_base.numerator(), time_base.denominator());
+        expected.push_back({time, "camera"});
+        Bytes pixels(width * height * 3);
+        for (std::size_t p = 0; p < pixels.size(); ++p) {
+            const auto band = (p / 3 % width) / 40;
+            pixels[p] = (i & (1 << band)) ? 220 : 30;
+        }
+        auto image = Image::from_buffer(Buffer::from_vector(std::move(pixels)), width, height,
+                                        ImageFormat::RGB24);
+        writer->write_sample({time, "camera", std::move(image)}).get();
+        tick += gaps[static_cast<std::size_t>(i) % gaps.size()];
+    }
+    writer->close().get();
+    OpenOptions open;
+    open.column_options["camera"].decoder = std::string(decoder);
+    auto reader = open_dataset(file, std::move(open));
+    assert(collect_coords(*reader) == expected);
+    const auto check = [&](const Value& value, int frame) {
+        const auto& image = *std::get<std::shared_ptr<const Image>>(value);
+        assert(image.width() == width && image.height() == height);
+        const auto buffer = image.to_tensor()->to_buffer();
+        assert(buffer.size() == width * height * 3);
+        const auto pixels = buffer.bytes();
+        for (unsigned band = 0; band < 8; ++band) {
+            const auto expected = (frame & (1 << band)) ? 220 : 30;
+            for (unsigned x = band * 40 + 8; x < (band + 1) * 40 - 8; ++x)
+                for (unsigned y = 32; y < height - 32; y += 16)
+                    for (unsigned c = 0; c < 3; ++c)
+                        assert(std::abs(int(pixels[(y * width + x) * 3 + c]) - expected) <= 12);
+        }
+    };
+    {
+        auto samples = reader->read_samples();
+        for (int i = 0; i < n; ++i) {
+            auto sample = samples.next().get();
+            assert(sample && sample->coord == expected[i].coord && sample->key == "camera");
+            check(sample->value, i);
+        }
+        assert(!samples.next().get());
+    }
+    std::vector<int> order;
+    for (int i = 0; i < n; ++i)
+        order.push_back(i);
+    std::mt19937 random(42);
+    std::shuffle(order.begin(), order.end(), random);
+    for (const auto i : order)
+        check(read_at(*reader, expected[i].coord).at("camera"), i);
+    {
+        const int begin = n / 3;
+        auto samples = reader->read_samples(
+            {.coords = Interval{.begin = expected[begin].coord}});
+        for (int i = begin; i < n; ++i) {
+            auto sample = samples.next().get();
+            assert(sample && sample->coord == expected[i].coord);
+            check(sample->value, i);
+        }
+        assert(!samples.next().get());
+    }
+    reader->close().get();
+}
+
+void run_timing_cases(std::string_view selected) {
+    const bool jetson = selected.starts_with("nvv4l2");
+    const bool nvidia = selected.starts_with("nv");
+    const bool av1 = selected == "nvav1" || selected == "rav1";
+    const bool hevc = selected.ends_with("265");
+    const auto plugin = std::string(selected) + "enc";
+    const auto encoder = "gstreamer:" + plugin;
+    const auto software = av1 ? "gstreamer:dav1ddec"
+                        : hevc ? "gstreamer:avdec_h265"
+                               : "gstreamer:avdec_h264";
+    std::vector<std::string> decoders{software};
+    if (nvidia)
+        decoders.push_back(jetson ? "gstreamer:nvv4l2decoder"
+                                   : "gstreamer:" + std::string(selected) + "dec");
+    const auto bframes = jetson ? 2 : 4;
+    std::map<std::string, std::string> options;
+    if (selected == "x264")
+        options = {{"bframes", "4"}, {"b-adapt", "false"}, {"speed-preset", "ultrafast"},
+                   {"key-int-max", "12"}};
+    else if (selected == "x265")
+        options = {{"option-string", "bframes=4:b-adapt=0"}, {"speed-preset", "ultrafast"},
+                   {"key-int-max", "12"}};
+    else if (selected == "rav1")
+        options = {{"speed-preset", "10"}, {"quantizer", "40"}};
+    else if (jetson) {
+        options = {{"num-B-Frames", std::to_string(bframes)}};
+        if (!hevc)
+            options.emplace("profile", "2");
+    } else
+        options = {{"bframes", std::to_string(bframes)}, {"gop-size", "12"}};
+
+    for (const auto& decoder : decoders) {
+        // On Jetson an incomplete B-frame group has a separate encoder EOS
+        // defect. Exercise a complete group here rather than accepting loss.
+        const int n = jetson ? 31 : 37;
+        for (const auto time_base : {Timestamp(1, 25), Timestamp(1001, 30000),
+                                     Timestamp(1, 1000)}) {
+            run_video_timing_roundtrip(encoder, decoder, options, time_base, {1}, n, 0);
+            run_video_timing_roundtrip(encoder, decoder, options, time_base,
+                                       {1, 25, 1, 1, 17}, n, 0);
+            run_video_timing_roundtrip(encoder, decoder, options, time_base,
+                                       {1000, 1, 1, 1, 1}, n, 100);
+        }
+        if (!jetson) {
+            run_video_timing_roundtrip(encoder, decoder, options, Timestamp(1, 30), {1}, 1, 0);
+            run_video_timing_roundtrip(encoder, decoder, options, Timestamp(1, 30), {1, 25}, 3, 0);
+        } else {
+            for (const auto count : {0, 1}) {
+                auto variant = options;
+                variant["num-B-Frames"] = std::to_string(count);
+                run_video_timing_roundtrip(encoder, decoder, variant, Timestamp(1001, 30000),
+                                           {1}, n, 0);
+                run_video_timing_roundtrip(encoder, decoder, variant, Timestamp(1001, 30000),
+                                           {1000, 1, 1, 1, 1}, n, 0);
+            }
+        }
+    }
+}
+
+void run_av1_auto_preference_roundtrip() {
+    // CTest raises SVT-AV1 above rav1e's native GStreamer rank. MPDS must
+    // still prefer rav1e locally, without changing the process-wide registry.
+    run_video_timing_roundtrip("av1", "gstreamer:dav1ddec", {}, Timestamp(1, 25),
+                               {1000, 1, 1, 1, 1}, 67, 0);
+}
+
 } // namespace
 
 void test_main(int argc, char** argv) {
@@ -198,9 +344,22 @@ void test_main(int argc, char** argv) {
         run_arraycodec_roundtrip();
         return;
     }
+    if (selected == "av1-preference") {
+        run_av1_auto_preference_roundtrip();
+        return;
+    }
     if (selected == "nvh264" || selected == "nvh265" || selected == "nvav1") {
         run_nvcodec_cpu_roundtrip(selected.substr(2));
         return;
+    }
+    if (selected.ends_with("-timing")) {
+        const auto encoder = selected.substr(0, selected.size() - 7);
+        if (encoder == "x264" || encoder == "x265" || encoder == "nvh264" ||
+            encoder == "nvh265" || encoder == "nvv4l2h264" || encoder == "nvv4l2h265" ||
+            encoder == "nvav1" || encoder == "rav1") {
+            run_timing_cases(encoder);
+            return;
+        }
     }
     for (const auto& format : image_formats()) {
         if (format.name == selected) {

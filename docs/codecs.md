@@ -44,7 +44,8 @@ Choose an encoder with `encoder` when creating a column, or a decoder with `deco
 | `h265` | None | H.265/HEVC video encoding using an available encoder. | — |
 | `gstreamer:x265enc` | [x265enc options](https://gstreamer.freedesktop.org/documentation/x265/index.html) | Software H.265 encoder. | — |
 | `av1` | None | AV1 video encoding using an available encoder. | — |
-| `gstreamer:svtav1enc` | [svtav1enc options](https://gstreamer.freedesktop.org/documentation/svtav1/index.html) | Software AV1 encoder. | — |
+| `gstreamer:rav1enc` | [rav1enc options](https://gstreamer.freedesktop.org/documentation/rav1e/index.html) | Preferred software AV1 encoder. | — |
+| `gstreamer:svtav1enc` | [svtav1enc options](https://gstreamer.freedesktop.org/documentation/svtav1/index.html) | Software AV1 encoder (explicit selection only). | [VFR timestamp defect](https://github.com/robotodo-platform/mpds-core/issues/6) |
 | `jpeg` | None | JPEG image encoding. | — |
 | `gstreamer:` | GStreamer options[^gst-options] | Selects an encoder from installed GStreamer plugins. | — |
 
