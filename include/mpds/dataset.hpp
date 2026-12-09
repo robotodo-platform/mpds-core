@@ -177,7 +177,7 @@ class Dataset {
                                           std::shared_ptr<CompletionQueue> queue,
                                           std::size_t column,
                                           container::MP4TrackDecoder* decoder,
-                                          std::size_t index, bool dispatch);
+                                          std::size_t index);
         CoordIterator coords_;
         std::shared_ptr<PendingReads> pending_;
     };
@@ -203,7 +203,7 @@ class Dataset {
                   std::shared_ptr<const DatasetCodecRegistry> registry);
     Dataset();
     void begin_operation();
-    void finish_operation(bool deferred = false);
+    void finish_operation(utils::detail::ExecutionGate* gate = nullptr);
     void abandon_close();
     std::unique_ptr<container::MP4Container> storage_;
     mutable std::mutex state_mutex_;

@@ -20,7 +20,51 @@ namespace mpds::utils {
 using Schedule = std::function<void(std::function<void()>)>;
 
 namespace detail {
-using ExecutionGate = std::recursive_mutex;
+// Serialize resume and cancellation. Cross-task notifications run after
+// the outermost lock is released, without an executor or another thread.
+class ExecutionGate {
+  public:
+    void lock() {
+        mutex_.lock();
+        ++depth_;
+    }
+
+    void unlock() noexcept {
+        std::vector<std::function<void()>> callbacks;
+        if (--depth_ == 0)
+            callbacks.swap(deferred_);
+        mutex_.unlock();
+        for (auto& callback : callbacks)
+            callback();
+    }
+
+    // Called while this gate is held.
+    void defer(std::function<void()> callback) {
+        deferred_.push_back(std::move(callback));
+    }
+
+  private:
+    std::recursive_mutex mutex_;
+    std::size_t depth_ = 0;
+    std::vector<std::function<void()>> deferred_;
+};
+
+struct CurrentExecutionGate {
+    std::shared_ptr<ExecutionGate> gate;
+
+    bool await_ready() const noexcept {
+        return false;
+    }
+
+    template <class P> bool await_suspend(std::coroutine_handle<P> h) noexcept {
+        gate = h.promise().execution_gate();
+        return false;
+    }
+
+    std::shared_ptr<ExecutionGate> await_resume() noexcept {
+        return std::move(gate);
+    }
+};
 
 class Continuation {
   public:
@@ -198,7 +242,8 @@ template <class T> class Task {
 
     void start() {
         if (!std::exchange(started_, true)) {
-            std::lock_guard lock(*handle_.promise().gate);
+            auto gate = handle_.promise().gate;
+            std::lock_guard lock(*gate);
             handle_.resume();
         }
     }
@@ -277,7 +322,8 @@ template <> class Task<void> {
 
     void start() {
         if (!std::exchange(started_, true)) {
-            std::lock_guard lock(*handle_.promise().gate);
+            auto gate = handle_.promise().gate;
+            std::lock_guard lock(*gate);
             handle_.resume();
         }
     }

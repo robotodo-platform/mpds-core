@@ -9,12 +9,7 @@
 #include "utils/scope_exit.hpp"
 #include <algorithm>
 #include <cstdint>
-#include <condition_variable>
 #include <deque>
-#include <thread>
-#ifdef __EMSCRIPTEN__
-#include <emscripten.h>
-#endif
 #include <exception>
 #include <limits>
 #include <stdexcept>
@@ -27,83 +22,6 @@ namespace mpds {
 using utils::Fraction;
 
 namespace {
-
-// Native codecs may perform synchronous work before their first suspension.
-// Dispatch independent video reads on a shared bounded executor rather than
-// creating one thread (or a long-lived producer) per column.
-const utils::Schedule& read_schedule() {
-#ifdef __EMSCRIPTEN__
-    static const utils::Schedule schedule = [](std::function<void()> callback) {
-        emscripten_async_call(
-            [](void* data) {
-                std::unique_ptr<std::function<void()>> work(
-                    static_cast<std::function<void()>*>(data));
-                (*work)();
-            },
-            new std::function<void()>(std::move(callback)), 0);
-    };
-#else
-    class Executor {
-      public:
-        Executor() {
-            const auto count = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
-            try {
-                for (unsigned i = 0; i < count; ++i)
-                    workers_.emplace_back([this] { run(); });
-            } catch (...) {
-                stop();
-                throw;
-            }
-        }
-        ~Executor() { stop(); }
-
-        void push(std::function<void()> work) {
-            {
-                std::lock_guard lock(mutex_);
-                work_.push_back(std::move(work));
-            }
-            changed_.notify_one();
-        }
-
-      private:
-        void stop() {
-            {
-                std::lock_guard lock(mutex_);
-                stopping_ = true;
-            }
-            changed_.notify_all();
-            for (auto& worker : workers_)
-                worker.join();
-        }
-
-        void run() {
-            for (;;) {
-                std::function<void()> work;
-                {
-                    std::unique_lock lock(mutex_);
-                    changed_.wait(lock, [this] { return stopping_ || !work_.empty(); });
-                    if (work_.empty())
-                        return;
-                    work = std::move(work_.front());
-                    work_.pop_front();
-                }
-                work();
-            }
-        }
-
-        std::mutex mutex_;
-        std::condition_variable changed_;
-        bool stopping_ = false;
-        std::deque<std::function<void()>> work_;
-        std::vector<std::thread> workers_;
-    };
-    static Executor executor;
-    static const utils::Schedule schedule = [](std::function<void()> work) {
-        executor.push(std::move(work));
-    };
-#endif
-    return schedule;
-}
 
 void require_supported_index(const DatasetSpec& spec) {
     const auto type = std::get<ScalarSpec>(spec.index).type;
@@ -159,7 +77,7 @@ void Dataset::begin_operation() {
     ++this->active_operations_;
 }
 
-void Dataset::finish_operation(bool deferred) {
+void Dataset::finish_operation(utils::detail::ExecutionGate* gate) {
     std::shared_ptr<utils::AsyncEvent> changed;
     {
         std::lock_guard lock(this->state_mutex_);
@@ -169,8 +87,8 @@ void Dataset::finish_operation(bool deferred) {
             changed = this->state_changed_;
     }
     if (changed) {
-        if (deferred)
-            read_schedule()([changed] { changed->signal(); });
+        if (gate)
+            gate->defer([changed] { changed->signal(); });
         else
             changed->signal();
     }
@@ -497,12 +415,12 @@ struct Dataset::SampleIterator::CompletionQueue {
     std::deque<Completion> ready;
     std::shared_ptr<utils::AsyncEvent> changed = std::make_shared<utils::AsyncEvent>();
 
-    void push(Completion completion) {
+    void push(Completion completion, utils::detail::ExecutionGate& gate) {
         {
             std::lock_guard lock(mutex);
             ready.push_back(std::move(completion));
         }
-        changed->signal();
+        gate.defer([changed = changed] { changed->signal(); });
     }
 
     std::optional<Completion> pop() {
@@ -544,23 +462,22 @@ Dataset::SampleIterator::SampleIterator(CoordIterator coords)
 
 utils::Task<void> Dataset::SampleIterator::read_one(
     Dataset* owner, std::shared_ptr<CompletionQueue> queue, std::size_t column,
-    container::MP4TrackDecoder* decoder, std::size_t index, bool dispatch) {
+    container::MP4TrackDecoder* decoder, std::size_t index) {
+    auto gate = co_await utils::detail::CurrentExecutionGate{};
     // The caller already holds an operation lease. Keep this indexed read
-    // alive independently of next(), including while queued for execution.
+    // alive independently of next(), including while suspended in a codec.
     {
         std::lock_guard lock(owner->state_mutex_);
         ++owner->active_operations_;
     }
-    utils::ScopeExit operation([owner] { owner->finish_operation(true); });
+    utils::ScopeExit operation([owner, gate] { owner->finish_operation(gate.get()); });
     CompletionQueue::Completion completion{column, std::exception_ptr{}};
     try {
-        if (dispatch)
-            co_await utils::schedule_on(read_schedule());
         completion.result = co_await decoder->read(index);
     } catch (...) {
         completion.result = std::current_exception();
     }
-    queue->push(std::move(completion));
+    queue->push(std::move(completion), *gate);
 }
 
 utils::Task<std::optional<DatasetSample>> Dataset::SampleIterator::next() {
@@ -572,7 +489,7 @@ utils::Task<std::optional<DatasetSample>> Dataset::SampleIterator::next() {
     owner->begin_operation();
     utils::ScopeExit operation([owner] { owner->finish_operation(); });
 
-    // Avoid the queue and worker dispatch entirely for a single column.
+    // Avoid the completion queue entirely for a single column.
     if (coords_.tracks_.size() <= 1) {
         auto* cursor = coords_.next_impl();
         if (!cursor)
@@ -592,8 +509,7 @@ utils::Task<std::optional<DatasetSample>> Dataset::SampleIterator::next() {
         auto& read = pending_->reads[i];
         if (!read && cursor.head) {
             read = std::make_unique<utils::Task<void>>(
-                read_one(owner, pending_->completed, i, cursor.decoder, cursor.head->second,
-                         std::holds_alternative<ImageSpec>(*cursor.spec)));
+                read_one(owner, pending_->completed, i, cursor.decoder, cursor.head->second));
             read->start();
         }
         active |= bool(read);
@@ -617,8 +533,8 @@ utils::Task<std::optional<DatasetSample>> Dataset::SampleIterator::next() {
             coords_.advance(cursor);
             co_return result;
         }
-        // Never resume the consumer inline while a producer holds its gate.
-        co_await completed.changed->wait(observed, read_schedule());
+        // The producer signals after releasing its execution gate.
+        co_await completed.changed->wait(observed);
     }
 }
 

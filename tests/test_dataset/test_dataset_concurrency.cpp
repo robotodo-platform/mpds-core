@@ -279,6 +279,8 @@ void test_cross_column_read_concurrency() {
     auto cancelled = std::make_unique<utils::Task<std::optional<DatasetSample>>>(
         samples.next());
     cancelled->start();
+    // Submission is synchronous up to the codec's own suspension point;
+    // neither the Dataset nor the iterator schedules work on another thread.
     const bool first_overlap = barrier->wait_for_arrivals(2);
     cancelled.reset();
     barrier->release();
@@ -319,11 +321,13 @@ void test_cross_column_read_concurrency() {
     first.start();
     assert(barrier->wait_for_arrivals(6));
     barrier->release_one();
+    assert(first.ready());
     assert(first.get().has_value());
     auto close = closing_reader->close();
     close.start();
     assert(!close.ready());
     barrier->release_one();
+    assert(close.ready());
     close.get();
     rejects([&] { closing_samples.next().get(); });
 
