@@ -25,6 +25,12 @@ void test_main(int argc, char** argv) {
     rejects([&] {
         Dataset::create(std::shared_ptr<utils::FileIO>{}, {.spec = video_schema({"video"})}).get();
     });
+    rejects([&] {
+        auto v1 = DatasetSpec::parse(Object::parse(
+            R"({"version":"1.1.0","features":{"data":{"type":"application/json","index":0}}})"));
+        Dataset::create(missing, {.spec = std::move(v1)}).get();
+    });
+    assert(!std::filesystem::exists(missing));
 
     // Filesystem path round-trip via Dataset::create(path) / Dataset::open(path).
     {

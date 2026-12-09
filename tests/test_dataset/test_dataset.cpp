@@ -69,9 +69,12 @@ void test_main(int, char**) {
     };
     assert(collect_coords(*reader) == expected);
     auto samples = reader->read_samples();
-    for (const auto& coord : expected) {
-        auto sample = samples.next().get();
-        assert(sample && sample->coord == coord.coord && sample->key == coord.key);
+    std::map<std::string, std::vector<Timestamp>> expected_by_column;
+    std::map<std::string, std::vector<Timestamp>> observed_by_column;
+    for (const auto& coord : expected)
+        expected_by_column[coord.key].push_back(coord.coord);
+    while (auto sample = samples.next().get()) {
+        observed_by_column[sample->key].push_back(sample->coord);
         if (sample->key == "sample_image")
             check_pixel(sample->value,
                         sample->coord == Timestamp(0, 25)   ? 20
@@ -85,7 +88,7 @@ void test_main(int, char**) {
             assert(std::get<Object>(sample->value) ==
                    (sample->coord == Timestamp(0, 25) ? obj_zero : obj_two));
     }
-    assert(!samples.next().get());
+    assert(observed_by_column == expected_by_column);
 
     // Both iterators share half-open interval and discrete selection semantics.
     for (const auto& [selection, positions] :
@@ -103,11 +106,14 @@ void test_main(int, char**) {
          }) {
         assert(collect_coords(*reader, selection) == positions);
         auto selected = reader->read_samples(selection);
-        for (const auto& position : positions) {
-            const auto sample = selected.next().get();
-            assert(sample && sample->coord == position.coord && sample->key == position.key);
+        std::map<std::string, std::vector<Timestamp>> expected_selected;
+        std::map<std::string, std::vector<Timestamp>> observed_selected;
+        for (const auto& position : positions)
+            expected_selected[position.key].push_back(position.coord);
+        while (auto sample = selected.next().get()) {
+            observed_selected[sample->key].push_back(sample->coord);
         }
-        assert(!selected.next().get());
+        assert(observed_selected == expected_selected);
     }
     rejects([&] { reader->read_coords({.keys = std::vector<std::string>{"missing"}}); });
     reader->close().get();

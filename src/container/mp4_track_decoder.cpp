@@ -5,6 +5,7 @@
 #include "../utils/scope_exit.hpp"
 #include "mpds/errors.hpp"
 
+#include <algorithm>
 #include <exception>
 #include <map>
 #include <stdexcept>
@@ -73,7 +74,6 @@ MP4TrackDecoder::MP4TrackDecoder(
     std::optional<codecs::CodecConfig> config_override)
     : container_(container), track_index_(track_index), make_decoder_(std::move(make_decoder)),
       config_override_(std::move(config_override)), kind_(container.track_kind(track_index)),
-      context_available_(std::make_shared<utils::AsyncEvent>()),
       reads_drained_(std::make_shared<utils::AsyncEvent>()) {
     if (!this->make_decoder_)
         throw std::invalid_argument("track decoder requires a decoder factory");
@@ -89,6 +89,7 @@ MP4TrackDecoder::MP4TrackDecoder(
         break;
     }
     case MP4Container::TrackKind::Data: {
+        this->data_available_ = std::make_shared<utils::AsyncEvent>();
         break;
     }
     case MP4Container::TrackKind::Other:
@@ -120,53 +121,53 @@ std::unique_ptr<MP4TrackDecoder::Context> MP4TrackDecoder::make_context() {
 }
 
 utils::Task<MP4TrackDecoder::ContextLease> MP4TrackDecoder::acquire_context() {
-    for (;;) {
-        const auto observed = this->context_available_->version();
-        bool create = false;
-        {
-            std::lock_guard lock(this->mutex_);
-            if (!this->available_.empty()) {
-                auto* context = this->available_.back();
-                this->available_.pop_back();
-                co_return ContextLease{*this, *context};
-            }
-            if (this->contexts_.size() + this->creating_ < MaxDecoderContexts) {
-                ++this->creating_;
-                create = true;
-            }
+    Context* context;
+    {
+        std::lock_guard lock(this->mutex_);
+        if (!this->available_.empty()) {
+            context = this->available_.back();
+            this->available_.pop_back();
+        } else {
+            // Active demand is never throttled by the idle-context cache size.
+            auto created = this->make_context();
+            context = created.get();
+            this->contexts_.push_back(std::move(created));
         }
-
-        if (create) {
-            std::unique_ptr<Context> context;
-            try {
-                context = this->make_context();
-            } catch (...) {
-                {
-                    std::lock_guard lock(this->mutex_);
-                    --this->creating_;
-                }
-                this->context_available_->signal();
-                throw;
-            }
-            Context* result = context.get();
-            {
-                std::lock_guard lock(this->mutex_);
-                --this->creating_;
-                this->contexts_.push_back(std::move(context));
-            }
-            co_return ContextLease{*this, *result};
-        }
-
-        co_await this->context_available_->wait(observed);
     }
+    co_return ContextLease{*this, *context};
 }
 
 void MP4TrackDecoder::release_context(Context* context) {
+    std::unique_ptr<Context> evicted;
     {
         std::lock_guard lock(this->mutex_);
+        // Once closing starts, leave ownership in contexts_ for close() to
+        // destroy after all active reads have drained.
+        if (this->closing_ || this->closed_)
+            return;
+
         this->available_.push_back(context);
+        if (this->available_.size() > MaxIdleDecoderContexts) {
+            // available_ is oldest-to-newest; acquire_context() reuses from
+            // the back, so reclaim the least recently used idle context.
+            auto* oldest = this->available_.front();
+            this->available_.erase(this->available_.begin());
+            const auto it = std::find_if(
+                this->contexts_.begin(), this->contexts_.end(),
+                [oldest](const auto& candidate) { return candidate.get() == oldest; });
+            if (it == this->contexts_.end())
+                std::terminate();
+            evicted = std::move(*it);
+            this->contexts_.erase(it);
+        }
     }
-    this->context_available_->signal();
+    if (evicted) {
+        // Cancel any outstanding flush continuation before closing the
+        // decoder it may still be waiting on.
+        evicted->flush.reset();
+        if (evicted->decoder)
+            evicted->decoder->close();
+    }
 }
 
 void MP4TrackDecoder::finish_read() {
@@ -220,7 +221,25 @@ utils::Task<Value> MP4TrackDecoder::read(std::size_t target) {
         if (!stored.config || !std::holds_alternative<codecs::DataConfig>(*stored.config))
             throw UnsupportedError("MP4 data sample has no decoder configuration");
         auto config = std::get<codecs::DataConfig>(std::move(*stored.config));
-        std::lock_guard lock(this->data_mutex_);
+        for (;;) {
+            std::uint64_t observed;
+            {
+                std::lock_guard lock(this->mutex_);
+                if (!this->data_in_use_) {
+                    this->data_in_use_ = true;
+                    break;
+                }
+                observed = this->data_available_->version();
+            }
+            co_await this->data_available_->wait(observed);
+        }
+        utils::ScopeExit release_decoder([this] {
+            {
+                std::lock_guard lock(this->mutex_);
+                this->data_in_use_ = false;
+            }
+            this->data_available_->signal();
+        });
         if (!this->data_decoder_ || this->data_codec_id_ != config.codec_uri ||
             this->data_decoder_->state() == CodecState::Closed) {
             auto selected = this->make_decoder_(codecs::CodecConfig{config});
@@ -242,7 +261,7 @@ utils::Task<Value> MP4TrackDecoder::read(std::size_t target) {
             .config = std::move(config),
             .packet = std::move(stored.packet),
         });
-        decoder.flush().get();
+        co_await decoder.flush();
         auto decoded = decoder.try_receive();
         if (!decoded)
             throw std::runtime_error("data decoder returned no value");

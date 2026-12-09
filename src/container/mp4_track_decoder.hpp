@@ -42,7 +42,8 @@ class MP4TrackDecoder final {
     struct Context;
     class ContextLease;
 
-    static constexpr std::size_t MaxDecoderContexts = 4;
+    // Bound retained idle contexts, not active decoder concurrency.
+    static constexpr std::size_t MaxIdleDecoderContexts = 4;
 
     std::unique_ptr<Context> make_context();
     utils::Task<ContextLease> acquire_context();
@@ -59,16 +60,15 @@ class MP4TrackDecoder final {
     const MP4Container::TrackKind kind_;
     std::unique_ptr<codecs::DataDecoder> data_decoder_;
     std::string data_codec_id_;
+    std::shared_ptr<utils::AsyncEvent> data_available_;
+    bool data_in_use_ = false;
 
     mutable std::mutex mutex_;
-    std::mutex data_mutex_;
     std::vector<std::unique_ptr<Context>> contexts_;
     std::vector<Context*> available_;
-    std::size_t creating_ = 0;
     std::size_t active_reads_ = 0;
     bool closing_ = false;
     bool closed_ = false;
-    std::shared_ptr<utils::AsyncEvent> context_available_;
     std::shared_ptr<utils::AsyncEvent> reads_drained_;
 };
 

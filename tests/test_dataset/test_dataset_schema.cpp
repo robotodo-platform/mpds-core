@@ -157,21 +157,19 @@ void test_main(int, char**) {
         assert(std::get<Object>(read_at(*reader, Timestamp(1, 1000)).at("data")) == 42);
         reader->close().get();
     }
-    // A legacy schema can be used to create a new V2 dataset.
+    // Legacy V1 schemas are read-only (Dataset::open) and cannot create datasets.
     {
         auto file = std::make_shared<utils::MemoryFile>();
         auto legacy = DatasetSpec::parse(Object::parse(
             R"({"version":"1.1.0","features":{"data":{"type":"application/json","index":0}},"episode_id":42})"));
-        auto writer = create_dataset(file, {.spec = legacy});
-        assert(writer->spec().version == DatasetVersion{});
-        assert(!writer->spec().raw_fields);
-        writer->write_sample({{0, 1}, "data", Object(42)}).get();
-        writer->close().get();
-        auto reader = open_dataset(file);
-        assert(reader->spec().version == DatasetVersion{});
-        assert(!reader->spec().raw_fields);
-        assert(std::get<Object>(read_at(*reader, Timestamp(0, 1)).at("data")) == 42);
-        reader->close().get();
+        bool rejected = false;
+        try {
+            (void)Dataset::create(file, {.spec = legacy}).get();
+        } catch (const UnsupportedError&) {
+            rejected = true;
+        }
+        assert(rejected);
+        assert(file->size() == 0);
     }
 
     // A tensor column needs no declared shape, element dtype, or codec

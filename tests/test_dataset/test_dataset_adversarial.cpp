@@ -128,7 +128,8 @@ void test_main(int, char**) {
             check_row(read_at(*reader, timestamp), timestamp, a, b);
     }
 
-    // Discrete selection returns existing positions in chronological order, once.
+    // Discrete selection returns each column's existing positions in
+    // presentation order, once. Cross-column order is unspecified.
     const std::vector<Fraction> batch_times{
         b_time(frame_count - 1), a_time(0), b_time(8), a_time(18), b_time(8), Fraction(1, 100),
         a_time(frame_count - 1)};
@@ -136,54 +137,38 @@ void test_main(int, char**) {
     auto unique_times = batch_times;
     std::sort(unique_times.begin(), unique_times.end());
     unique_times.erase(std::unique(unique_times.begin(), unique_times.end()), unique_times.end());
-    for (const auto& time : unique_times) {
-        for (const auto& [name, frames] :
-             std::vector<std::pair<std::string, const ExpectedFrames*>>{{"a", &a}, {"b", &b}}) {
-            if (const auto it = frames->find(time); it != frames->end()) {
-                auto sample = discrete.next().get();
-                require(sample && sample->coord == time && sample->key == name,
-                        "Discrete selection returned a misplaced frame");
-                check_frame(sample->value, it->second);
-            }
-        }
+    std::map<std::string, std::vector<Fraction>> expected_discrete, observed_discrete;
+    for (const auto& [name, frames] :
+         std::vector<std::pair<std::string, const ExpectedFrames*>>{{"a", &a}, {"b", &b}})
+        for (const auto time : unique_times)
+            if (frames->contains(time))
+                expected_discrete[name].push_back(time);
+    while (auto sample = discrete.next().get()) {
+        const auto& frames = sample->key == "a" ? a : b;
+        const auto found = frames.find(sample->coord);
+        require(found != frames.end(), "Discrete selection returned an unexpected frame");
+        check_frame(sample->value, found->second);
+        observed_discrete[sample->key].push_back(sample->coord);
     }
-    require(!discrete.next().get(), "Discrete selection yielded duplicate samples");
+    require(observed_discrete == expected_discrete,
+            "Discrete selection did not preserve per-column order or uniqueness");
 
-    struct ExpectedSample {
-        Fraction timestamp;
-        std::string column;
-        std::uint8_t value;
-    };
-
-    std::vector<ExpectedSample> expected_samples;
+    std::map<std::string, std::vector<Fraction>> expected_range, observed_range;
     for (const auto& [timestamp, value] : a)
-        expected_samples.push_back({
-            .timestamp = timestamp,
-            .column = "a",
-            .value = value,
-        });
+        expected_range["a"].push_back(timestamp);
     for (const auto& [timestamp, value] : b)
-        expected_samples.push_back({
-            .timestamp = timestamp,
-            .column = "b",
-            .value = value,
-        });
-    std::sort(expected_samples.begin(), expected_samples.end(),
-              [](const auto& lhs, const auto& rhs) {
-                  if (lhs.timestamp != rhs.timestamp)
-                      return lhs.timestamp < rhs.timestamp;
-                  return lhs.column < rhs.column;
-              });
+        expected_range["b"].push_back(timestamp);
 
     auto range = reader->read_samples();
-    for (const auto& expected : expected_samples) {
-        const auto sample = range.next().get();
-        require(sample.has_value(), "Dataset range ended before the last frame");
-        require(sample->coord == expected.timestamp && sample->key == expected.column,
-                "Dataset range returned a misplaced frame");
-        check_frame(sample->value, expected.value);
+    while (auto sample = range.next().get()) {
+        const auto& frames = sample->key == "a" ? a : b;
+        const auto found = frames.find(sample->coord);
+        require(found != frames.end(), "Dataset range returned an unexpected frame");
+        check_frame(sample->value, found->second);
+        observed_range[sample->key].push_back(sample->coord);
     }
-    require(!range.next().get(), "Dataset range yielded duplicate or unexpected samples");
+    require(observed_range == expected_range,
+            "Dataset range did not preserve per-column presentation order");
     reader->close().get();
 
     // A fresh decoder session must not depend on state from earlier reads.

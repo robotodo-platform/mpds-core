@@ -785,6 +785,7 @@ template <bool Encoding> class Pipeline {
     utils::Fraction input_shift;
     std::optional<utils::Fraction> output_threshold;
     std::atomic<GstClockTime> drop_before{GST_CLOCK_TIME_NONE};
+    std::atomic<std::size_t> pending_inputs_{0};
 
     struct TimestampMapping {
         utils::Fraction exact;
@@ -831,6 +832,10 @@ template <bool Encoding> class Pipeline {
 
     void wake() {
         activity_->signal();
+    }
+
+    std::size_t pending_inputs() const noexcept {
+        return pending_inputs_.load(std::memory_order_acquire);
     }
 
     void update_drop_before() {
@@ -904,6 +909,7 @@ template <bool Encoding> class Pipeline {
         if (pipeline)
             gst_object_unref(pipeline);
         source = sink = pipeline = nullptr;
+        pending_inputs_.store(0, std::memory_order_relaxed);
         finishing = false;
         eos = false;
         bus_error.reset();
@@ -1018,9 +1024,9 @@ template <bool Encoding> class Pipeline {
                 gst_caps_unref(caps);
                 insert(filter);
             };
-            if constexpr (Encoding) {
-                // GStreamer schedules encoder work independently of the caller,
-                // without a second input transport or MPDS-managed worker.
+            {
+                // Let GStreamer schedule downstream codec work independently
+                // of the caller, without an MPDS-managed worker.
                 auto* queue = gst_element_factory_make("queue", nullptr);
                 if (!queue)
                     throw std::runtime_error("GStreamer queue factory unavailable");
@@ -1028,6 +1034,30 @@ template <bool Encoding> class Pipeline {
                              "max-size-bytes", 0,
                              "max-size-time", static_cast<guint64>(0), nullptr);
                 insert(queue);
+                if constexpr (!Encoding) {
+                    // A serialized marker following each packet crosses the
+                    // queue's src pad only after the preceding push returns.
+                    // Queue level alone excludes the packet being processed.
+                    auto* pad = gst_element_get_static_pad(queue, "src");
+                    if (!pad)
+                        throw std::runtime_error("GStreamer queue has no src pad");
+                    const auto probe = gst_pad_add_probe(
+                        pad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
+                        [](GstPad*, GstPadProbeInfo* info, gpointer data) {
+                            auto* event = GST_PAD_PROBE_INFO_EVENT(info);
+                            if (GST_EVENT_TYPE(event) != GST_EVENT_CUSTOM_DOWNSTREAM ||
+                                !gst_event_has_name(event, "mpds-input-complete"))
+                                return GST_PAD_PROBE_OK;
+                            auto* self = static_cast<Pipeline*>(data);
+                            self->pending_inputs_.fetch_sub(1, std::memory_order_acq_rel);
+                            self->wake();
+                            return GST_PAD_PROBE_DROP;
+                        },
+                        this, nullptr);
+                    gst_object_unref(pad);
+                    if (!probe)
+                        throw std::runtime_error("GStreamer input completion probe failed");
+                }
             }
             for (const auto& spec : config.elements) {
                 auto* element = gst_element_factory_make(spec.factory.c_str(), nullptr);
@@ -1318,12 +1348,25 @@ void submit(Input input) {
         gst_object_unref(pad);
         throw;
     }
+    if constexpr (!Encoding)
+        pending_inputs_.fetch_add(1, std::memory_order_release);
     status = gst_pad_push(pad, pending.release());
+    bool marked = true;
+    if constexpr (!Encoding) {
+        if (status == GST_FLOW_OK)
+            marked = gst_pad_push_event(
+                pad, gst_event_new_custom(GST_EVENT_CUSTOM_DOWNSTREAM,
+                                          gst_structure_new_empty("mpds-input-complete")));
+    }
     gst_object_unref(pad);
     if (status != GST_FLOW_OK) {
         check_bus();
         throw std::runtime_error(std::string("GStreamer push failed: ") +
                                  gst_flow_get_name(status));
+    }
+    if (!marked) {
+        check_bus();
+        throw std::runtime_error("GStreamer input completion marker rejected");
     }
 }
 
@@ -1471,6 +1514,7 @@ bool rewind() {
         throw std::runtime_error("GStreamer decoder flush failed");
 
     // Clear decoder state and start a fresh segment without destroying the graph.
+    pending_inputs_.store(0, std::memory_order_relaxed);
     sync_segment_needed = true;
     finishing = false;
     eos = false;
@@ -1612,7 +1656,10 @@ class Codec : public std::enable_shared_from_this<Codec<Input, Output>> {
 
     std::size_t queue_size() const noexcept {
         std::lock_guard lock(mutex_);
-        return queued_inputs_;
+        if constexpr (std::is_same_v<Input, Packet>)
+            return queued_inputs_ + (pipeline_ ? pipeline_->pending_inputs() : 0);
+        else
+            return queued_inputs_;
     }
 
     void configure(std::function<std::unique_ptr<Pipeline>()> factory,
@@ -1692,7 +1739,7 @@ class Codec : public std::enable_shared_from_this<Codec<Input, Output>> {
         }
         idle_ = false;
         if (!task_) {
-            // Normal decoder reads submit synchronously to gst_pad_push().
+            // Submit directly to GStreamer's native input queue.
             try {
                 pipeline_->submit(std::move(input));
             } catch (...) {
@@ -1747,6 +1794,11 @@ class Codec : public std::enable_shared_from_this<Codec<Input, Output>> {
             if (!self->outputs_.empty())
                 co_return;
             idle = self->idle_;
+            if constexpr (std::is_same_v<Input, Packet>) {
+                if (self->commands_.empty() && !self->flushing_ &&
+                    self->pipeline_->pending_inputs() == 0 && !idle)
+                    co_return;
+            }
         }
 
         // A completed flush may have signalled before its waiter resumed.
@@ -1828,6 +1880,10 @@ class Codec : public std::enable_shared_from_this<Codec<Input, Output>> {
                     codec->deliver(std::move(*output), codec->pipeline_->output_config());
                     co_return;
                 }
+                // The packet can finish without producing a frame (e.g.
+                // decoder reordering), including before this waiter starts.
+                if (codec->pipeline_->pending_inputs() == 0)
+                    co_return;
             } catch (...) {
                 auto failure = std::current_exception();
                 codec->abort(CodecState::Closed, failure);
@@ -1955,6 +2011,8 @@ class Codec : public std::enable_shared_from_this<Codec<Input, Output>> {
                         if (auto* input = std::get_if<Input>(&command)) {
                             --codec->queued_inputs_;
                             codec->pipeline_->submit(std::move(*input));
+                            if constexpr (std::is_same_v<Input, Packet>)
+                                codec->changed_->signal();
                         } else if (auto* ticket = std::get_if<std::shared_ptr<Flush>>(&command)) {
                             codec->flushing_ = std::move(*ticket);
                             codec->pipeline_->finish();
@@ -1967,6 +2025,10 @@ class Codec : public std::enable_shared_from_this<Codec<Input, Output>> {
                             codec->flushing_ = std::make_shared<Flush>();
                         }
                         continue;
+                    }
+                    if constexpr (std::is_same_v<Input, Packet>) {
+                        if (!codec->flushing_ && codec->pipeline_->pending_inputs() == 0)
+                            codec->changed_->signal();
                     }
                 }
 
