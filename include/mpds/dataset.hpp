@@ -125,7 +125,7 @@ class Dataset {
     utils::Task<void> write_sample(DatasetSample sample);
     // An omitted coordinate advances this column by one effective time-base tick.
     utils::Task<void> write_sample(std::optional<Timestamp> coord, std::string key, Value value);
-    class AsyncIterator;
+    class SampleIterator;
 
     class CoordIterator {
       public:
@@ -133,7 +133,7 @@ class Dataset {
 
       private:
         friend class Dataset;
-        friend class AsyncIterator;
+        friend class SampleIterator;
 
         struct NextState {
             std::atomic_flag active = ATOMIC_FLAG_INIT;
@@ -160,20 +160,34 @@ class Dataset {
         std::shared_ptr<NextState> next_state_ = std::make_shared<NextState>();
     };
 
-    class AsyncIterator {
+    class SampleIterator {
       public:
         utils::Task<std::optional<DatasetSample>> next();
+        SampleIterator(SampleIterator&&) noexcept = default;
+        SampleIterator& operator=(SampleIterator&&) noexcept = default;
+        SampleIterator(const SampleIterator&) = delete;
+        SampleIterator& operator=(const SampleIterator&) = delete;
 
       private:
         friend class Dataset;
-        explicit AsyncIterator(CoordIterator coords) : coords_(std::move(coords)) {}
+        struct CompletionQueue;
+        struct PendingReads;
+        explicit SampleIterator(CoordIterator coords);
+        static utils::Task<void> read_one(Dataset* owner,
+                                          std::shared_ptr<CompletionQueue> queue,
+                                          std::size_t column,
+                                          container::MP4TrackDecoder* decoder,
+                                          std::size_t index, bool dispatch);
         CoordIterator coords_;
+        std::shared_ptr<PendingReads> pending_;
     };
 
-    // Both iterators traverse selected sample positions in coordinate/key order.
-    // Discrete coordinates are sorted and deduplicated. Empty keys/coords select nothing.
+    // read_samples preserves presentation order within each column; ordering
+    // between columns is unspecified. read_coords merges columns in coordinate/key
+    // order. Discrete coordinates are sorted and deduplicated for both APIs.
+    // Empty keys/coords select nothing.
     // Keep the dataset and iterator alive until all next() tasks complete.
-    AsyncIterator read_samples(Selection selection = {});
+    SampleIterator read_samples(Selection selection = {});
     CoordIterator read_coords(Selection selection = {});
 
     utils::Task<void> close();
@@ -189,11 +203,12 @@ class Dataset {
                   std::shared_ptr<const DatasetCodecRegistry> registry);
     Dataset();
     void begin_operation();
-    void finish_operation();
+    void finish_operation(bool deferred = false);
     void abandon_close();
     std::unique_ptr<container::MP4Container> storage_;
     mutable std::mutex state_mutex_;
     std::shared_ptr<utils::AsyncEvent> state_changed_;
+    std::vector<std::weak_ptr<SampleIterator::PendingReads>> pending_reads_;
     std::size_t active_operations_ = 0;
     bool closing_ = false;
     bool close_in_progress_ = false;

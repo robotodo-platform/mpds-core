@@ -9,6 +9,12 @@
 #include "utils/scope_exit.hpp"
 #include <algorithm>
 #include <cstdint>
+#include <condition_variable>
+#include <deque>
+#include <thread>
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 #include <exception>
 #include <limits>
 #include <stdexcept>
@@ -22,11 +28,96 @@ using utils::Fraction;
 
 namespace {
 
+// Native codecs may perform synchronous work before their first suspension.
+// Dispatch independent video reads on a shared bounded executor rather than
+// creating one thread (or a long-lived producer) per column.
+const utils::Schedule& read_schedule() {
+#ifdef __EMSCRIPTEN__
+    static const utils::Schedule schedule = [](std::function<void()> callback) {
+        emscripten_async_call(
+            [](void* data) {
+                std::unique_ptr<std::function<void()>> work(
+                    static_cast<std::function<void()>*>(data));
+                (*work)();
+            },
+            new std::function<void()>(std::move(callback)), 0);
+    };
+#else
+    class Executor {
+      public:
+        Executor() {
+            const auto count = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+            try {
+                for (unsigned i = 0; i < count; ++i)
+                    workers_.emplace_back([this] { run(); });
+            } catch (...) {
+                stop();
+                throw;
+            }
+        }
+        ~Executor() { stop(); }
+
+        void push(std::function<void()> work) {
+            {
+                std::lock_guard lock(mutex_);
+                work_.push_back(std::move(work));
+            }
+            changed_.notify_one();
+        }
+
+      private:
+        void stop() {
+            {
+                std::lock_guard lock(mutex_);
+                stopping_ = true;
+            }
+            changed_.notify_all();
+            for (auto& worker : workers_)
+                worker.join();
+        }
+
+        void run() {
+            for (;;) {
+                std::function<void()> work;
+                {
+                    std::unique_lock lock(mutex_);
+                    changed_.wait(lock, [this] { return stopping_ || !work_.empty(); });
+                    if (work_.empty())
+                        return;
+                    work = std::move(work_.front());
+                    work_.pop_front();
+                }
+                work();
+            }
+        }
+
+        std::mutex mutex_;
+        std::condition_variable changed_;
+        bool stopping_ = false;
+        std::deque<std::function<void()>> work_;
+        std::vector<std::thread> workers_;
+    };
+    static Executor executor;
+    static const utils::Schedule schedule = [](std::function<void()> work) {
+        executor.push(std::move(work));
+    };
+#endif
+    return schedule;
+}
+
 void require_supported_index(const DatasetSpec& spec) {
     const auto type = std::get<ScalarSpec>(spec.index).type;
     if (type != DataType::Fraction)
         throw UnsupportedError("MPDS Dataset index type is not implemented: " +
                                std::string(data_type_name(type)));
+}
+
+void require_creatable_spec(const DatasetSpec& spec) {
+    if (spec.version.major != 2)
+        throw UnsupportedError("MPDS Dataset creation requires a v2 schema, got: " +
+                               std::string(spec.version));
+    spec.validate();
+    require_supported_index(spec);
 }
 
 void validate_value(const DataSpec& spec, const Value& value) {
@@ -61,8 +152,6 @@ void validate_value(const DataSpec& spec, const Value& value) {
 
 Dataset::Dataset() : state_changed_(std::make_shared<utils::AsyncEvent>()) {}
 
-Dataset::~Dataset() = default;
-
 void Dataset::begin_operation() {
     std::lock_guard lock(this->state_mutex_);
     if (this->closing_ || this->closed_)
@@ -70,16 +159,21 @@ void Dataset::begin_operation() {
     ++this->active_operations_;
 }
 
-void Dataset::finish_operation() {
-    bool drained = false;
+void Dataset::finish_operation(bool deferred) {
+    std::shared_ptr<utils::AsyncEvent> changed;
     {
         std::lock_guard lock(this->state_mutex_);
         if (this->active_operations_ == 0)
             std::terminate();
-        drained = --this->active_operations_ == 0;
+        if (--this->active_operations_ == 0)
+            changed = this->state_changed_;
     }
-    if (drained)
-        this->state_changed_->signal();
+    if (changed) {
+        if (deferred)
+            read_schedule()([changed] { changed->signal(); });
+        else
+            changed->signal();
+    }
 }
 
 void Dataset::abandon_close() {
@@ -204,22 +298,18 @@ void Dataset::_open_v2(const DatasetSpec& spec, const OpenOptions& options,
 
 utils::Task<std::unique_ptr<Dataset>> Dataset::create(const std::filesystem::path& path,
                                                       CreateOptions options) {
-    options.spec.validate();
-    require_supported_index(options.spec);
+    require_creatable_spec(options.spec);
     auto file = std::make_shared<utils::DiskFile>(path, utils::DiskFile::Mode::Create);
     return create(std::move(file), std::move(options));
 }
 
 utils::Task<std::unique_ptr<Dataset>> Dataset::create(std::shared_ptr<utils::FileIO> file,
                                                       CreateOptions options) {
-    options.spec.validate();
-    require_supported_index(options.spec);
+    require_creatable_spec(options.spec);
     for (const auto& [name, setting] : options.column_options)
         if (!options.spec.columns.contains(name))
             throw std::invalid_argument("unknown MPDS column option: " + name);
     auto spec = std::move(options.spec);
-    if (spec.version.major == 1)
-        spec.version = DatasetVersion{};
     spec.raw_fields.reset();
     auto dataset = std::unique_ptr<Dataset>(new Dataset());
     dataset->storage_ = std::make_unique<container::MP4Container>(
@@ -397,7 +487,83 @@ utils::Task<std::optional<SampleCoord>> Dataset::CoordIterator::next() {
     co_return result;
 }
 
-utils::Task<std::optional<DatasetSample>> Dataset::AsyncIterator::next() {
+struct Dataset::SampleIterator::CompletionQueue {
+    struct Completion {
+        std::size_t column;
+        std::variant<Value, std::exception_ptr> result;
+    };
+
+    std::mutex mutex;
+    std::deque<Completion> ready;
+    std::shared_ptr<utils::AsyncEvent> changed = std::make_shared<utils::AsyncEvent>();
+
+    void push(Completion completion) {
+        {
+            std::lock_guard lock(mutex);
+            ready.push_back(std::move(completion));
+        }
+        changed->signal();
+    }
+
+    std::optional<Completion> pop() {
+        std::lock_guard lock(mutex);
+        if (ready.empty())
+            return std::nullopt;
+        auto result = std::move(ready.front());
+        ready.pop_front();
+        return result;
+    }
+};
+
+struct Dataset::SampleIterator::PendingReads {
+    explicit PendingReads(std::size_t columns) : reads(columns) {}
+
+    std::shared_ptr<CompletionQueue> completed = std::make_shared<CompletionQueue>();
+    std::vector<std::unique_ptr<utils::Task<void>>> reads;
+};
+
+Dataset::~Dataset() {
+    // No next() may be active when the Dataset is destroyed. Prefetched
+    // reads, however, can outlive a next() call. Cancel them before releasing
+    // their decoder and container.
+    for (auto& pending : pending_reads_)
+        if (auto state = pending.lock())
+            state->reads.clear();
+}
+
+Dataset::SampleIterator::SampleIterator(CoordIterator coords)
+    : coords_(std::move(coords)) {
+    if (coords_.tracks_.size() > 1) {
+        pending_ = std::make_shared<PendingReads>(coords_.tracks_.size());
+        std::lock_guard lock(coords_.owner_->state_mutex_);
+        auto& registry = coords_.owner_->pending_reads_;
+        std::erase_if(registry, [](const auto& state) { return state.expired(); });
+        registry.push_back(pending_);
+    }
+}
+
+utils::Task<void> Dataset::SampleIterator::read_one(
+    Dataset* owner, std::shared_ptr<CompletionQueue> queue, std::size_t column,
+    container::MP4TrackDecoder* decoder, std::size_t index, bool dispatch) {
+    // The caller already holds an operation lease. Keep this indexed read
+    // alive independently of next(), including while queued for execution.
+    {
+        std::lock_guard lock(owner->state_mutex_);
+        ++owner->active_operations_;
+    }
+    utils::ScopeExit operation([owner] { owner->finish_operation(true); });
+    CompletionQueue::Completion completion{column, std::exception_ptr{}};
+    try {
+        if (dispatch)
+            co_await utils::schedule_on(read_schedule());
+        completion.result = co_await decoder->read(index);
+    } catch (...) {
+        completion.result = std::current_exception();
+    }
+    queue->push(std::move(completion));
+}
+
+utils::Task<std::optional<DatasetSample>> Dataset::SampleIterator::next() {
     const auto next_state = coords_.next_state_;
     if (next_state->active.test_and_set(std::memory_order_acquire))
         throw std::logic_error("concurrent next() calls on one Dataset iterator are not supported");
@@ -405,16 +571,55 @@ utils::Task<std::optional<DatasetSample>> Dataset::AsyncIterator::next() {
     auto* owner = coords_.owner_;
     owner->begin_operation();
     utils::ScopeExit operation([owner] { owner->finish_operation(); });
-    auto* cursor = coords_.next_impl();
-    if (!cursor)
+
+    // Avoid the queue and worker dispatch entirely for a single column.
+    if (coords_.tracks_.size() <= 1) {
+        auto* cursor = coords_.next_impl();
+        if (!cursor)
+            co_return std::nullopt;
+        auto value = co_await cursor->decoder->read(cursor->head->second);
+        validate_value(*cursor->spec, value);
+        DatasetSample result{cursor->head->first, cursor->column, std::move(value)};
+        coords_.advance(*cursor);
+        co_return result;
+    }
+
+    // One outstanding read (including completed but unconsumed reads) per
+    // column bounds the queue and preserves each column's presentation order.
+    bool active = false;
+    for (std::size_t i = 0; i < coords_.tracks_.size(); ++i) {
+        const auto& cursor = coords_.tracks_[i];
+        auto& read = pending_->reads[i];
+        if (!read && cursor.head) {
+            read = std::make_unique<utils::Task<void>>(
+                read_one(owner, pending_->completed, i, cursor.decoder, cursor.head->second,
+                         std::holds_alternative<ImageSpec>(*cursor.spec)));
+            read->start();
+        }
+        active |= bool(read);
+    }
+    if (!active)
         co_return std::nullopt;
-    auto value = co_await cursor->decoder->read(cursor->head->second);
-    validate_value(*cursor->spec, value);
-    DatasetSample result{cursor->head->first, cursor->column, std::move(value)};
-    // Commit the cursor only after successful decoding; cancellation leaves
-    // the selected physical sample available for the next call.
-    coords_.advance(*cursor);
-    co_return result;
+
+    for (;;) {
+        auto& completed = *pending_->completed;
+        const auto observed = completed.changed->version();
+        if (auto completion = completed.pop()) {
+            auto& cursor = coords_.tracks_[completion->column];
+            // A completion is published before the read task exits. Destroy
+            // it under its own gate before reusing the column's decoder.
+            pending_->reads[completion->column].reset();
+            if (auto* error = std::get_if<std::exception_ptr>(&completion->result))
+                std::rethrow_exception(*error);
+            auto value = std::get<Value>(std::move(completion->result));
+            validate_value(*cursor.spec, value);
+            DatasetSample result{cursor.head->first, cursor.column, std::move(value)};
+            coords_.advance(cursor);
+            co_return result;
+        }
+        // Never resume the consumer inline while a producer holds its gate.
+        co_await completed.changed->wait(observed, read_schedule());
+    }
 }
 
 Dataset::CoordIterator Dataset::read_coords(Selection selection) {
@@ -423,10 +628,10 @@ Dataset::CoordIterator Dataset::read_coords(Selection selection) {
     return CoordIterator(this, std::move(selection));
 }
 
-Dataset::AsyncIterator Dataset::read_samples(Selection selection) {
+Dataset::SampleIterator Dataset::read_samples(Selection selection) {
     this->begin_operation();
     utils::ScopeExit operation([this] { this->finish_operation(); });
-    return AsyncIterator(CoordIterator(this, std::move(selection)));
+    return SampleIterator(CoordIterator(this, std::move(selection)));
 }
 
 void Dataset::initialize(DatasetSpec spec,

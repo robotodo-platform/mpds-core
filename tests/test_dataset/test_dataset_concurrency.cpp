@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../support/dataset_test_support.hpp"
+#include "mpds/dataset/codec_registry.hpp"
 
+#include <algorithm>
 #include <barrier>
 #include <cassert>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <deque>
+#include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -114,6 +119,227 @@ class PausingFile final : public utils::FileIO {
     Pause& pause_;
 };
 
+class DecodeBarrier {
+  public:
+    void enqueue(std::function<void()> callback) {
+        {
+            std::lock_guard lock(mutex_);
+            callbacks_.push_back(std::move(callback));
+            ++arrivals_;
+            max_pending_ = std::max(max_pending_, callbacks_.size());
+        }
+        changed_.notify_all();
+    }
+
+    bool wait_for_arrivals(std::size_t count) {
+        std::unique_lock lock(mutex_);
+        return changed_.wait_for(lock, std::chrono::seconds(5),
+                                 [this, count] { return arrivals_ >= count; });
+    }
+
+    void release() {
+        std::deque<std::function<void()>> callbacks;
+        {
+            std::lock_guard lock(mutex_);
+            callbacks.swap(callbacks_);
+        }
+        for (auto& callback : callbacks)
+            callback();
+    }
+
+    void release_one() {
+        std::function<void()> callback;
+        {
+            std::lock_guard lock(mutex_);
+            assert(!callbacks_.empty());
+            callback = std::move(callbacks_.front());
+            callbacks_.pop_front();
+        }
+        callback();
+    }
+
+    std::size_t max_pending() const {
+        std::lock_guard lock(mutex_);
+        return max_pending_;
+    }
+
+  private:
+    mutable std::mutex mutex_;
+    std::condition_variable changed_;
+    std::deque<std::function<void()>> callbacks_;
+    std::size_t arrivals_ = 0;
+    std::size_t max_pending_ = 0;
+};
+
+class ConcurrentJsonDecoder final : public codecs::DataDecoder {
+  public:
+    explicit ConcurrentJsonDecoder(std::shared_ptr<DecodeBarrier> barrier)
+        : barrier_(std::move(barrier)) {}
+
+    codecs::CodecState state() const noexcept override {
+        return state_;
+    }
+
+    void decode(codecs::EncodedDataSample sample) override {
+        if (state_ == codecs::CodecState::Closed)
+            throw std::logic_error("test JSON decoder is closed");
+        if (sample.config) {
+            if (sample.config->codec_uri != "urn:ietf:rfc:8259")
+                throw std::invalid_argument("unexpected test JSON codec");
+            state_ = codecs::CodecState::Configured;
+        }
+        if (sample.packet) {
+            if (state_ != codecs::CodecState::Configured)
+                throw std::logic_error("test JSON decoder requires configuration");
+            const auto& bytes = sample.packet->data;
+            const auto text = std::string(bytes.begin(), bytes.end());
+            output_ = codecs::DataSample{
+                .value = Object::parse(text),
+                .timestamp = sample.packet->timestamp,
+                .duration = sample.packet->duration,
+            };
+        }
+    }
+
+    std::optional<codecs::DataSample> try_receive() override {
+        auto result = std::move(output_);
+        output_.reset();
+        return result;
+    }
+
+    utils::Task<void> flush() override {
+        if (state_ != codecs::CodecState::Configured)
+            throw std::logic_error("test JSON decoder is not configured");
+        co_await utils::schedule_on(schedule_);
+    }
+
+    void reset() override {
+        if (state_ == codecs::CodecState::Closed)
+            throw std::logic_error("test JSON decoder is closed");
+        state_ = codecs::CodecState::Unconfigured;
+        output_.reset();
+    }
+
+    void close() noexcept override {
+        state_ = codecs::CodecState::Closed;
+        output_.reset();
+    }
+
+  private:
+    std::shared_ptr<DecodeBarrier> barrier_;
+    utils::Schedule schedule_ = [barrier = barrier_](std::function<void()> callback) {
+        barrier->enqueue(std::move(callback));
+    };
+    codecs::CodecState state_ = codecs::CodecState::Unconfigured;
+    std::optional<codecs::DataSample> output_;
+};
+
+void test_cross_column_read_concurrency() {
+    auto file = std::make_shared<utils::MemoryFile>();
+    CreateOptions create;
+    create.spec.columns.emplace("left", ScalarSpec{DataType::Object});
+    create.spec.columns.emplace("right", ScalarSpec{DataType::Object});
+    auto writer = Dataset::create(file, std::move(create)).get();
+    for (std::int64_t i = 0; i < 2; ++i) {
+        writer->write_sample({Timestamp(i, 1), "left",
+                              Object{{"column", "left"}, {"index", i}}}).get();
+        writer->write_sample({Timestamp(i, 1), "right",
+                              Object{{"column", "right"}, {"index", i}}}).get();
+    }
+    writer->close().get();
+
+    auto barrier = std::make_shared<DecodeBarrier>();
+    auto registry = std::make_shared<DatasetCodecRegistry>(false);
+    registry->register_decoder(
+        "parallel-json", DecoderRegistration{
+            .codecs = {"urn:ietf:rfc:8259"},
+            .factory = [barrier](std::string_view, const ColumnOpenOptions&) {
+                return std::make_unique<ConcurrentJsonDecoder>(barrier);
+            },
+        });
+    OpenOptions open;
+    open.codec_registry = registry;
+    open.column_options["left"].decoder = "parallel-json";
+    open.column_options["right"].decoder = "parallel-json";
+    auto reader = Dataset::open(file, open).get();
+
+    auto samples = reader->read_samples();
+    std::map<std::string, std::vector<Timestamp>> observed;
+    auto record = [&](const DatasetSample& sample) {
+        const auto& value = std::get<Object>(sample.value);
+        assert(value.at("column") == sample.key);
+        const auto index = value.at("index").get<std::int64_t>();
+        assert(sample.coord == Timestamp(index, 1));
+        observed[sample.key].push_back(sample.coord);
+    };
+
+    // The first next() starts one read per column. Each decoder waits at an
+    // asynchronous two-party barrier, proving both reads are in flight before
+    // either result is allowed to complete.
+    auto cancelled = std::make_unique<utils::Task<std::optional<DatasetSample>>>(
+        samples.next());
+    cancelled->start();
+    const bool first_overlap = barrier->wait_for_arrivals(2);
+    cancelled.reset();
+    barrier->release();
+    const auto first_sample = samples.next().get();
+    assert(first_overlap);
+    assert(first_sample);
+    record(*first_sample);
+    const auto second_sample = samples.next().get();
+    assert(second_sample);
+    record(*second_sample);
+
+    // Both second samples are started once their first results are consumed.
+    auto third = samples.next();
+    third.start();
+    const bool second_overlap = barrier->wait_for_arrivals(4);
+    barrier->release();
+    const auto third_sample = third.get();
+    assert(second_overlap);
+    assert(third_sample);
+    record(*third_sample);
+    const auto fourth_sample = samples.next().get();
+    assert(fourth_sample);
+    record(*fourth_sample);
+
+    assert(!samples.next().get());
+    assert(barrier->max_pending() == 2);
+    assert((observed.at("left") ==
+            std::vector<Timestamp>{Timestamp(0, 1), Timestamp(1, 1)}));
+    assert((observed.at("right") ==
+            std::vector<Timestamp>{Timestamp(0, 1), Timestamp(1, 1)}));
+    reader->close().get();
+
+    // The first completed column must be returned without waiting for the
+    // other column. Closing an idle iterator's Dataset drains its pending read.
+    auto closing_reader = Dataset::open(file, open).get();
+    auto closing_samples = closing_reader->read_samples();
+    auto first = closing_samples.next();
+    first.start();
+    assert(barrier->wait_for_arrivals(6));
+    barrier->release_one();
+    assert(first.get().has_value());
+    auto close = closing_reader->close();
+    close.start();
+    assert(!close.ready());
+    barrier->release_one();
+    close.get();
+    rejects([&] { closing_samples.next().get(); });
+
+    // Destroying the Dataset after next() has completed must also cancel
+    // queued reads, even if its now-invalid iterator still exists.
+    auto abandoned_reader = Dataset::open(file, open).get();
+    auto abandoned_samples = abandoned_reader->read_samples();
+    auto next = abandoned_samples.next();
+    next.start();
+    assert(barrier->wait_for_arrivals(8));
+    barrier->release_one();
+    assert(next.get().has_value());
+    abandoned_reader.reset();
+    barrier->release_one();
+}
+
 } // namespace
 
 void test_main(int, char**) {
@@ -122,6 +348,10 @@ void test_main(int, char**) {
 
     CreateOptions create;
     create.spec = video_schema({"front", "rear"});
+    // Keep this concurrency test on the baseline H.264 path rather than
+    // depending on optional AV1 decoder plugins.
+    create.column_options["front"].encoder = "h264";
+    create.column_options["rear"].encoder = "h264";
     // The invalid-image gate below deliberately exercises shape validation.
     create.spec.columns.at("front") = ImageSpec{
         .shape = std::vector<std::size_t>{video_height, video_width}, .format = ImageFormat::L};
@@ -182,10 +412,16 @@ void test_main(int, char**) {
     read_pause.release();
     range_thread.join();
     const auto first_sample = first_next.get();
-    assert(first_sample && first_sample->coord == Timestamp(0, 25) && first_sample->key == "front");
+    assert(first_sample && first_sample->coord == Timestamp(0, 25));
+    if (first_sample->key == "front")
+        check_pixel(first_sample->value, 20);
+    else {
+        assert(first_sample->key == "rear");
+        check_pixel(first_sample->value, 80);
+    }
 
     // Parallel reads on independent iterators sharing the same MP4 index.
-    std::vector<Dataset::AsyncIterator> streams;
+    std::vector<Dataset::SampleIterator> streams;
     streams.reserve(frame_count);
     for (std::size_t i = 0; i < frame_count; ++i)
         streams.emplace_back(reader->read_samples(
@@ -236,7 +472,9 @@ void test_main(int, char**) {
 
     read_pause.release();
     pending_thread.join();
-    assert(pending_read.get()->key == "front");
+    assert(pending_read.get().has_value());
     replacement_close->get();
     rejects([&] { retry_reader->read_samples(); });
+
+    test_cross_column_read_concurrency();
 }
