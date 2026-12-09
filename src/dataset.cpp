@@ -423,12 +423,17 @@ struct Dataset::SampleIterator::CompletionQueue {
         gate.defer([changed = changed] { changed->signal(); });
     }
 
-    std::optional<Completion> pop() {
+    std::optional<Completion> pop(std::optional<std::size_t> column) {
         std::lock_guard lock(mutex);
-        if (ready.empty())
+        auto it = column
+            ? std::find_if(ready.begin(), ready.end(), [column](const auto& result) {
+                  return result.column == *column;
+              })
+            : ready.begin();
+        if (it == ready.end())
             return std::nullopt;
-        auto result = std::move(ready.front());
-        ready.pop_front();
+        auto result = std::move(*it);
+        ready.erase(it);
         return result;
     }
 };
@@ -449,8 +454,8 @@ Dataset::~Dataset() {
             state->reads.clear();
 }
 
-Dataset::SampleIterator::SampleIterator(CoordIterator coords)
-    : coords_(std::move(coords)) {
+Dataset::SampleIterator::SampleIterator(CoordIterator coords, bool sort_coord)
+    : coords_(std::move(coords)), sort_coord_(sort_coord) {
     if (coords_.tracks_.size() > 1) {
         pending_ = std::make_shared<PendingReads>(coords_.tracks_.size());
         std::lock_guard lock(coords_.owner_->state_mutex_);
@@ -517,10 +522,16 @@ utils::Task<std::optional<DatasetSample>> Dataset::SampleIterator::next() {
     if (!active)
         co_return std::nullopt;
 
+    // The existing coordinate heads determine the next ordered sample.
+    // Leave later completions queued; do not advance or refill their columns.
+    std::optional<std::size_t> selected;
+    if (sort_coord_)
+        selected = coords_.next_impl() - coords_.tracks_.data();
+
     for (;;) {
         auto& completed = *pending_->completed;
         const auto observed = completed.changed->version();
-        if (auto completion = completed.pop()) {
+        if (auto completion = completed.pop(selected)) {
             auto& cursor = coords_.tracks_[completion->column];
             // A completion is published before the read task exits. Destroy
             // it under its own gate before reusing the column's decoder.
@@ -544,10 +555,10 @@ Dataset::CoordIterator Dataset::read_coords(Selection selection) {
     return CoordIterator(this, std::move(selection));
 }
 
-Dataset::SampleIterator Dataset::read_samples(Selection selection) {
+Dataset::SampleIterator Dataset::read_samples(Selection selection, bool sort_coord) {
     this->begin_operation();
     utils::ScopeExit operation([this] { this->finish_operation(); });
-    return SampleIterator(CoordIterator(this, std::move(selection)));
+    return SampleIterator(CoordIterator(this, std::move(selection)), sort_coord);
 }
 
 void Dataset::initialize(DatasetSpec spec,

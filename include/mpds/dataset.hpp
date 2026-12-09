@@ -172,22 +172,24 @@ class Dataset {
         friend class Dataset;
         struct CompletionQueue;
         struct PendingReads;
-        explicit SampleIterator(CoordIterator coords);
+        explicit SampleIterator(CoordIterator coords, bool sort_coord);
         static utils::Task<void> read_one(Dataset* owner,
                                           std::shared_ptr<CompletionQueue> queue,
                                           std::size_t column,
                                           container::MP4TrackDecoder* decoder,
                                           std::size_t index);
         CoordIterator coords_;
+        bool sort_coord_;
         std::shared_ptr<PendingReads> pending_;
     };
 
     // read_samples preserves presentation order within each column; ordering
-    // between columns is unspecified. read_coords merges columns in coordinate/key
-    // order. Discrete coordinates are sorted and deduplicated for both APIs.
+    // between columns is unspecified unless sort_coord is true. Sorted reads and
+    // read_coords merge columns in coordinate/key order.
+    // Discrete coordinates are sorted and deduplicated for both APIs.
     // Empty keys/coords select nothing.
     // Keep the dataset and iterator alive until all next() tasks complete.
-    SampleIterator read_samples(Selection selection = {});
+    SampleIterator read_samples(Selection selection = {}, bool sort_coord = false);
     CoordIterator read_coords(Selection selection = {});
 
     utils::Task<void> close();

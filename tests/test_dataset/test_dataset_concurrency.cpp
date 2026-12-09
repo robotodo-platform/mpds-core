@@ -147,13 +147,18 @@ class DecodeBarrier {
             callback();
     }
 
-    void release_one() {
+    void release_one(bool last = false) {
         std::function<void()> callback;
         {
             std::lock_guard lock(mutex_);
             assert(!callbacks_.empty());
-            callback = std::move(callbacks_.front());
-            callbacks_.pop_front();
+            if (last) {
+                callback = std::move(callbacks_.back());
+                callbacks_.pop_back();
+            } else {
+                callback = std::move(callbacks_.front());
+                callbacks_.pop_front();
+            }
         }
         callback();
     }
@@ -342,6 +347,33 @@ void test_cross_column_read_concurrency() {
     assert(next.get().has_value());
     abandoned_reader.reset();
     barrier->release_one();
+
+    // Ordered reads still start both columns before waiting, but a later
+    // completion must not overtake the earliest coordinate/key.
+    auto ordered_reader = Dataset::open(file, open).get();
+    auto ordered = ordered_reader->read_samples({}, true);
+    auto first_ordered = ordered.next();
+    first_ordered.start();
+    assert(barrier->wait_for_arrivals(10));
+    barrier->release_one(true);
+    assert(!first_ordered.ready());
+    barrier->release_one();
+    auto left = first_ordered.get();
+    assert(left && left->key == "left" && left->coord == Timestamp(0, 1));
+    auto right = ordered.next().get();
+    assert(right && right->key == "right" && right->coord == Timestamp(0, 1));
+    auto next_ordered = ordered.next();
+    next_ordered.start();
+    assert(barrier->wait_for_arrivals(12));
+    barrier->release_one(true);
+    assert(!next_ordered.ready());
+    barrier->release_one();
+    left = next_ordered.get();
+    assert(left && left->key == "left" && left->coord == Timestamp(1, 1));
+    right = ordered.next().get();
+    assert(right && right->key == "right" && right->coord == Timestamp(1, 1));
+    assert(!ordered.next().get());
+    ordered_reader->close().get();
 }
 
 } // namespace
