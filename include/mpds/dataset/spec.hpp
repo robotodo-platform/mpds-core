@@ -20,7 +20,7 @@ inline DataType data_type(const DataSpec& spec) {
     return std::visit([](const auto& value) { return value.type; }, spec);
 }
 
-using IndexSpec = std::variant<ScalarSpec>;
+using CoordsSpec = std::variant<ScalarSpec>;
 
 struct DatasetVersion {
     unsigned major = 2;
@@ -36,7 +36,7 @@ struct DatasetVersion {
 // Logical schema with the source format version.
 struct DatasetSpec {
     DatasetVersion version{};
-    IndexSpec index = ScalarSpec{DataType::Fraction};
+    CoordsSpec coords = ScalarSpec{DataType::Fraction};
     std::map<std::string, DataSpec> columns;
     // Original metadata, when retained by the parser. Not serialized.
     std::optional<Object> raw_fields = std::nullopt;

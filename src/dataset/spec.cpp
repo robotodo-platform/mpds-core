@@ -86,7 +86,7 @@ DatasetSpec _parse_v1(const Object& fields) {
 void DatasetSpec::validate() const {
     if (version.major != 1 && version.major != 2)
         throw UnsupportedError("unsupported MPDS metadata version: " + std::string(version));
-    std::visit([](const auto& type) { type.validate(); }, index);
+    std::visit([](const auto& type) { type.validate(); }, coords);
     for (const auto& column : this->columns)
         std::visit([](const auto& type) { type.validate(); }, column.second);
 }
@@ -96,7 +96,7 @@ Object DatasetSpec::serialize() const {
     Json document = Json::object();
     // Serialization always produces V2 metadata, not the legacy representation.
     document["version"] = (version.major == 1 ? DatasetVersion{} : version).serialize();
-    document["index"] = std::visit([](const auto& type) { return type.serialize(); }, index);
+    document["coords"] = std::visit([](const auto& type) { return type.serialize(); }, coords);
     document["columns"] = Json::object();
     for (const auto& [name, type] : columns)
         document["columns"][name] = encode_dtype(type);
@@ -111,7 +111,7 @@ DatasetSpec DatasetSpec::parse(const Object& document) {
         if (version.major != 2)
             throw UnsupportedError("unsupported MPDS metadata version: " + std::string(version));
         DatasetSpec spec;
-        spec.index = ScalarSpec::parse(field(document, "index"));
+        spec.coords = ScalarSpec::parse(field(document, "coords"));
         const auto& columns = field(document, "columns");
         if (!columns.is_object())
             throw std::invalid_argument("MPDS columns must be an object");

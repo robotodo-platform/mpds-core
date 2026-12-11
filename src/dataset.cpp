@@ -24,9 +24,9 @@ using utils::Fraction;
 namespace {
 
 void require_supported_index(const DatasetSpec& spec) {
-    const auto type = std::get<ScalarSpec>(spec.index).type;
+    const auto type = std::get<ScalarSpec>(spec.coords).type;
     if (type != DataType::Fraction)
-        throw UnsupportedError("MPDS Dataset index type is not implemented: " +
+        throw UnsupportedError("MPDS Dataset coordinate type is not implemented: " +
                                std::string(data_type_name(type)));
 }
 

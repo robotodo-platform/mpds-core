@@ -23,7 +23,7 @@ void test_main(int, char**) {
     using namespace mpds;
 
     DatasetSpec spec{
-            .index = ScalarSpec{DataType::Fraction},
+            .coords = ScalarSpec{DataType::Fraction},
             .columns =
                 {
                     {"", ScalarSpec{DataType::Object}},
@@ -45,7 +45,8 @@ void test_main(int, char**) {
     const auto json = spec.serialize();
     const auto document = json;
     assert(document.at("version") == "2.0.0");
-    assert(document.at("index").at("type") == "fraction");
+    assert(document.at("coords").at("type") == "fraction");
+    assert(!document.contains("index"));
     const auto& columns = document.at("columns");
     assert(columns.at("camera").at("format") == "rgb24");
     assert(columns.at("camera_yuv420p").at("format") == "yuv420p");
@@ -73,18 +74,18 @@ void test_main(int, char**) {
     assert(DatasetSpec::parse(revision).serialize() == revision);
     revision["version"] = "2.1.0";
     assert(DatasetSpec::parse(revision).serialize() == revision);
-    assert(parsed.index == IndexSpec{ScalarSpec{DataType::Fraction}});
+    assert(parsed.coords == CoordsSpec{ScalarSpec{DataType::Fraction}});
     assert(parsed.columns == spec.columns);
-    // Index declarations reuse scalar specifications, independently of which
-    // logical index domains the Dataset runtime currently implements.
-    for (const auto& index : {R"({"type":"fraction"})", R"({"type":"int64"})"}) {
+    // Coordinate declarations reuse scalar specifications, independently of which
+    // logical coordinate domains the Dataset runtime currently implements.
+    for (const auto& coords : {R"({"type":"fraction"})", R"({"type":"int64"})"}) {
         const auto schema = DatasetSpec::parse(
-            Object::parse(std::string(R"({"version":"2.0.0","index":)") + index + R"(,"columns":{}})"));
-        assert(DatasetSpec::parse(schema.serialize()).index == schema.index);
+            Object::parse(std::string(R"({"version":"2.0.0","coords":)") + coords + R"(,"columns":{}})"));
+        assert(DatasetSpec::parse(schema.serialize()).coords == schema.coords);
     }
     assert(
         DatasetSpec::parse(
-            Object::parse(R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"shape_only":{"type":"tensor","shape":[3]},"dtype_only":{"type":"tensor","dtype":"float32"}}})"))
+            Object::parse(R"({"version":"2.0.0","coords":{"type":"fraction"},"columns":{"shape_only":{"type":"tensor","shape":[3]},"dtype_only":{"type":"tensor","dtype":"float32"}}})"))
                     .columns.size() == 2);
 
     // Image schema fields are independently optional, with no inferred defaults.
@@ -121,7 +122,7 @@ void test_main(int, char**) {
     // Parse a schema written independently of our serializer.
     const auto example = DatasetSpec::parse(Object::parse(R"({
         "version": "2.0.0",
-        "index": {"type": "fraction"},
+        "coords": {"type": "fraction"},
         "columns": {
             "some_camera": {"type": "image", "shape": [480, 640, 3], "format": "rgb24"},
             "some_state": {"type": "object"}
@@ -190,16 +191,17 @@ void test_main(int, char**) {
 
     for (
         const auto invalid : {
-            R"({"version":"2.0.0","index":{"type":"not-a-data-type"},"columns":{}})",
-            R"({"version":"1.0.0","index":{"type":"fraction"},"columns":{}})",
-            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"oops"}}})",
-            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"image","shape":[3,0,3]}}})",
-            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"image","shape":[4,5,3],"format":"unknown"}}})",
-            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"tensor","shape":[3],"dtype":"object"}}})",
-            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{"x":{"type":"array","shape":[3],"dtype":"float32"}}})",
-            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":[]})",
-            R"({"version":"2.0.0","index":{"type":{"name":"fraction"}},"columns":{}})",
-            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":[{"name":"x","type":{"name":"object"}}]})",
+            R"({"version":"2.0.0","index":{"type":"fraction"},"columns":{}})",
+            R"({"version":"2.0.0","coords":{"type":"not-a-data-type"},"columns":{}})",
+            R"({"version":"1.0.0","coords":{"type":"fraction"},"columns":{}})",
+            R"({"version":"2.0.0","coords":{"type":"fraction"},"columns":{"x":{"type":"oops"}}})",
+            R"({"version":"2.0.0","coords":{"type":"fraction"},"columns":{"x":{"type":"image","shape":[3,0,3]}}})",
+            R"({"version":"2.0.0","coords":{"type":"fraction"},"columns":{"x":{"type":"image","shape":[4,5,3],"format":"unknown"}}})",
+            R"({"version":"2.0.0","coords":{"type":"fraction"},"columns":{"x":{"type":"tensor","shape":[3],"dtype":"object"}}})",
+            R"({"version":"2.0.0","coords":{"type":"fraction"},"columns":{"x":{"type":"array","shape":[3],"dtype":"float32"}}})",
+            R"({"version":"2.0.0","coords":{"type":"fraction"},"columns":[]})",
+            R"({"version":"2.0.0","coords":{"type":{"name":"fraction"}},"columns":{}})",
+            R"({"version":"2.0.0","coords":{"type":"fraction"},"columns":[{"name":"x","type":{"name":"object"}}]})",
         }) {
         rejects([&] { (void)DatasetSpec::parse(Object::parse(invalid)); });
     }

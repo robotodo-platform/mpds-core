@@ -29,17 +29,17 @@ flowchart TD
 
 ## 3. Metadata
 
-The `mpds_metadata` value **MUST** be a JSON object containing `version`, `index`, and `columns`. The schema contains only structural declarations; application metadata is separate.
+The `mpds_metadata` value **MUST** be a JSON object containing `version`, `coords`, and `columns`. The schema contains only structural declarations; application metadata is separate.
 
 ### 3.1. Version
 
 `version` **MUST** be a `major.minor.patch` string. 
 In this specification, `major` **MUST** be `2`.
 
-### 3.2. Index
+### 3.2. Coordinates
 
-`index` declares a scalar datatype using the same declaration as in Section 3.3.
-The `fraction` type represents exact rational seconds. Other scalar index domains are not defined by this specification.
+`coords` declares a scalar datatype using the same declaration as in Section 3.3.
+The `fraction` type represents exact rational seconds. Other scalar coordinate domains are not defined by this specification.
 
 ### 3.3. Columns
 
@@ -78,7 +78,7 @@ Codec and track options are separate from the logical schema.
 ```json
 {
   "version": "2.0.0",
-  "index": {"type": "fraction"},
+  "coords": {"type": "fraction"},
   "columns": {
     "sample_image": {"type": "image", "shape": [480, 640, 3], "format": "rgb24"},
     "sample_tensor": {"type": "tensor", "dtype": "float32"},
@@ -99,7 +99,7 @@ Samples are indexed by their presentation timestamps, not decode timestamps or s
 
 **Illustration — sparse columns (logical view):**
 
-| Index (`fraction`) | `sample_image` | `sample_tensor` | `sample_object` |
+| Coordinate (`fraction`) | `sample_image` | `sample_tensor` | `sample_object` |
 | --- | --- | --- | --- |
 | `0` | Frame A | `[0.1, 0.2]` | `{"sample_field":true}` |
 | `1/25` | Frame B | — | — |
