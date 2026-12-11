@@ -35,9 +35,7 @@ if(EMSCRIPTEN)
     "-sUSE_ZLIB=1" "-sUSE_LIBJPEG=1" "-sUSE_LIBPNG=1" -fexceptions)
   target_compile_options(mpds-core PRIVATE -fexceptions)
 else()
-  # Prefer the private MPDS GStreamer SDK when installed. Until mpds-gst
-  # relocates into opt/, the existing prefix-level pkg-config files remain
-  # discoverable through the active build environment.
+  # Prefer the private MPDS GStreamer SDK over the ordinary prefix SDK.
   set(mpds_gst_pkgconfig_dir "${CMAKE_INSTALL_PREFIX}/opt/mpds-gst/lib/pkgconfig")
   if(EXISTS "${mpds_gst_pkgconfig_dir}")
     if(CMAKE_HOST_WIN32)

@@ -1062,7 +1062,7 @@ template <bool Encoding> class Pipeline {
             for (const auto& spec : config.elements) {
                 auto* element = gst_element_factory_make(spec.factory.c_str(), nullptr);
                 if (!element)
-                    throw std::runtime_error("GStreamer factory unavailable: " + spec.factory);
+                    throw UnsupportedError("GStreamer factory unavailable: " + spec.factory);
                 if constexpr (!Encoding) {
                     if (spec.factory == "videoconvert" || spec.factory == "cudaconvert") {
                         // Reference frames still reach the decoder, but discarded
@@ -2406,7 +2406,7 @@ static std::string gstreamer_encoder_codec(std::string_view plugin) {
     initialize();
     auto* factory = gst_element_factory_find(std::string(plugin).c_str());
     if (!factory)
-        throw std::invalid_argument("GStreamer encoder element not found: " + std::string(plugin));
+        throw UnsupportedError("GStreamer encoder element not found: " + std::string(plugin));
     std::unique_ptr<GstElementFactory, decltype(&gst_object_unref)> owned(factory,
                                                                           &gst_object_unref);
 

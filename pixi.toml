@@ -1,10 +1,7 @@
 [workspace]
 name = "mpds-core"
 channels = ["conda-forge"]
-platforms = [
-    { name = "linux-64-glibc228", platform = "linux-64", glibc = "2.28" },
-    { name = "linux-aarch64-glibc228", platform = "linux-aarch64", glibc = "2.28" },
-]
+platforms = ["linux-64", "linux-aarch64"]
 
 [dependencies]
 rattler-build = "==0.81.0"

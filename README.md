@@ -24,20 +24,25 @@ pixi run build --variant toolchain=system
 ```
 
 Both runtime variants use the selected toolchain for GPAC, MPDS core, and
-consumer tests. System builds use the native toolchain's libc baseline,
-not the Conda sysroot, and must be built on a suitable target system.
+consumer tests. Conda builds use the dependency-resolved sysroot. System
+builds use the native toolchain's libc baseline and must be built on a
+suitable target system.
 
 The Conda recipe builds MPDS core once and produces `mpds-core` (runtime)
 and `mpds-core-devel` (headers, static library, CMake metadata). The
 development output depends on the exact matching runtime build and the
 matching nlohmann/json headers from conda-forge. The portable variant depends
-on the matching `mpds-gst` runtime. Conda installs both in the standard prefix
-layout. `mpds-gst-devel` supplies the build-time SDK.
+on the matching `mpds-gst` runtime. Core uses the standard prefix layout;
+`mpds-gst` and `mpds-gst-devel` install the runtime and build-time SDK under
+`$PREFIX/opt/mpds-gst`. Core prefers this SDK when present, otherwise using
+the ordinary GStreamer installation.
 Optional GStreamer plugins requiring system OpenSSL are outside the v1a0
 baseline; see the known issues in `mpds-gst`.
 
-The native MPDS core library configures plugin and scanner discovery relative
-to its own location; consuming languages need no GStreamer bootstrap.
+The native MPDS core library uses relative library search paths, preferring
+`$ORIGIN/../opt/mpds-gst/lib` over `$ORIGIN` on Linux. GStreamer discovers its
+plugins and scanner from its own installation; consuming languages need no
+GStreamer bootstrap.
 
 The build runs the consumer tests for each variant.
 
@@ -47,15 +52,14 @@ library and test tools. See [tests/README.md](tests/README.md).
 ## Release
 
 Build the release `.conda` packages in `dist/` without uploading them. The
-portable Linux package must be built in a manylinux 2.28 environment to
-preserve the minimum glibc version. The recipes explicitly select the 2.28
-sysroot through `variants.yaml`; this does not replace validating the final
-wheel with auditwheel. The recipe builds its pinned GPAC dependency first,
+portable Linux package must be built with the system toolchain in a
+manylinux 2.28 environment. Validate the final wheel with auditwheel.
+The recipe builds its pinned GPAC dependency first,
 uses nlohmann/json from conda-forge, and builds the default and
 portable variants of both core outputs in the same indexed output directory:
 
 ```sh
-pixi run build
+pixi run build --variant toolchain=system
 ```
 
 Distributable package versions are derived from Git history and tags by

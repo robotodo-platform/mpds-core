@@ -39,7 +39,7 @@ The Conda recipe packages the shared variant for interactive C++ kernel loading.
 
 Both Conda variants install MPDS into the standard prefix layout. The
 portable variant declares the matching Cerbero `mpds-gst` runtime as a
-Conda dependency. Consumers link `mpds-core` through its CMake
+Conda dependency under `$PREFIX/opt/mpds-gst`. Consumers link `mpds-core` through its CMake
 package configuration.
 
 `pixi run build` runs the packaged tests.
