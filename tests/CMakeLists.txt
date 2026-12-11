@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 project(mpds_tests LANGUAGES C CXX)
 enable_testing()
 
-find_package(mpds_core CONFIG REQUIRED)
+find_package(mpds-core CONFIG REQUIRED)
 
 # Consumer executables follow the public components under include/mpds/.
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
@@ -25,7 +25,7 @@ foreach(source IN LISTS MPDS_CONSUMER_SOURCES)
   string(REGEX REPLACE "\\.cpp$" "" target "mpds_${target}")
 
   add_executable(${target} "${source}")
-  target_link_libraries(${target} PRIVATE mpds_core::mpds_core)
+  target_link_libraries(${target} PRIVATE mpds-core)
 
   if(MPDS_BENCHMARKS_ONLY)
     add_test(NAME ${target} COMMAND ${target})

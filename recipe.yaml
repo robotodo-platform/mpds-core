@@ -38,10 +38,15 @@ outputs:
         make install-lib
 
     requirements:
+      ignore_run_exports:
+        by_name:
+          - libzlib
       build:
-        - ${{ compiler('c') }}
-        - ${{ compiler('cxx') }}
-        - ${{ stdlib('c') }}
+        - if: toolchain == "conda"
+          then:
+            - ${{ compiler('c') }}
+            - ${{ compiler('cxx') }}
+            - ${{ stdlib('c') }}
         - make
         - pkg-config
       host:
@@ -58,15 +63,17 @@ outputs:
         cmake -S . -B build/conda -G Ninja \
           -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PREFIX" \
           -DBUILD_SHARED_LIBS=ON -DMPDS_BUILD_STATIC_LIBRARY=ON \
-          -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
+          ${{ '-DCMAKE_FIND_ROOT_PATH="$PREFIX"' if toolchain == "system" else "" }}
         cmake --build build/conda --parallel
         cmake --install build/conda
 
     requirements:
       build:
-        - ${{ compiler('c') }}
-        - ${{ compiler('cxx') }}
-        - ${{ stdlib('c') }}
+        - if: toolchain == "conda"
+          then:
+            - ${{ compiler('c') }}
+            - ${{ compiler('cxx') }}
+            - ${{ stdlib('c') }}
         - cmake >=3.26
         - ninja
         - pkg-config
@@ -91,22 +98,20 @@ outputs:
     inherit: mpds-core-build
     build:
       files:
-        - lib/libmpds_core.so*
+        - lib/libmpds-core.so*
         - share/licenses/mpds-core/**
     requirements:
       ignore_run_exports:
-        by_name:
-          - libgcc
-          - libstdcxx
-          - libzlib
         from_package:
           - msgpack-cxx
-          - mpds-gst
-          - mpds-gst-devel
       host:
         - if: mpds_variant == "portable"
           then: robotodo-platform/label/dev::mpds-gst
       run:
+        - if: toolchain == "system"
+          then:
+            - libgcc
+            - libstdcxx
         - if: mpds_variant == "portable"
           then: ${{ pin_compatible('mpds-gst', exact=True) }}
 
@@ -118,8 +123,8 @@ outputs:
     build:
       files:
         - include/mpds/**
-        - lib/libmpds_core.a
-        - lib/cmake/mpds_core/**
+        - lib/libmpds-core.a
+        - lib/cmake/mpds-core/**
     requirements:
       run:
         - ${{ pin_subpackage('mpds-core', exact=True) }}
@@ -134,9 +139,11 @@ outputs:
             - tests/
         requirements:
           build:
-            - ${{ compiler('c') }}
-            - ${{ compiler('cxx') }}
-            - ${{ stdlib('c') }}
+            - if: toolchain == "conda"
+              then:
+                - ${{ compiler('c') }}
+                - ${{ compiler('cxx') }}
+                - ${{ stdlib('c') }}
             - cmake >=3.26
             - ninja
             - pkg-config

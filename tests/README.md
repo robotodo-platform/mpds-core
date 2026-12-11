@@ -1,7 +1,7 @@
 # C++ consumer tests and benchmarks
 
 The tests form a standalone CMake consumer project. They exercise the public
-API under `include/mpds/` through the installed `mpds_core::mpds_core` target.
+API under `include/mpds/` through the installed `mpds-core` target.
 Run them in an environment containing the MPDS development package and its
 runtime dependencies, CMake, Ninja, and a C/C++ toolchain.
 

@@ -16,6 +16,17 @@ variant uses GStreamer from conda-forge; the portable variant uses the
 `mpds-gst-devel` SDK from the development channel. See [Release](#release)
 for the build requirements.
 
+The `toolchain` variant defaults to `conda`. To use the system compiler
+instead, select it explicitly (for example, inside a manylinux container):
+
+```sh
+pixi run build --variant toolchain=system
+```
+
+Both runtime variants use the selected toolchain for GPAC, MPDS core, and
+consumer tests. System builds use the native toolchain's libc baseline,
+not the Conda sysroot, and must be built on a suitable target system.
+
 The Conda recipe builds MPDS core once and produces `mpds-core` (runtime)
 and `mpds-core-devel` (headers, static library, CMake metadata). The
 development output depends on the exact matching runtime build and the
