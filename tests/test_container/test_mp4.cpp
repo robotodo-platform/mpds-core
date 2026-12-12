@@ -438,12 +438,18 @@ void test_main(int, char**) {
         auto unconfigured = std::make_shared<utils::MemoryFile>();
         MP4Container writer(unconfigured, MP4Container::Mode::Write);
         (void)add_data_track(writer, 1000, "empty");
+        (void)add_data_track(writer, 2000, "also empty");
+        writer.set_metadata("test", "empty movie");
         writer.finalize();
         MP4Container check(unconfigured);
-        assert(check.tracks().size() == 1);
+        assert(check.tracks().size() == 2);
         assert(check.tracks()[0].title == "empty");
+        assert(check.tracks()[1].title == "also empty");
+        assert(check.tracks()[1].timescale == 2000);
         assert(check.count_samples(0) == 0);
+        assert(check.count_samples(1) == 0);
         assert(check.presentation_times(0).empty());
+        assert(check.metadata("test") == "empty movie");
     }
 
     // FileIO errors still propagate through the supported read API.

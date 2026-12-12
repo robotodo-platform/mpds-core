@@ -19,6 +19,11 @@
 #include <span>
 #include <stdexcept>
 
+// Workaround: GPAC does not initialize redirected capture output for empty movies.
+// https://github.com/gpac/gpac/issues/4166
+// This private symbol is available in our pinned, statically linked GPAC dependency.
+extern "C" GF_Err FlushCaptureMode(GF_ISOFile* movie);
+
 namespace mpds::container::detail {
 class IOContext {
   public:
@@ -529,6 +534,8 @@ MP4Container::MP4Container(std::shared_ptr<utils::FileIO> file, Mode mode,
             backend_->file =
                 gf_isom_open(gf_fileio_url(backend_->file_io), GF_ISOM_OPEN_READ, nullptr);
         } else {
+            // GPAC opens GF_FileIO in read mode even for capture writes:
+            // https://github.com/gpac/gpac/issues/4167
             backend_->file = gf_isom_open("_gpac_isobmff_redirect", GF_ISOM_OPEN_WRITE, nullptr);
         }
         backend_->io.check_io();
@@ -542,10 +549,14 @@ MP4Container::MP4Container(std::shared_ptr<utils::FileIO> file, Mode mode,
                                      std::to_string(backend_->io.file->size()) +
                                      " bytes): " + gf_error_to_string(error));
         }
-        if (mode == Mode::Write &&
-            gf_isom_set_write_callback(backend_->file, IOContext::block_out, IOContext::block_patch,
-                                       nullptr, &backend_->io, 65536) != GF_OK)
-            throw std::runtime_error("gf_isom_set_write_callback failed");
+        if (mode == Mode::Write) {
+            // Suppress GPAC progress output until MPDS has its own logging.
+            gf_isom_set_progress_callback(backend_->file, [](void*, u64, u64) {}, nullptr);
+            if (gf_isom_set_write_callback(backend_->file, IOContext::block_out,
+                                           IOContext::block_patch, nullptr, &backend_->io,
+                                           65536) != GF_OK)
+                throw std::runtime_error("gf_isom_set_write_callback failed");
+        }
         if (mode == Mode::Read) {
             movie_timescale_ = gf_isom_get_timescale(backend_->file);
             if (movie_timescale_ == 0)
@@ -1207,40 +1218,6 @@ void MP4Container::finalize() {
     std::lock_guard lock(mutex_);
     if (finalized_)
         return;
-    if (mode_ == Mode::Write &&
-        std::none_of(last_dts_.begin(), last_dts_.end(),
-                     [](const auto& value) { return value.has_value(); })) {
-        // GPAC's capture mode initializes its output on the first sample.
-        // For a sample-free movie, use GPAC's edit writer instead, retaining
-        // the declared tracks and movie metadata without inventing packets.
-        auto* empty = gf_isom_open("_gpac_isobmff_redirect", GF_ISOM_WRITE_EDIT, nullptr);
-        if (!empty)
-            throw std::runtime_error("MP4 empty movie creation failed");
-        try {
-            if (gf_isom_set_write_callback(empty, IOContext::block_out, IOContext::block_patch,
-                                           nullptr, &backend_->io, 65536) != GF_OK ||
-                gf_isom_set_timescale(empty, movie_timescale_) != GF_OK)
-                throw std::runtime_error("MP4 empty movie setup failed");
-            for (u32 track = 1; track <= infos_.size(); ++track) {
-                u32 cloned = 0;
-                if (gf_isom_clone_track(backend_->file, track, empty, GF_ISOM_CLONE_RESET_DURATION,
-                                        &cloned) != GF_OK || cloned != track)
-                    throw std::runtime_error("MP4 empty track clone failed");
-            }
-            for (u32 index = 0;; ++index) {
-                GF_QT_UDTAKey key{};
-                if (gf_isom_enum_udta_keys(backend_->file, index, &key) != GF_OK)
-                    break;
-                if (gf_isom_set_qt_key(empty, &key) != GF_OK)
-                    throw std::runtime_error("MP4 empty movie metadata copy failed");
-            }
-        } catch (...) {
-            gf_isom_delete(empty);
-            throw;
-        }
-        gf_isom_delete(backend_->file);
-        backend_->file = empty;
-    }
     if (backend_->file) {
         if (mode_ == Mode::Write) {
             if (gf_isom_set_timescale(backend_->file, movie_timescale_) != GF_OK)
@@ -1282,6 +1259,11 @@ void MP4Container::finalize() {
                                      static_cast<u64>(duration), 0, GF_ISOM_EDIT_NORMAL) != GF_OK)
                     throw std::runtime_error("media edit creation failed");
             }
+            // Workaround: closing a sample-free redirected capture otherwise writes nothing.
+            // https://github.com/gpac/gpac/issues/4166
+            // Already initialized captures are unaffected.
+            if (FlushCaptureMode(backend_->file) != GF_OK)
+                throw std::runtime_error("MP4 capture initialization failed");
         }
         const auto err = gf_isom_close(backend_->file);
         backend_->file = nullptr;
