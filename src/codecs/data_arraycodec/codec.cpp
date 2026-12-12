@@ -17,9 +17,7 @@
 namespace mpds::codecs {
 namespace {
 
-// TODO: Provisional on-disk URI; finalize before stable format delivery.
-// See docs/_internal/todos/arraycodec-uri.md.
-constexpr std::string_view CodecUri = "urn:mpds:arraycodec";
+constexpr std::string_view CodecUri = "https://robotodo-platform.github.io/mpds-specs/arraycodec/v1";
 
 std::size_t element_size(TensorDType dtype) {
     if (dtype.lanes != 1 || dtype.bits % 8)

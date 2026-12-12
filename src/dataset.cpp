@@ -175,9 +175,9 @@ std::map<std::string, V1ColumnInfo> _resolve_v1_column_info(const Object& fields
         if (type == "application/json")
             setting.codec_uri = "urn:ietf:rfc:8259";
         else if (type == "application/vnd.mpds.arraycodec")
-            setting.codec_uri = "urn:mpds:arraycodec";
+            setting.codec_uri = "https://robotodo-platform.github.io/mpds-specs/arraycodec/v1";
         else if (type == "application/x-npy")
-            setting.codec_uri = "urn:mpds:npy:v1";
+            setting.codec_uri = "https://numpy.org/neps/nep-0001-npy-format.html";
         result.emplace(entry.key(), std::move(setting));
     }
     return result;
