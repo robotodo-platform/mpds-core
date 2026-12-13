@@ -454,8 +454,8 @@ Dataset::~Dataset() {
             state->reads.clear();
 }
 
-Dataset::SampleIterator::SampleIterator(CoordIterator coords, bool sort_coord)
-    : coords_(std::move(coords)), sort_coord_(sort_coord) {
+Dataset::SampleIterator::SampleIterator(CoordIterator coords, bool group_coord)
+    : coords_(std::move(coords)), group_coord_(group_coord) {
     if (coords_.tracks_.size() > 1) {
         pending_ = std::make_shared<PendingReads>(coords_.tracks_.size());
         std::lock_guard lock(coords_.owner_->state_mutex_);
@@ -525,7 +525,7 @@ utils::Task<std::optional<DatasetSample>> Dataset::SampleIterator::next() {
     // The existing coordinate heads determine the next ordered sample.
     // Leave later completions queued; do not advance or refill their columns.
     std::optional<std::size_t> selected;
-    if (sort_coord_)
+    if (group_coord_)
         selected = coords_.next_impl() - coords_.tracks_.data();
 
     for (;;) {
@@ -555,10 +555,10 @@ Dataset::CoordIterator Dataset::read_coords(Selection selection) {
     return CoordIterator(this, std::move(selection));
 }
 
-Dataset::SampleIterator Dataset::read_samples(Selection selection, bool sort_coord) {
+Dataset::SampleIterator Dataset::read_samples(Selection selection, bool group_coord) {
     this->begin_operation();
     utils::ScopeExit operation([this] { this->finish_operation(); });
-    return SampleIterator(CoordIterator(this, std::move(selection)), sort_coord);
+    return SampleIterator(CoordIterator(this, std::move(selection)), group_coord);
 }
 
 void Dataset::initialize(DatasetSpec spec,
