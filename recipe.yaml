@@ -86,12 +86,13 @@ outputs:
         - if: mpds_variant == "portable"
           then: robotodo-platform/label/dev::mpds-gst-devel
           else:
-            - gstreamer
-            - gst-plugins-base
-            - gst-plugins-bad
-            - gst-plugins-good
-            - gst-plugins-ugly
-            - gst-libav
+            - gstreamer 1.28.*
+            # TODO: Remove upper bound once the GRAY8 color-range regression in 1.28.10 is fixed.
+            - gst-plugins-base >=1.28,<1.28.10
+            - gst-plugins-bad 1.28.*
+            - gst-plugins-good 1.28.*
+            - gst-plugins-ugly 1.28.*
+            - gst-libav 1.28.*
 
   - package:
       name: mpds-core
@@ -114,6 +115,10 @@ outputs:
             - libstdcxx
         - if: mpds_variant == "portable"
           then: ${{ pin_compatible('mpds-gst', exact=True) }}
+      run_constraints:
+        # TODO: Remove upper bound once the GRAY8 color-range regression in 1.28.10 is fixed.
+        - if: mpds_variant == "default"
+          then: gst-plugins-base <1.28.10
 
   - package:
       name: mpds-core-devel
