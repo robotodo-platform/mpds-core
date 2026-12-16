@@ -3,9 +3,12 @@
 #include "mpds/errors.hpp"
 #include <array>
 #include <charconv>
+#include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 
 namespace mpds {
@@ -60,10 +63,20 @@ DatasetSpec _parse_v1(const Object& fields) {
     if (!features.is_object())
         throw std::invalid_argument("legacy MPDS features must be an object");
     DatasetSpec result;
+    std::unordered_set<std::size_t> assigned;
     for (const auto& entry : features.items()) {
         const auto name = std::string(entry.key());
         const auto& feature = entry.value();
         const auto type = string_field(feature, "type");
+        const auto& index_value = field(feature, "index");
+        if (!index_value.is_number_integer() ||
+            (!index_value.is_number_unsigned() && index_value.get<std::int64_t>() < 0))
+            throw std::invalid_argument("legacy MPDS track index must be a nonnegative integer");
+        const auto index = index_value.get<std::uint64_t>();
+        if (index > std::numeric_limits<std::size_t>::max())
+            throw std::invalid_argument("legacy MPDS track index is out of range");
+        if (!assigned.insert(static_cast<std::size_t>(index)).second)
+            throw std::invalid_argument("multiple legacy MPDS features reference one track");
 
         DataSpec dtype = [&]() -> DataSpec {
             if (type.rfind("video/", 0) == 0)
@@ -76,7 +89,6 @@ DatasetSpec _parse_v1(const Object& fields) {
         }();
         result.columns.emplace(name, std::move(dtype));
     }
-    result.raw_fields = fields;
     return result;
 }
 
@@ -93,9 +105,11 @@ void DatasetSpec::validate() const {
 
 Object DatasetSpec::serialize() const {
     this->validate();
+    if (version.major != 2)
+        throw UnsupportedError("unsupported MPDS metadata serialization version: " +
+                               std::string(version));
     Json document = Json::object();
-    // Serialization always produces V2 metadata, not the legacy representation.
-    document["version"] = (version.major == 1 ? DatasetVersion{} : version).serialize();
+    document["version"] = version.serialize();
     document["coords"] = std::visit([](const auto& type) { return type.serialize(); }, coords);
     document["columns"] = Json::object();
     for (const auto& [name, type] : columns)
@@ -120,6 +134,7 @@ DatasetSpec DatasetSpec::parse(const Object& document) {
         return spec;
     }();
     spec.version = version;
+    spec.raw_fields = document;
     spec.validate();
     return spec;
 }

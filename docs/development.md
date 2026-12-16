@@ -168,9 +168,10 @@ measurements, methods and platform limitations.
 
 `DatasetSpec` contains the source format version, logical index and column
 declarations, and optional original metadata (`raw_fields`). Parsing normalizes
-V1 and V2 schemas; V1 import retains the original fields. Serialization emits V2
-metadata, preserving the version of V2 schemas. Creation writes V2 and does not
-persist `raw_fields`.
+V1 and V2 schemas and retains the original parsed document in `raw_fields` for
+both V1 and V2. Serialization emits V2 metadata without normalizing V1 versions
+(rejecting V1 with `UnsupportedError`). Creation stamps the writer's implemented
+V2 version (`2.0.0`) and does not persist `raw_fields`.
 Application-owned JSON userdata is stored separately under `mpds_userdata`. Python does not
 carry a second metadata parser or storage implementation.
 

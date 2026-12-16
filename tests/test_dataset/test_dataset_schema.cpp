@@ -172,6 +172,26 @@ void test_main(int, char**) {
         assert(file->size() == 0);
     }
 
+    // Writers stamp their own implemented V2 format version, not an arbitrary caller 2.x.y.
+    {
+        auto file = std::make_shared<utils::MemoryFile>();
+        auto future = DatasetSpec::parse(Object::parse(
+            R"({"version":"2.99.0","coords":{"type":"fraction"},"columns":{"data":{"type":"object"}},"future_hint":true})"));
+        assert(future.raw_fields);
+        auto writer = Dataset::create(file, {.spec = future}).get();
+        assert(writer->spec().version == DatasetVersion{});
+        assert(!writer->spec().raw_fields);
+        writer->write_sample({{0, 1}, "data", Object(1)}).get();
+        writer->close().get();
+
+        auto reader = Dataset::open(file).get();
+        assert(reader->spec().version == DatasetVersion{});
+        assert(reader->spec().raw_fields);
+        assert(reader->spec().raw_fields->at("version") == "2.0.0");
+        assert(!reader->spec().raw_fields->contains("future_hint"));
+        reader->close().get();
+    }
+
     // A tensor column needs no declared shape, element dtype, or codec
     // options. Both may change between samples and still round-trip.
     {

@@ -183,8 +183,9 @@ std::map<std::string, V1ColumnInfo> _resolve_v1_column_info(const Object& fields
     return result;
 }
 
-void _open_v1(const DatasetSpec& spec, const OpenOptions& options, auto&& open_column) {
-    const auto bindings = _resolve_v1_column_info(*spec.raw_fields);
+void _open_v1(const Object& metadata, const DatasetSpec& spec, const OpenOptions& options,
+              auto&& open_column) {
+    const auto bindings = _resolve_v1_column_info(metadata);
     for (const auto& [name, setting] : options.column_options)
         if (!spec.columns.contains(name))
             throw std::invalid_argument("unknown MPDS column option: " + name);
@@ -228,6 +229,7 @@ utils::Task<std::unique_ptr<Dataset>> Dataset::create(std::shared_ptr<utils::Fil
         if (!options.spec.columns.contains(name))
             throw std::invalid_argument("unknown MPDS column option: " + name);
     auto spec = std::move(options.spec);
+    spec.version = DatasetVersion{};
     spec.raw_fields.reset();
     auto dataset = std::unique_ptr<Dataset>(new Dataset());
     dataset->storage_ = std::make_unique<container::MP4Container>(
@@ -253,14 +255,15 @@ utils::Task<std::unique_ptr<Dataset>> Dataset::open(std::shared_ptr<utils::FileI
     auto raw = dataset->storage_->metadata("mpds_metadata");
     if (!raw)
         throw std::invalid_argument("file is not an MPDS dataset");
-    dataset->spec_ = DatasetSpec::parse(Object::parse(*raw));
+    const auto metadata = Object::parse(*raw);
+    dataset->spec_ = DatasetSpec::parse(metadata);
     require_supported_index(dataset->spec_);
     if (auto userdata = dataset->storage_->metadata("mpds_userdata"))
         dataset->userdata_ = Object::parse(*userdata);
     const auto registry =
         options.codec_registry ? options.codec_registry : DatasetCodecRegistry::defaults();
     if (dataset->spec_.version.major == 1) {
-        legacy::_open_v1(dataset->spec_, options,
+        legacy::_open_v1(metadata, dataset->spec_, options,
                          [&](const std::string& name, const DataSpec& dtype, std::size_t track,
                              std::optional<codecs::CodecConfig> config) {
                              dataset->open_column(name, dtype, track, options, registry,

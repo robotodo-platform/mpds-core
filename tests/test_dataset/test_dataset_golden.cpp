@@ -69,7 +69,9 @@ void check_version(const std::string& version, const Json& oracle) {
         assert(!reader->userdata());
     } else {
         assert(spec.version == DatasetVersion::parse("2.0.0"));
-        assert(!spec.raw_fields);
+        assert(spec.raw_fields);
+        assert(spec.raw_fields->at("version") == "2.0.0");
+        assert(spec.raw_fields->at("columns").contains("sample_video"));
     }
     const auto& schema = spec.columns;
     assert(schema.size() == 2);

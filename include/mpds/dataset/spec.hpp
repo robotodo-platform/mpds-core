@@ -38,7 +38,7 @@ struct DatasetSpec {
     DatasetVersion version{};
     CoordsSpec coords = ScalarSpec{DataType::Fraction};
     std::map<std::string, DataSpec> columns;
-    // Original metadata, when retained by the parser. Not serialized.
+    // Original parsed metadata, when created via parse(). Not serialized.
     std::optional<Object> raw_fields = std::nullopt;
 
     void validate() const;

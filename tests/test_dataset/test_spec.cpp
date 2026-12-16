@@ -68,12 +68,17 @@ void test_main(int, char**) {
     assert(std::string(version) == "2.10.3");
     const std::string repr = version;
     assert(repr == version.serialize());
-    assert(!parsed.raw_fields);
+    assert(parsed.raw_fields == json);
     auto revision = document;
     revision["version"] = "2.0.1";
     assert(DatasetSpec::parse(revision).serialize() == revision);
     revision["version"] = "2.1.0";
-    assert(DatasetSpec::parse(revision).serialize() == revision);
+    revision["future_hint"] = "optional";
+    const auto parsed_future = DatasetSpec::parse(revision);
+    assert(parsed_future.version == DatasetVersion::parse("2.1.0"));
+    assert(parsed_future.raw_fields == revision);
+    assert(!parsed_future.serialize().contains("future_hint"));
+    assert(parsed_future.serialize().at("version") == "2.1.0");
     assert(parsed.coords == CoordsSpec{ScalarSpec{DataType::Fraction}});
     assert(parsed.columns == spec.columns);
     // Coordinate declarations reuse scalar specifications, independently of which
@@ -148,7 +153,7 @@ void test_main(int, char**) {
         },
         "episode_id": 42
     })");
-    const auto converted = DatasetSpec::parse(legacy);
+    auto converted = DatasetSpec::parse(legacy);
     assert(converted.version == DatasetVersion::parse("1.1.0"));
     assert(converted.columns.size() == 4);
     assert(converted.columns.at("camera") == DataSpec{ImageSpec{.format = ImageFormat::RGB}});
@@ -156,12 +161,28 @@ void test_main(int, char**) {
     assert(converted.columns.at("numpy") == DataSpec{TensorSpec{}});
     assert(converted.columns.at("state") == DataSpec{ScalarSpec{DataType::Object}});
     assert(converted.raw_fields == legacy);
+    bool serialize_rejected = false;
+    try {
+        (void)converted.serialize();
+    } catch (const UnsupportedError&) {
+        serialize_rejected = true;
+    }
+    assert(serialize_rejected);
+    converted.version = DatasetVersion{};
     const auto normalized = converted.serialize();
     assert(normalized.at("version") == "2.0.0");
     assert(!normalized.contains("episode_id"));
     assert(!normalized.contains("features"));
     assert(!normalized.contains("raw_fields"));
     assert(DatasetSpec::parse(normalized).columns == converted.columns);
+    rejects([] {
+        (void)DatasetSpec::parse(
+            Object::parse(R"({"version":"1.1.0","features":{"missing_index":{"type":"application/json"}}})"));
+    });
+    rejects([] {
+        (void)DatasetSpec::parse(Object::parse(
+            R"({"version":"1.1.0","features":{"a":{"type":"application/json","index":0},"b":{"type":"application/json","index":0}}})"));
+    });
     const auto unnamed_v1 = DatasetSpec::parse(Object::parse(
         R"({"version":"1.1.0","features":{"":{"type":"application/json","index":0}}})"));
     assert(unnamed_v1.columns.contains(""));
