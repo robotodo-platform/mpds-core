@@ -10,6 +10,8 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace mpds {
@@ -22,33 +24,48 @@ enum class TensorDTypeCode : std::uint8_t {
     BFloat,
     Complex,
     Bool,
+    Bytes,
+    Unicode,
+    Datetime,
+    Timedelta,
 };
 
 // Tensor element type, independent of any interchange protocol.
 struct TensorDType {
     TensorDTypeCode code;
-    std::uint8_t bits;
+    std::uint8_t bits = 0;
     std::uint16_t lanes = 1;
+    // NumPy-compatible array interface typestr for non-DLPack or non-native
+    // dtypes (e.g. "<U5", "|S3", "<M8[ns]", "<m8[ms]", ">i4").
+    std::string descriptor{};
+    // Element size in bytes when descriptor is populated.
+    std::size_t itemsize = 0;
+
+    std::size_t byte_size() const noexcept;
+    bool is_dlpack_compatible() const noexcept;
+    std::string to_string() const;
+    static TensorDType parse(std::string_view descriptor);
 
     bool operator==(const TensorDType&) const = default;
 };
 
-// Tensor interface with DLPack as its interoperable descriptor. Storage may
-// reside on any supported DLPack device; implementations retain its lifetime.
+// Logical tensor interface. Implementations own their underlying storage;
+// DLPack is an optional interchange view for compatible dtypes.
 class Tensor {
   public:
     virtual ~Tensor() = default;
     virtual std::span<const std::int64_t> shape() const noexcept = 0;
-    virtual TensorDType dtype() const noexcept = 0;
+    virtual const TensorDType& dtype() const noexcept = 0;
 
     // Shallow alias by default. Deep copies and cross-device transfers are not
     // implemented in v1a0.
-    std::shared_ptr<const Tensor> copy(std::optional<DeviceSpec> device = std::nullopt,
-                                       bool deep = false) const;
+    virtual std::shared_ptr<const Tensor> copy(std::optional<DeviceSpec> device = std::nullopt,
+                                               bool deep = false) const;
     // Host Buffer view; requires CPU-resident tensor storage.
-    Buffer to_buffer() const;
+    virtual Buffer to_buffer() const;
 
     // Export independently owned DLPack descriptor, caller invokes its deleter.
+    // Throws UnsupportedError if the tensor's dtype is not representable in DLPack.
     virtual DLManagedTensorVersioned* to_dlpack() const = 0;
     virtual DLManagedTensor* to_dlpack_legacy() const;
 

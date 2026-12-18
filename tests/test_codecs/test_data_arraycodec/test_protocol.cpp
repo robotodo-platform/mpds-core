@@ -16,6 +16,13 @@ void test_main(int, char**) {
     const TensorDType i16{TensorDTypeCode::Int, 16, 1};
     const TensorDType u8{TensorDTypeCode::UInt, 8, 1};
     const TensorDType boolean{TensorDTypeCode::Bool, 8, 1};
+    const TensorDType complex128{TensorDTypeCode::Complex, 128, 1};
+    const TensorDType unicode3 = TensorDType::parse("<U3");
+    const TensorDType unicode3_be = TensorDType::parse(">U3");
+    const TensorDType bytes3 = TensorDType::parse("|S3");
+    const TensorDType bytes0 = TensorDType::parse("|S0");
+    const TensorDType datetime_ns = TensorDType::parse("<M8[ns]");
+    const TensorDType timedelta_ms = TensorDType::parse("<m8[ms]");
 
     // Inputs are ordinary Tensor values. The codec owns serialization; tests
     // only compare the tensors produced by the decoder with their inputs.
@@ -31,6 +38,18 @@ void test_main(int, char**) {
                             std::vector<std::int64_t>{-1}, 2),
         Tensor::from_buffer(Buffer::from_vector({7}), u8, {3},
                             std::vector<std::int64_t>{0}),
+        Tensor::from_buffer(Buffer::from_vector(Bytes(16, 0x3f)), complex128, {1}),
+        Tensor::from_buffer(Buffer::from_vector(Bytes{'a', 0, 0, 0, 'b', 0, 0, 0, 'c', 0, 0, 0,
+                                                      'x', 0, 0, 0, 'y', 0, 0, 0, 'z', 0, 0, 0}),
+                            unicode3, {2}),
+        Tensor::from_buffer(Buffer::from_vector(Bytes{0, 0, 0, 'a', 0, 0, 0, 'b', 0, 0, 0, 'c'}),
+                            unicode3_be, {1}),
+        Tensor::from_buffer(Buffer::from_vector(Bytes{'a', 'b', 'c', 'd', 'e', 'f'}), bytes3, {2}),
+        Tensor::from_buffer(Buffer::from_vector({}), bytes0, {2}),
+        Tensor::from_buffer(Buffer::from_vector(Bytes{1, 2, 3, 4, 5, 6, 7, 8}), datetime_ns, {1}),
+        Tensor::from_buffer(Buffer::from_vector(Bytes{8, 7, 6, 5, 4, 3, 2, 1,
+                                                      1, 0, 0, 0, 0, 0, 0, 0}),
+                            timedelta_ms, {2}),
     };
 
     codecs::ArrayCodecEncoder encoder;

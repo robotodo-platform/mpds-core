@@ -19,93 +19,6 @@ namespace {
 
 constexpr std::string_view CodecUri = "https://robotodo-platform.github.io/mpds-specs/arraycodec/v1";
 
-std::size_t element_size(TensorDType dtype) {
-    if (dtype.lanes != 1 || dtype.bits % 8)
-        throw UnsupportedError(
-            "arraycodec requires single-lane, byte-aligned tensor elements: bits=" +
-            std::to_string(dtype.bits) + ", lanes=" + std::to_string(dtype.lanes));
-    const auto bits = dtype.bits;
-    switch (dtype.code) {
-    case TensorDTypeCode::Bool:
-        if (bits == 8)
-            return 1;
-        break;
-    case TensorDTypeCode::Int:
-    case TensorDTypeCode::UInt:
-        if (bits == 8 || bits == 16 || bits == 32 || bits == 64)
-            return bits / 8;
-        break;
-    case TensorDTypeCode::Float:
-        if (bits == 16 || bits == 32 || bits == 64)
-            return bits / 8;
-        break;
-    default:
-        break;
-    }
-    throw UnsupportedError("unsupported arraycodec tensor dtype: code=" +
-                           std::to_string(static_cast<int>(dtype.code)) +
-                           ", bits=" + std::to_string(bits));
-}
-
-std::string dtype_string(TensorDType dtype) {
-    const auto size = element_size(dtype);
-    const char kind = dtype.code == TensorDTypeCode::Bool   ? 'b'
-                      : dtype.code == TensorDTypeCode::Int  ? 'i'
-                      : dtype.code == TensorDTypeCode::UInt ? 'u'
-                                                            : 'f';
-    const char byte_order = size == 1                                    ? '|'
-                            : std::endian::native == std::endian::little ? '<'
-                                                                         : '>';
-    return std::string(1, byte_order) + kind + std::to_string(size);
-}
-
-struct ParsedDType {
-    TensorDType dtype;
-    bool swap_bytes;
-};
-
-ParsedDType parse_dtype(std::string_view text) {
-    if (text.size() < 3)
-        throw std::invalid_argument("invalid arraycodec numpy dtype: " + std::string(text));
-    std::size_t size = 0;
-    const auto number = text.substr(2);
-    const auto [end, error] = std::from_chars(number.data(), number.data() + number.size(), size);
-    if (error != std::errc{} || end != number.data() + number.size() || !size)
-        throw std::invalid_argument("invalid arraycodec numpy dtype width: " + std::string(text));
-    if (size > 8)
-        throw UnsupportedError("unsupported arraycodec numpy dtype width: " + std::string(text));
-
-    TensorDType dtype{};
-    switch (text[1]) {
-    case 'b':
-        dtype = TensorDType{.code = TensorDTypeCode::Bool, .bits = 8, .lanes = 1};
-        break;
-    case 'i':
-        dtype = TensorDType{
-            .code = TensorDTypeCode::Int, .bits = static_cast<std::uint8_t>(size * 8), .lanes = 1};
-        break;
-    case 'u':
-        dtype = TensorDType{
-            .code = TensorDTypeCode::UInt, .bits = static_cast<std::uint8_t>(size * 8), .lanes = 1};
-        break;
-    case 'f':
-        dtype = TensorDType{.code = TensorDTypeCode::Float,
-                            .bits = static_cast<std::uint8_t>(size * 8),
-                            .lanes = 1};
-        break;
-    default:
-        throw UnsupportedError("unsupported arraycodec numpy dtype: " + std::string(text));
-    }
-    if (size > 8 || element_size(dtype) != size || (text[1] == 'b' && size != 1))
-        throw UnsupportedError("unsupported arraycodec numpy dtype width: " + std::string(text));
-    const auto order = text[0];
-    if ((size == 1 && order != '|') || (size != 1 && order != '<' && order != '>' && order != '='))
-        throw std::invalid_argument("invalid arraycodec numpy byte order: " + std::string(text));
-    const bool swap = size > 1 && order != '=' &&
-                      ((order == '<') != (std::endian::native == std::endian::little));
-    return ParsedDType{.dtype = dtype, .swap_bytes = swap};
-}
-
 struct ArrayRecord {
     std::string dtype;
     std::vector<std::int64_t> shape;
@@ -130,7 +43,7 @@ std::vector<std::uint8_t> serialize(const Tensor& tensor) {
     const auto packed = tensor.to_buffer();
     const auto bytes = packed.bytes();
     const ArrayRecord record{
-        .dtype = dtype_string(tensor.dtype()),
+        .dtype = tensor.dtype().to_string(),
         .shape = {shape.begin(), shape.end()},
         .data = {bytes.begin(), bytes.end()},
     };
@@ -166,7 +79,7 @@ std::shared_ptr<const Tensor> deserialize(const std::vector<std::uint8_t>& paylo
     } catch (const msgpack::type_error& error) {
         throw std::invalid_argument(std::string("invalid arraycodec record: ") + error.what());
     }
-    const auto parsed = parse_dtype(record.dtype);
+    auto dtype = TensorDType::parse(record.dtype);
     std::size_t count = 1;
     for (const auto dimension : record.shape) {
         if (dimension < 0)
@@ -178,8 +91,8 @@ std::shared_ptr<const Tensor> deserialize(const std::vector<std::uint8_t>& paylo
                                       std::to_string(dimension));
         count *= static_cast<std::size_t>(n);
     }
-    const auto item = element_size(parsed.dtype);
-    if (count > std::numeric_limits<std::size_t>::max() / item)
+    const auto item = dtype.byte_size();
+    if (item && count > std::numeric_limits<std::size_t>::max() / item)
         throw std::overflow_error("arraycodec data length overflow: elements=" +
                                   std::to_string(count) + ", item_size=" + std::to_string(item));
     if (record.data.size() != count * item)
@@ -187,10 +100,17 @@ std::shared_ptr<const Tensor> deserialize(const std::vector<std::uint8_t>& paylo
             "arraycodec data length does not match dtype and shape: got " +
             std::to_string(record.data.size()) + ", expected " + std::to_string(count * item) +
             " (dtype=" + record.dtype + ")");
-    if (parsed.swap_bytes)
-        for (std::size_t offset = 0; offset < record.data.size(); offset += item)
-            std::reverse(record.data.begin() + offset, record.data.begin() + offset + item);
-    return Tensor::from_buffer(Buffer::from_vector(std::move(record.data)), parsed.dtype,
+    if (!dtype.descriptor.empty() &&
+        (dtype.code == TensorDTypeCode::Int || dtype.code == TensorDTypeCode::UInt ||
+         dtype.code == TensorDTypeCode::Float || dtype.code == TensorDTypeCode::Complex)) {
+        const std::size_t swap_unit =
+            dtype.code == TensorDTypeCode::Complex ? item / 2 : item;
+        for (std::size_t pos = 0; pos < record.data.size(); pos += swap_unit)
+            std::reverse(record.data.begin() + pos, record.data.begin() + pos + swap_unit);
+        dtype.descriptor.clear();
+        dtype.itemsize = 0;
+    }
+    return Tensor::from_buffer(Buffer::from_vector(std::move(record.data)), std::move(dtype),
                                std::move(record.shape));
 }
 

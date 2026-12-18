@@ -38,7 +38,7 @@ struct ExternalTensor final : Tensor {
         return source->shape();
     }
 
-    TensorDType dtype() const noexcept override {
+    const TensorDType& dtype() const noexcept override {
         return source->dtype();
     }
 
@@ -347,4 +347,46 @@ void test_main(int, char**) {
     auto empty_tensor = Tensor::from_buffer(Buffer::from_vector({}), u8, {0, 2});
     TensorSpec{.shape = std::vector<std::size_t>{0, 2}}.validate(*empty_tensor);
     rejects([&] { TensorSpec{.dtype = DataType::Float32}.validate(*native_tensor); });
+
+    // Non-DLPack fixed-width BufferTensor dtypes (Unicode, Bytes, Datetime, Timedelta).
+    const auto unicode_dtype = TensorDType::parse("<U3");
+    assert(unicode_dtype.code == TensorDTypeCode::Unicode);
+    assert(unicode_dtype.byte_size() == 12);
+    assert(!unicode_dtype.is_dlpack_compatible());
+    assert(unicode_dtype.to_string() == "<U3");
+    auto unicode_tensor = Tensor::from_buffer(
+        Buffer::from_vector(Bytes{'a', 0, 0, 0, 'b', 0, 0, 0, 'c', 0, 0, 0,
+                                  'x', 0, 0, 0, 'y', 0, 0, 0, 'z', 0, 0, 0}),
+        unicode_dtype, {2});
+    assert(unicode_tensor->to_buffer().size() == 24);
+    assert(unicode_tensor->copy()->to_buffer() == unicode_tensor->to_buffer());
+    rejects([&] { (void)unicode_tensor->to_dlpack(); });
+    TensorSpec{.shape = std::vector<std::size_t>{2}, .dtype = DataType::String}.validate(
+        *unicode_tensor);
+    rejects([&] { TensorSpec{.dtype = DataType::Bytes}.validate(*unicode_tensor); });
+
+    const auto bytes_dtype = TensorDType::parse("|S3");
+    assert(bytes_dtype.code == TensorDTypeCode::Bytes);
+    assert(bytes_dtype.byte_size() == 3);
+    assert(!bytes_dtype.is_dlpack_compatible());
+    auto bytes_tensor =
+        Tensor::from_buffer(Buffer::from_vector(Bytes{'a', 'b', 'c', 'd', 'e', 'f'}),
+                            bytes_dtype, {2});
+    assert(bytes_tensor->to_buffer().size() == 6);
+    rejects([&] { (void)bytes_tensor->to_dlpack(); });
+    TensorSpec{.shape = std::vector<std::size_t>{2}, .dtype = DataType::Bytes}.validate(
+        *bytes_tensor);
+    rejects([&] { TensorSpec{.dtype = DataType::String}.validate(*bytes_tensor); });
+
+    const auto zero_bytes = TensorDType::parse("|S0");
+    assert(zero_bytes.byte_size() == 0);
+    auto zero_bytes_tensor = Tensor::from_buffer(Buffer::from_vector({}), zero_bytes, {3});
+    assert(zero_bytes_tensor->to_buffer().size() == 0);
+
+    const auto dt_dtype = TensorDType::parse("<M8[ns]");
+    assert(dt_dtype.code == TensorDTypeCode::Datetime);
+    assert(dt_dtype.byte_size() == 8);
+    assert(dt_dtype.to_string() == "<M8[ns]");
+    rejects([] { (void)TensorDType::parse("|O"); });
+    rejects([] { (void)TensorDType::parse("|V8"); });
 }
