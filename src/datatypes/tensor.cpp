@@ -7,6 +7,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace mpds {
@@ -66,7 +67,8 @@ TensorDType from_dl_dtype(DLDataType dtype) {
         code = TensorDTypeCode::Bool;
         break;
     default:
-        throw UnsupportedError("unsupported DLPack tensor dtype code");
+        throw UnsupportedError("unsupported DLPack tensor dtype code: " +
+                               std::to_string(dtype.code));
     }
     return {code, dtype.bits, dtype.lanes};
 }
@@ -78,7 +80,10 @@ DLDeviceType to_dl_device_type(DeviceType type) {
     case DeviceType::WebGPU: return kDLWebGPU;
     case DeviceType::Auto: break;
     }
-    throw std::invalid_argument("tensor storage requires a concrete device");
+    throw std::invalid_argument("tensor storage requires a concrete device: " +
+                                (type == DeviceType::Auto
+                                     ? std::string("auto")
+                                     : std::to_string(static_cast<int>(type))));
 }
 
 TensorDType tensor_dtype(DataType dtype) {
@@ -123,24 +128,31 @@ struct TensorLayout {
 
 TensorLayout tensor_layout(const DLTensor& tensor) {
     if (tensor.ndim < 0 || (tensor.ndim && !tensor.shape))
-        throw std::invalid_argument("invalid DLPack dimensions");
+        throw std::invalid_argument("invalid DLPack dimensions: ndim=" +
+                                    std::to_string(tensor.ndim));
     const auto bits = static_cast<unsigned>(tensor.dtype.bits) * tensor.dtype.lanes;
     if (!bits || bits % 8)
-        throw std::invalid_argument("DLPack dtype must be byte-aligned");
+        throw std::invalid_argument("DLPack dtype must be byte-aligned: bits=" +
+                                    std::to_string(tensor.dtype.bits) +
+                                    ", lanes=" + std::to_string(tensor.dtype.lanes));
 
     TensorLayout result;
     result.item_size = bits / 8;
     result.elements = 1;
     for (int i = 0; i < tensor.ndim; ++i) {
         if (tensor.shape[i] < 0)
-            throw std::invalid_argument("negative DLPack dimension");
+            throw std::invalid_argument("negative DLPack dimension: shape[" + std::to_string(i) +
+                                        "]=" + std::to_string(tensor.shape[i]));
         const auto dimension = static_cast<std::size_t>(tensor.shape[i]);
         if (dimension && result.elements > SIZE_MAX / dimension)
-            throw std::overflow_error("DLPack tensor element count overflow");
+            throw std::overflow_error("DLPack tensor element count overflow at axis " +
+                                      std::to_string(i) + ": dim=" + std::to_string(dimension));
         result.elements *= dimension;
     }
     if (result.elements > SIZE_MAX / result.item_size)
-        throw std::overflow_error("DLPack tensor byte count overflow");
+        throw std::overflow_error("DLPack tensor byte count overflow: elements=" +
+                                  std::to_string(result.elements) +
+                                  ", item_size=" + std::to_string(result.item_size));
     result.bytes = result.elements * result.item_size;
     if (!result.elements)
         return result;
@@ -153,19 +165,20 @@ TensorLayout tensor_layout(const DLTensor& tensor) {
         const auto steps = static_cast<__int128>(tensor.shape[axis] - 1) * stride;
         if (steps > static_cast<__int128>(SIZE_MAX / result.item_size) ||
             steps < -static_cast<__int128>(SIZE_MAX / result.item_size))
-            throw std::overflow_error("tensor span overflow");
+            throw std::overflow_error("tensor span overflow at axis " + std::to_string(axis));
         const auto delta = steps * result.item_size;
         result.min_offset += std::min<__int128>(0, delta);
         result.max_offset += std::max<__int128>(0, delta);
         if (result.max_offset - result.min_offset > SIZE_MAX)
-            throw std::overflow_error("tensor span overflow");
+            throw std::overflow_error("tensor span overflow at axis " + std::to_string(axis));
         expected_stride *= tensor.shape[axis];
         if (expected_stride > std::numeric_limits<std::int64_t>::max())
-            throw std::overflow_error("DLPack contiguous stride overflow");
+            throw std::overflow_error("DLPack contiguous stride overflow at axis " +
+                                      std::to_string(axis));
     }
     const auto span = result.max_offset - result.min_offset + result.item_size;
     if (span > SIZE_MAX)
-        throw std::overflow_error("tensor span overflow");
+        throw std::overflow_error("tensor span overflow: ndim=" + std::to_string(tensor.ndim));
     result.span = static_cast<std::size_t>(span);
     return result;
 }
@@ -173,7 +186,8 @@ TensorLayout tensor_layout(const DLTensor& tensor) {
 std::size_t checked_offset(std::uint64_t byte_offset, __int128 relative) {
     const auto absolute = static_cast<__int128>(byte_offset) + relative;
     if (absolute < 0 || absolute > std::numeric_limits<std::size_t>::max())
-        throw std::out_of_range("tensor view exceeds its allocation");
+        throw std::out_of_range("tensor view exceeds its allocation: byte_offset=" +
+                                std::to_string(byte_offset));
     return static_cast<std::size_t>(absolute);
 }
 
@@ -182,9 +196,12 @@ void validate(const DLTensor& tensor) {
     const auto layout = tensor_layout(tensor);
     if (tensor.device.device_type == 0 || tensor.device.device_id < 0 ||
         (tensor.device.device_type == kDLCPU && tensor.device.device_id))
-        throw std::invalid_argument("invalid DLPack device index");
+        throw std::invalid_argument(
+            "invalid DLPack device index: device_type=" + std::to_string(tensor.device.device_type) +
+            ", device_id=" + std::to_string(tensor.device.device_id));
     if (layout.elements && !tensor.data)
-        throw std::invalid_argument("nonempty DLPack tensor requires memory");
+        throw std::invalid_argument("nonempty DLPack tensor requires memory: elements=" +
+                                    std::to_string(layout.elements));
     if (layout.elements) {
         const auto low = static_cast<__int128>(tensor.byte_offset) + layout.min_offset;
         const auto high = static_cast<__int128>(tensor.byte_offset) + layout.max_offset +
@@ -192,7 +209,8 @@ void validate(const DLTensor& tensor) {
         const auto address = static_cast<__int128>(reinterpret_cast<std::uintptr_t>(tensor.data));
         if (address + low < 0 || address + high >
                 std::numeric_limits<std::uintptr_t>::max())
-            throw std::out_of_range("DLPack tensor address range overflows");
+            throw std::out_of_range("DLPack tensor address range overflows: byte_offset=" +
+                                    std::to_string(tensor.byte_offset));
     }
 }
 
@@ -209,13 +227,13 @@ template <typename Handle> std::shared_ptr<Handle> adopt(Handle* ptr) {
 TensorSpec TensorSpec::parse(const nlohmann::ordered_json& value) {
     if (!value.is_object() || !value.contains("type") || !value.at("type").is_string() ||
         parse_data_type(value.at("type").get<std::string>()) != DataType::Tensor)
-        throw std::invalid_argument("invalid MPDS tensor specification");
+        throw std::invalid_argument("invalid MPDS tensor specification: " + value.dump());
     TensorSpec spec;
     if (value.contains("shape"))
         spec.shape = parse_shape(value.at("shape"));
     if (value.contains("dtype")) {
         if (!value.at("dtype").is_string())
-            throw std::invalid_argument("invalid MPDS tensor dtype");
+            throw std::invalid_argument("invalid MPDS tensor dtype: " + value.at("dtype").dump());
         spec.dtype = parse_data_type(value.at("dtype").get<std::string>());
     }
     spec.validate();
@@ -236,7 +254,8 @@ nlohmann::ordered_json TensorSpec::serialize() const {
 void TensorSpec::validate() const {
     if (dtype &&
         (*dtype == DataType::Object || *dtype == DataType::Tensor || *dtype == DataType::Image))
-        throw std::invalid_argument("invalid MPDS tensor specification");
+        throw std::invalid_argument("invalid MPDS tensor specification: unsupported dtype " +
+                                    std::string(data_type_name(*dtype)));
     if (dtype)
         (void)data_type_name(*dtype);
 }
@@ -246,15 +265,24 @@ void TensorSpec::validate(const Tensor& tensor) const {
     const auto actual_shape = tensor.shape();
     if (shape) {
         if (actual_shape.size() != shape->size())
-            throw std::invalid_argument("tensor rank does not match TensorSpec");
+            throw std::invalid_argument("tensor rank does not match TensorSpec: got " +
+                                        std::to_string(actual_shape.size()) + ", expected " +
+                                        std::to_string(shape->size()));
         for (std::size_t i = 0; i < shape->size(); ++i)
             if (actual_shape[i] != static_cast<std::int64_t>((*shape)[i]))
-                throw std::invalid_argument("tensor shape does not match TensorSpec");
+                throw std::invalid_argument(
+                    "tensor shape does not match TensorSpec: axis " + std::to_string(i) + " got " +
+                    std::to_string(actual_shape[i]) + ", expected " + std::to_string((*shape)[i]));
     }
     if (!dtype)
         return;
-    if (tensor.dtype() != tensor_dtype(*dtype))
-        throw std::invalid_argument("tensor dtype does not match TensorSpec");
+    const auto actual_dtype = tensor.dtype();
+    if (actual_dtype != tensor_dtype(*dtype))
+        throw std::invalid_argument("tensor dtype does not match TensorSpec: expected " +
+                                    std::string(data_type_name(*dtype)) + ", got code=" +
+                                    std::to_string(static_cast<int>(actual_dtype.code)) +
+                                    ", bits=" + std::to_string(actual_dtype.bits) +
+                                    ", lanes=" + std::to_string(actual_dtype.lanes));
 }
 
 namespace {
@@ -307,10 +335,13 @@ DLPackTensor::DLPackTensor(Buffer buffer, TensorDType dtype, std::vector<std::in
     owned->buffer = std::move(buffer);
     const auto device_type = to_dl_device_type(owned->buffer.device().type);
     if (offset > owned->buffer.size())
-        throw std::out_of_range("tensor byte offset exceeds allocation");
+        throw std::out_of_range("tensor byte offset exceeds allocation: offset=" +
+                                std::to_string(offset) +
+                                ", size=" + std::to_string(owned->buffer.size()));
     owned->shape = std::move(shape);
     if (owned->shape.size() > INT32_MAX)
-        throw std::overflow_error("DLPack tensor rank overflow");
+        throw std::overflow_error("DLPack tensor rank overflow: " +
+                                  std::to_string(owned->shape.size()));
 
     if (!strides) {
         strides.emplace(owned->shape.size());
@@ -319,13 +350,17 @@ DLPackTensor::DLPackTensor(Buffer buffer, TensorDType dtype, std::vector<std::in
             (*strides)[i] = stride;
             if (owned->shape[i] < 0 ||
                 (owned->shape[i] && stride > INT64_MAX / owned->shape[i]))
-                throw std::overflow_error("DLPack tensor stride overflow");
+                throw std::overflow_error("DLPack tensor stride overflow at axis " +
+                                          std::to_string(i) +
+                                          ": dim=" + std::to_string(owned->shape[i]));
             stride *= owned->shape[i];
         }
     }
     owned->strides = std::move(*strides);
     if (owned->strides.size() != owned->shape.size())
-        throw std::invalid_argument("DLPack shape/stride rank mismatch");
+        throw std::invalid_argument("DLPack shape/stride rank mismatch: shape=" +
+                                    std::to_string(owned->shape.size()) +
+                                    ", strides=" + std::to_string(owned->strides.size()));
     auto& handle = owned->handle;
     handle.version = {DLPACK_MAJOR_VERSION, DLPACK_MINOR_VERSION};
     handle.manager_ctx = owned.get();
@@ -346,7 +381,9 @@ DLPackTensor::DLPackTensor(Buffer buffer, TensorDType dtype, std::vector<std::in
         const auto low = checked_offset(offset, layout.min_offset);
         const auto high = checked_offset(offset, layout.max_offset + layout.item_size);
         if (high > owned->buffer.size() || low > high)
-            throw std::out_of_range("DLPack view exceeds its allocation");
+            throw std::out_of_range("DLPack view exceeds its allocation: range=[" +
+                                    std::to_string(low) + ", " + std::to_string(high) +
+                                    "), size=" + std::to_string(owned->buffer.size()));
     }
     managed_ = adopt(&owned.release()->handle);
 }
@@ -363,7 +400,9 @@ std::shared_ptr<const Tensor> Tensor::from_dlpack(DLManagedTensorVersioned* hand
         throw std::invalid_argument("null DLPack managed tensor");
     auto owner = adopt(handle);
     if (handle->version.major != DLPACK_MAJOR_VERSION)
-        throw std::invalid_argument("incompatible DLPack major version");
+        throw std::invalid_argument("incompatible DLPack major version: got " +
+                                    std::to_string(handle->version.major) + ", expected " +
+                                    std::to_string(DLPACK_MAJOR_VERSION));
     return std::make_shared<DLPackTensor>(std::move(owner));
 }
 
@@ -434,10 +473,16 @@ std::shared_ptr<const Tensor> Tensor::copy(std::optional<DeviceSpec> requested,
     if (requested) {
         if (requested->type == DeviceType::Auto || requested->id < 0 ||
             (requested->type == DeviceType::CPU && requested->id != 0))
-            throw std::invalid_argument("invalid tensor copy target device");
+            throw std::invalid_argument(
+                "invalid tensor copy target device: type=" +
+                std::to_string(static_cast<int>(requested->type)) +
+                ", id=" + std::to_string(requested->id));
         if (to_dl_device_type(requested->type) != source.device.device_type ||
             requested->id != source.device.device_id)
-            throw UnsupportedError("tensor device transfer is not supported");
+            throw UnsupportedError(
+                "tensor device transfer is not supported: target=" + requested->serialize() +
+                ", source device_type=" + std::to_string(source.device.device_type) +
+                ", device_id=" + std::to_string(source.device.device_id));
     }
     return std::make_shared<DLPackTensor>(std::move(source_owner));
 }
@@ -447,7 +492,10 @@ Buffer Tensor::to_buffer() const {
     const auto& tensor = owner->dl_tensor;
     validate(tensor);
     if (tensor.device.device_type != kDLCPU)
-        throw UnsupportedError("to_buffer requires CPU tensor storage");
+        throw UnsupportedError(
+            "to_buffer requires CPU tensor storage: device_type=" +
+            std::to_string(tensor.device.device_type) +
+            ", device_id=" + std::to_string(tensor.device.device_id));
     const auto layout = tensor_layout(tensor);
     if (!layout.elements)
         return Buffer::from_vector({});

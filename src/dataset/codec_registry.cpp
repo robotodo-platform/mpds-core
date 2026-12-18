@@ -65,9 +65,10 @@ void insert_registration(std::map<std::string, Registration>& entries, std::stri
     if (!registration.factory || registration.codecs.empty() ||
         std::any_of(registration.codecs.begin(), registration.codecs.end(),
                     [](const auto& codec) { return codec.empty(); }))
-        throw std::invalid_argument("codec registration requires codecs and a factory");
+        throw std::invalid_argument("codec registration requires codecs and a factory: " + name);
+    const auto key = name;
     if (!entries.emplace(std::move(name), std::move(registration)).second)
-        throw std::invalid_argument("codec implementation is already registered");
+        throw std::invalid_argument("codec implementation is already registered: " + key);
 }
 
 } // namespace
@@ -149,12 +150,14 @@ codecs::Decoder DatasetCodecRegistry::make_decoder(const codecs::CodecConfig& co
                                         : find_registration(this->decoders_, *options.decoder);
     }
     if (!registration || !matches_codec(registration->first.codecs, codec, video))
-        throw UnsupportedError("no compatible decoder for codec: " + codec);
+        throw UnsupportedError("no compatible decoder for codec: " + codec +
+                               (options.decoder ? " (decoder=" + *options.decoder + ")" : ""));
     auto decoder = registration->first.factory(registration->second, options);
     if (std::visit([](const auto& ptr) { return !ptr; }, decoder))
         throw std::invalid_argument("decoder factory returned null for codec: " + codec);
     if (decoder.index() != config.index())
-        throw UnsupportedError("decoder kind does not match codec: " + codec);
+        throw UnsupportedError("decoder kind does not match codec: " + codec +
+                               (options.decoder ? " (decoder=" + *options.decoder + ")" : ""));
     return decoder;
 }
 
@@ -180,9 +183,11 @@ codecs::Encoder DatasetCodecRegistry::make_encoder(const DataSpec& type,
                                                    ColumnCreateOptions options) const {
     if (!options.encoder) {
         std::shared_lock lock(this->mutex_);
-        const auto found = this->default_encoders_.find(spec_type(type));
+        const auto dtype = spec_type(type);
+        const auto found = this->default_encoders_.find(dtype);
         if (found == this->default_encoders_.end())
-            throw UnsupportedError("no default encoder for Dataset datatype");
+            throw UnsupportedError("no default encoder for Dataset datatype: " +
+                                   std::string(data_type_name(dtype)));
         options.encoder = found->second;
     }
     return this->make_encoder(options);
@@ -192,9 +197,11 @@ codecs::Decoder DatasetCodecRegistry::make_decoder(const DataSpec& type,
                                                    ColumnOpenOptions options) const {
     if (!options.decoder) {
         std::shared_lock lock(this->mutex_);
-        const auto found = this->default_decoders_.find(spec_type(type));
+        const auto dtype = spec_type(type);
+        const auto found = this->default_decoders_.find(dtype);
         if (found == this->default_decoders_.end())
-            throw UnsupportedError("no default decoder for Dataset datatype");
+            throw UnsupportedError("no default decoder for Dataset datatype: " +
+                                   std::string(data_type_name(dtype)));
         options.decoder = found->second;
     }
     return this->make_decoder(options);

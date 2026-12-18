@@ -32,12 +32,13 @@ std::string_view data_type_name(DataType type) {
     for (const auto& [item, name] : type_names)
         if (type == item)
             return name;
-    throw std::invalid_argument("unknown MPDS datatype");
+    throw std::invalid_argument("unknown MPDS datatype: " +
+                                std::to_string(static_cast<int>(type)));
 }
 
 ScalarSpec ScalarSpec::parse(const nlohmann::ordered_json& value) {
     if (!value.is_object() || !value.contains("type") || !value.at("type").is_string())
-        throw std::invalid_argument("invalid MPDS scalar specification");
+        throw std::invalid_argument("invalid MPDS scalar specification: " + value.dump());
     ScalarSpec spec{parse_data_type(value.at("type").get<std::string>())};
     spec.validate();
     return spec;
@@ -51,9 +52,10 @@ nlohmann::ordered_json ScalarSpec::serialize() const {
 }
 
 void ScalarSpec::validate() const {
-    (void)data_type_name(type);
+    const auto name = data_type_name(type);
     if (type == DataType::Tensor || type == DataType::Image)
-        throw std::invalid_argument("scalar specification requires a scalar datatype");
+        throw std::invalid_argument("scalar specification requires a scalar datatype: " +
+                                    std::string(name));
 }
 
 } // namespace mpds

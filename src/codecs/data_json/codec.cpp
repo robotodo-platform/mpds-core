@@ -3,6 +3,7 @@
 #include "mpds/dataset.hpp"
 #include "mpds/dataset/codec_registry.hpp"
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -74,7 +75,10 @@ void JsonDecoder::decode(EncodedDataSample sample) {
         throw std::invalid_argument("empty JSON sample");
     if (sample.config) {
         if (sample.config->codec_uri != JsonCodecUri || !sample.config->codec_privdata.empty())
-            throw std::invalid_argument("unsupported JSON decoder configuration");
+            throw std::invalid_argument("unsupported JSON decoder configuration: uri=" +
+                                        sample.config->codec_uri + ", privdata=" +
+                                        std::to_string(sample.config->codec_privdata.size()) +
+                                        " bytes");
         this->state_ = CodecState::Configured;
     }
     if (!sample.packet)

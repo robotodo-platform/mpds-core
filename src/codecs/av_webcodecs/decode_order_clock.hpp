@@ -5,6 +5,7 @@
 #include <deque>
 #include <optional>
 #include <stdexcept>
+#include <string>
 
 namespace mpds::codecs::detail {
 
@@ -23,7 +24,11 @@ class DecodeOrderTimestampAssigner {
   public:
     void submit(utils::Fraction presentation) {
         if (last_input_ && presentation <= *last_input_)
-            throw std::invalid_argument("encoder input PTS must be strictly increasing");
+            throw std::invalid_argument("encoder input PTS must be strictly increasing: " +
+                                        std::to_string(presentation.numerator()) + "/" +
+                                        std::to_string(presentation.denominator()) + " <= " +
+                                        std::to_string(last_input_->numerator()) + "/" +
+                                        std::to_string(last_input_->denominator()));
         pending_.push_back(presentation);
         last_input_ = presentation;
     }
@@ -38,7 +43,9 @@ class DecodeOrderTimestampAssigner {
 
     void finish() const {
         if (!pending_.empty())
-            throw std::runtime_error("encoder failed to emit every submitted video frame");
+            throw std::runtime_error(
+                "encoder failed to emit every submitted video frame: missing=" +
+                std::to_string(pending_.size()));
     }
 
     void reset() {

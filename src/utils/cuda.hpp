@@ -3,13 +3,16 @@
 
 #include <cuda.h>
 #include <stdexcept>
+#include <string>
 
 namespace mpds::utils {
 inline void check_cuda(CUresult result) {
     if (result != CUDA_SUCCESS) {
         const char* detail = nullptr;
         cuGetErrorString(result, &detail);
-        throw std::runtime_error(detail ? detail : "CUDA operation failed");
+        throw std::runtime_error(
+            detail ? detail
+                   : "CUDA operation failed: CUresult " + std::to_string(static_cast<int>(result)));
     }
 }
 
@@ -19,7 +22,10 @@ inline CUcontext validate_cuda_pointer(CUdeviceptr address, int expected_device)
     check_cuda(cuPointerGetAttribute(&context, CU_POINTER_ATTRIBUTE_CONTEXT, address));
     check_cuda(cuPointerGetAttribute(&device, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, address));
     if (!context || device != expected_device)
-        throw std::invalid_argument("CUDA tensor pointer does not belong to its declared device");
+        throw std::invalid_argument(
+            "CUDA tensor pointer does not belong to its declared device: expected cuda:" +
+            std::to_string(expected_device) + ", got " +
+            (!context ? "null context" : "cuda:" + std::to_string(device)));
     return context;
 }
 

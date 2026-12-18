@@ -4,6 +4,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string>
 
 namespace mpds::utils {
 
@@ -21,7 +22,8 @@ std::size_t MemoryFile::read_at(std::uint64_t offset, std::span<std::uint8_t> ou
 
 void MemoryFile::write_at(std::uint64_t offset, std::span<const std::uint8_t> in) {
     if (offset > SIZE_MAX - in.size())
-        throw std::overflow_error("file offset overflow");
+        throw std::overflow_error("file offset overflow: offset=" + std::to_string(offset) +
+                                  ", size=" + std::to_string(in.size()));
     if (offset + in.size() > bytes_.size())
         bytes_.resize(static_cast<std::size_t>(offset) + in.size());
     std::memcpy(bytes_.data() + offset, in.data(), in.size());
@@ -29,7 +31,7 @@ void MemoryFile::write_at(std::uint64_t offset, std::span<const std::uint8_t> in
 
 void MemoryFile::truncate(std::uint64_t size) {
     if (size > SIZE_MAX)
-        throw std::overflow_error("file size overflow");
+        throw std::overflow_error("file size overflow: " + std::to_string(size));
     bytes_.resize(static_cast<std::size_t>(size));
 }
 
@@ -55,7 +57,7 @@ std::uint64_t DiskFile::size() const {
     if (writable_) {
         stream_.flush();
         if (!stream_)
-            throw std::runtime_error("cannot flush MPDS file");
+            throw std::runtime_error("cannot flush MPDS file: " + path_.string());
     }
 
     return std::filesystem::file_size(path_);
@@ -65,24 +67,29 @@ std::size_t DiskFile::read_at(std::uint64_t offset, std::span<std::uint8_t> out)
     std::lock_guard lock(mutex_);
     if (offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()) ||
         out.size() > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()))
-        throw std::out_of_range("MPDS file offset exceeds stream limits");
+        throw std::out_of_range("MPDS file offset exceeds stream limits: " + path_.string() +
+                                " (offset=" + std::to_string(offset) +
+                                ", size=" + std::to_string(out.size()) + ")");
     if (out.empty())
         return 0;
 
     if (writable_) {
         stream_.flush();
         if (!stream_)
-            throw std::runtime_error("cannot flush MPDS file");
+            throw std::runtime_error("cannot flush MPDS file: " + path_.string());
     }
 
     stream_.clear();
     stream_.seekg(static_cast<std::streamoff>(offset));
     if (!stream_)
-        throw std::runtime_error("cannot seek MPDS file");
+        throw std::runtime_error("cannot seek MPDS file: " + path_.string() +
+                                 " (offset=" + std::to_string(offset) + ")");
 
     stream_.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(out.size()));
     if (stream_.bad())
-        throw std::runtime_error("cannot read MPDS file");
+        throw std::runtime_error("cannot read MPDS file: " + path_.string() +
+                                 " (offset=" + std::to_string(offset) +
+                                 ", size=" + std::to_string(out.size()) + ")");
 
     return static_cast<std::size_t>(stream_.gcount());
 }
@@ -90,11 +97,13 @@ std::size_t DiskFile::read_at(std::uint64_t offset, std::span<std::uint8_t> out)
 void DiskFile::write_at(std::uint64_t offset, std::span<const std::uint8_t> in) {
     std::lock_guard lock(mutex_);
     if (!writable_)
-        throw std::logic_error("MPDS file is read-only");
+        throw std::logic_error("MPDS file is read-only: " + path_.string());
     if (offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()) ||
         in.size() > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()) ||
         in.size() > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()) - offset)
-        throw std::out_of_range("MPDS file write exceeds stream limits");
+        throw std::out_of_range("MPDS file write exceeds stream limits: " + path_.string() +
+                                " (offset=" + std::to_string(offset) +
+                                ", size=" + std::to_string(in.size()) + ")");
     if (in.empty())
         return;
 
@@ -103,19 +112,22 @@ void DiskFile::write_at(std::uint64_t offset, std::span<const std::uint8_t> in) 
     stream_.write(reinterpret_cast<const char*>(in.data()),
                   static_cast<std::streamsize>(in.size()));
     if (!stream_)
-        throw std::runtime_error("cannot write MPDS file");
+        throw std::runtime_error("cannot write MPDS file: " + path_.string() +
+                                 " (offset=" + std::to_string(offset) +
+                                 ", size=" + std::to_string(in.size()) + ")");
 }
 
 void DiskFile::truncate(std::uint64_t size) {
     std::lock_guard lock(mutex_);
     if (!writable_)
-        throw std::logic_error("MPDS file is read-only");
+        throw std::logic_error("MPDS file is read-only: " + path_.string());
     if (size > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
-        throw std::out_of_range("MPDS file size exceeds stream limits");
+        throw std::out_of_range("MPDS file size exceeds stream limits: " + path_.string() +
+                                " (size=" + std::to_string(size) + ")");
 
     stream_.flush();
     if (!stream_)
-        throw std::runtime_error("cannot flush MPDS file");
+        throw std::runtime_error("cannot flush MPDS file: " + path_.string());
 
     std::filesystem::resize_file(path_, size);
     stream_.clear();
@@ -128,7 +140,7 @@ void DiskFile::flush() {
 
     stream_.flush();
     if (!stream_)
-        throw std::runtime_error("cannot flush MPDS file");
+        throw std::runtime_error("cannot flush MPDS file: " + path_.string());
 }
 
 } // namespace mpds::utils

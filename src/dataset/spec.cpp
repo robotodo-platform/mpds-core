@@ -25,7 +25,8 @@ const Json& field(const Json& object, const char* key) {
 std::string string_field(const Json& object, const char* key) {
     const auto& value = field(object, key);
     if (!value.is_string())
-        throw std::invalid_argument(std::string("invalid MPDS field: ") + key);
+        throw std::invalid_argument(std::string("invalid MPDS field: ") + key +
+                                    " (expected string, got " + value.type_name() + ")");
     return value.get<std::string>();
 }
 
@@ -61,7 +62,8 @@ ImageSpec legacy_image_spec(const Json& feature) {
 DatasetSpec _parse_v1(const Object& fields) {
     const auto& features = field(fields, "features");
     if (!features.is_object())
-        throw std::invalid_argument("legacy MPDS features must be an object");
+        throw std::invalid_argument("legacy MPDS features must be an object: " +
+                                    std::string(features.type_name()));
     DatasetSpec result;
     std::unordered_set<std::size_t> assigned;
     for (const auto& entry : features.items()) {
@@ -71,12 +73,16 @@ DatasetSpec _parse_v1(const Object& fields) {
         const auto& index_value = field(feature, "index");
         if (!index_value.is_number_integer() ||
             (!index_value.is_number_unsigned() && index_value.get<std::int64_t>() < 0))
-            throw std::invalid_argument("legacy MPDS track index must be a nonnegative integer");
+            throw std::invalid_argument(
+                "legacy MPDS track index must be a nonnegative integer: feature=" + name +
+                ", index=" + index_value.dump());
         const auto index = index_value.get<std::uint64_t>();
         if (index > std::numeric_limits<std::size_t>::max())
-            throw std::invalid_argument("legacy MPDS track index is out of range");
+            throw std::invalid_argument("legacy MPDS track index is out of range: feature=" + name +
+                                        ", index=" + std::to_string(index));
         if (!assigned.insert(static_cast<std::size_t>(index)).second)
-            throw std::invalid_argument("multiple legacy MPDS features reference one track");
+            throw std::invalid_argument("multiple legacy MPDS features reference one track: feature=" +
+                                        name + ", track=" + std::to_string(index));
 
         DataSpec dtype = [&]() -> DataSpec {
             if (type.rfind("video/", 0) == 0)
@@ -128,7 +134,8 @@ DatasetSpec DatasetSpec::parse(const Object& document) {
         spec.coords = ScalarSpec::parse(field(document, "coords"));
         const auto& columns = field(document, "columns");
         if (!columns.is_object())
-            throw std::invalid_argument("MPDS columns must be an object");
+            throw std::invalid_argument("MPDS columns must be an object: " +
+                                        std::string(columns.type_name()));
         for (const auto& column : columns.items())
             spec.columns.emplace(column.key(), decode_dtype(column.value()));
         return spec;

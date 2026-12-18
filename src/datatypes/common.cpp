@@ -3,21 +3,26 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <string>
 
 namespace mpds {
 
 std::vector<std::size_t> parse_shape(const nlohmann::ordered_json& value) {
     if (!value.is_array())
-        throw std::invalid_argument("MPDS shape must be an array");
+        throw std::invalid_argument("MPDS shape must be an array: " +
+                                    std::string(value.type_name()));
     std::vector<std::size_t> shape;
     for (const auto& dimension : value) {
         if (!dimension.is_number_integer())
-            throw std::invalid_argument("MPDS shape dimensions must be integers");
+            throw std::invalid_argument("MPDS shape dimensions must be integers: " +
+                                        dimension.dump());
         if (!dimension.is_number_unsigned() && dimension.get<std::int64_t>() < 0)
-            throw std::invalid_argument("MPDS shape dimensions must be nonnegative");
+            throw std::invalid_argument("MPDS shape dimensions must be nonnegative: " +
+                                        std::to_string(dimension.get<std::int64_t>()));
         const auto number = dimension.get<std::uint64_t>();
         if (number > std::numeric_limits<std::size_t>::max())
-            throw std::invalid_argument("MPDS shape dimension exceeds size_t");
+            throw std::invalid_argument("MPDS shape dimension exceeds size_t: " +
+                                        std::to_string(number));
         shape.push_back(static_cast<std::size_t>(number));
     }
     return shape;

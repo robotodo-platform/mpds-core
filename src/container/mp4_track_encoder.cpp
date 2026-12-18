@@ -13,6 +13,7 @@
 #include <exception>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace mpds::container {
@@ -38,7 +39,9 @@ utils::Fraction rescale_codec_time(utils::Fraction value, std::int64_t timescale
     const auto ticks = truncated + (2 * (product - truncated * denominator) >= denominator);
     if (ticks > static_cast<__int128>(std::numeric_limits<std::int64_t>::max()) +
                     (numerator < 0))
-        throw std::overflow_error("encoded decode timestamp exceeds MP4 track clock");
+        throw std::overflow_error("encoded decode timestamp exceeds MP4 track clock: value=" +
+                                  std::to_string(numerator) + "/" + std::to_string(denominator) +
+                                  ", timescale=" + std::to_string(timescale));
     return utils::Fraction(static_cast<std::int64_t>(numerator < 0 ? -ticks : ticks), timescale);
 }
 
@@ -52,16 +55,20 @@ MP4TrackEncoder::MP4TrackEncoder(MP4Container& container, std::string title,
       time_rounding_(time_rounding),
       state_changed_(std::make_shared<utils::AsyncEvent>()) {
     std::visit(
-        [](const auto& encoder) {
+        [&title](const auto& encoder) {
             if (!encoder)
-                throw std::invalid_argument("track encoder requires an encoder");
+                throw std::invalid_argument("track encoder requires an encoder: track=" + title);
         },
         this->encoder_);
     const auto timescale = time_base_.denominator();
     if (time_base_.numerator() <= 0)
-        throw std::invalid_argument("MP4 track time base must be positive");
+        throw std::invalid_argument("MP4 track time base must be positive: " +
+                                    std::to_string(time_base_.numerator()) + "/" +
+                                    std::to_string(timescale));
     if (timescale > std::numeric_limits<std::uint32_t>::max())
-        throw std::overflow_error("MP4 track clock cannot represent the requested time base");
+        throw std::overflow_error("MP4 track clock cannot represent the requested time base: " +
+                                  std::to_string(time_base_.numerator()) + "/" +
+                                  std::to_string(timescale));
     const auto kind = std::holds_alternative<std::unique_ptr<VideoEncoder>>(encoder_)
                           ? TrackKind::Video
                           : TrackKind::Data;
@@ -92,7 +99,13 @@ MP4TrackEncoder::~MP4TrackEncoder() {
 void MP4TrackEncoder::begin_operation() {
     std::lock_guard lock(this->mutex_);
     if (this->closed_ || this->closing_ || this->flushing_ || this->failed_)
-        throw std::logic_error("track encoder is not accepting operations");
+        throw std::logic_error("track encoder is not accepting operations: track=" +
+                               std::to_string(this->track_index_) + " (" +
+                               (this->closed_     ? "closed"
+                                : this->closing_  ? "closing"
+                                : this->flushing_ ? "flushing"
+                                                  : "failed") +
+                               ")");
     ++this->active_operations_;
 }
 
@@ -110,18 +123,31 @@ void MP4TrackEncoder::finish_operation() {
 
 void MP4TrackEncoder::validate_timestamp_value_locked(utils::Fraction timestamp) const {
     if (this->closed_ || this->failed_)
-        throw std::logic_error("track encoder is not writable");
+        throw std::logic_error("track encoder is not writable: track=" +
+                               std::to_string(this->track_index_) +
+                               (this->closed_ ? " (closed)" : " (failed)"));
     if (this->last_written_ && timestamp <= *this->last_written_)
-        throw std::invalid_argument("MPDS column timestamps must be strictly increasing");
+        throw std::invalid_argument(
+            "MPDS column timestamps must be strictly increasing: track=" +
+            std::to_string(this->track_index_) + ", timestamp=" +
+            std::to_string(timestamp.numerator()) + "/" + std::to_string(timestamp.denominator()) +
+            ", last=" + std::to_string(this->last_written_->numerator()) + "/" +
+            std::to_string(this->last_written_->denominator()));
     if ((static_cast<__int128>(timestamp.numerator()) * this->time_base_.denominator()) %
         (static_cast<__int128>(timestamp.denominator()) * this->time_base_.numerator()))
-        throw std::invalid_argument("timestamp is not an integer multiple of column time_base");
+        throw std::invalid_argument(
+            "timestamp is not an integer multiple of column time_base: timestamp=" +
+            std::to_string(timestamp.numerator()) + "/" + std::to_string(timestamp.denominator()) +
+            ", time_base=" + std::to_string(this->time_base_.numerator()) + "/" +
+            std::to_string(this->time_base_.denominator()));
     this->container_.validate_timestamp(this->track_index_, timestamp);
 }
 
 void MP4TrackEncoder::validate_timestamp_locked(utils::Fraction timestamp) const {
     if (this->closing_ || this->flushing_)
-        throw std::logic_error("track encoder is not accepting timestamps");
+        throw std::logic_error("track encoder is not accepting timestamps: track=" +
+                               std::to_string(this->track_index_) +
+                               (this->closing_ ? " (closing)" : " (flushing)"));
     this->validate_timestamp_value_locked(timestamp);
 }
 
@@ -132,11 +158,14 @@ void MP4TrackEncoder::validate_timestamp(utils::Fraction timestamp) const {
 
 void MP4TrackEncoder::configure_locked(const Value& value) {
     if (this->closed_ || this->failed_)
-        throw std::logic_error("track encoder is not configurable");
+        throw std::logic_error("track encoder is not configurable: track=" +
+                               std::to_string(this->track_index_) +
+                               (this->closed_ ? " (closed)" : " (failed)"));
     if (auto* encoder = std::get_if<std::unique_ptr<VideoEncoder>>(&this->encoder_)) {
         const auto* image = std::get_if<std::shared_ptr<const Image>>(&value);
         if (!image || !*image)
-            throw std::invalid_argument("video track requires an image");
+            throw std::invalid_argument("video track requires an image: track=" +
+                                        std::to_string(this->track_index_));
         if ((*encoder)->state() == CodecState::Unconfigured)
             (*encoder)->configure(VideoConfig{
                 .width = (*image)->width(),
@@ -200,7 +229,9 @@ utils::Task<void> MP4TrackEncoder::write(std::optional<utils::Fraction> coord, V
         const auto denominator = static_cast<__int128>(timestamp.denominator()) *
                                  this->time_base_.numerator();
         if (numerator < 0)
-            throw std::invalid_argument("negative presentation time is not supported");
+            throw std::invalid_argument("negative presentation time is not supported: " +
+                                        std::to_string(timestamp.numerator()) + "/" +
+                                        std::to_string(timestamp.denominator()));
         auto ticks = numerator / denominator;
         const auto remainder = numerator % denominator;
         if (remainder > denominator - remainder ||
@@ -208,7 +239,9 @@ utils::Task<void> MP4TrackEncoder::write(std::optional<utils::Fraction> coord, V
             ++ticks;
         const auto media_ticks = ticks * this->time_base_.numerator();
         if (media_ticks > INT64_MAX)
-            throw std::overflow_error("rounded timestamp exceeds MP4 track clock");
+            throw std::overflow_error("rounded timestamp exceeds MP4 track clock: " +
+                                      std::to_string(timestamp.numerator()) + "/" +
+                                      std::to_string(timestamp.denominator()));
         timestamp = utils::Fraction(static_cast<std::int64_t>(media_ticks),
                                     this->time_base_.denominator());
     }
@@ -255,11 +288,14 @@ utils::Task<void> MP4TrackEncoder::flush() {
     {
         std::lock_guard lock(this->mutex_);
         if (this->closed_ || this->closing_)
-            throw std::logic_error("track encoder is closed");
+            throw std::logic_error("track encoder is closed: track=" +
+                                   std::to_string(this->track_index_));
         if (this->failed_)
-            throw std::logic_error("track encoder failed");
+            throw std::logic_error("track encoder failed: track=" +
+                                   std::to_string(this->track_index_));
         if (this->flushing_)
-            throw std::logic_error("video track flush already in progress");
+            throw std::logic_error("video track flush already in progress: track=" +
+                                   std::to_string(this->track_index_));
         this->flushing_ = true;
     }
 
@@ -285,7 +321,8 @@ utils::Task<void> MP4TrackEncoder::flush() {
         if (configured)
             this->write_outputs_locked();
         if (this->last_written_ && !this->container_.track_configured(this->track_index_))
-            throw std::runtime_error("encoder did not produce a decoder configuration");
+            throw std::runtime_error("encoder did not produce a decoder configuration: track=" +
+                                     std::to_string(this->track_index_));
         this->flushing_ = false;
     }
     failed.dismiss();

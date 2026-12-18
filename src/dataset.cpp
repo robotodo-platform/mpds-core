@@ -38,7 +38,7 @@ void require_creatable_spec(const DatasetSpec& spec) {
     require_supported_index(spec);
 }
 
-void validate_value(const DataSpec& spec, const Value& value) {
+void validate_value(const std::string& column, const DataSpec& spec, const Value& value) {
     // Extension values are opaque here. The selected codec owns their contract.
     // TODO: Codec-specific opaque tensor representations cannot be checked by
     // TensorSpec; native Tensor values use their available type metadata.
@@ -51,15 +51,18 @@ void validate_value(const DataSpec& spec, const Value& value) {
             if constexpr (std::is_same_v<T, ImageSpec>) {
                 const auto* image = std::get_if<std::shared_ptr<const Image>>(&value);
                 if (!image || !*image)
-                    throw std::invalid_argument("Dataset column requires an image");
+                    throw std::invalid_argument("Dataset column requires an image: " + column);
                 dtype.validate(**image);
             } else if constexpr (std::is_same_v<T, ScalarSpec>) {
                 if (dtype.type != DataType::Object && !std::holds_alternative<Scalar>(value))
-                    throw std::invalid_argument("Dataset scalar column requires a scalar value");
+                    throw std::invalid_argument(
+                        "Dataset scalar column requires a scalar value: " + column +
+                        " (expected " + std::string(data_type_name(dtype.type)) + ")");
             } else {
                 const auto* tensor = std::get_if<std::shared_ptr<const Tensor>>(&value);
                 if (!tensor || !*tensor)
-                    throw std::invalid_argument("Dataset tensor column requires a tensor value");
+                    throw std::invalid_argument("Dataset tensor column requires a tensor value: " +
+                                                column);
                 dtype.validate(**tensor);
             }
         },
@@ -72,8 +75,10 @@ Dataset::Dataset() : state_changed_(std::make_shared<utils::AsyncEvent>()) {}
 
 void Dataset::begin_operation() {
     std::lock_guard lock(this->state_mutex_);
-    if (this->closing_ || this->closed_)
-        throw std::logic_error("Dataset is closing or closed");
+    if (this->closed_)
+        throw std::logic_error("Dataset is closed");
+    if (this->closing_)
+        throw std::logic_error("Dataset is closing");
     ++this->active_operations_;
 }
 
@@ -143,8 +148,10 @@ std::optional<Object> Dataset::userdata() const {
 
 void Dataset::set_userdata(std::optional<Object> value) {
     std::lock_guard lock(this->state_mutex_);
-    if (this->closing_ || this->closed_ || this->storage_->mode() != container::MP4Container::Mode::Write)
-        throw std::logic_error("Dataset userdata is not writable");
+    if (this->closing_ || this->closed_)
+        throw std::logic_error("Dataset userdata is not writable: dataset is closing or closed");
+    if (this->storage_->mode() != container::MP4Container::Mode::Write)
+        throw std::logic_error("Dataset userdata is not writable: dataset opened read-only");
     this->userdata_ = std::move(value);
 }
 
@@ -160,16 +167,22 @@ std::map<std::string, V1ColumnInfo> _resolve_v1_column_info(const Object& fields
     std::map<std::string, V1ColumnInfo> result;
     std::unordered_set<std::size_t> assigned;
     for (const auto& entry : fields.at("features").items()) {
+        const auto name = std::string(entry.key());
         const auto& feature = entry.value();
         const auto& value = feature.at("index");
         if (!value.is_number_integer() ||
             (!value.is_number_unsigned() && value.get<std::int64_t>() < 0))
-            throw std::invalid_argument("legacy MPDS track index must be a nonnegative integer");
+            throw std::invalid_argument(
+                "legacy MPDS track index must be a nonnegative integer: feature=" + name +
+                ", index=" + value.dump());
         const auto index = value.get<std::uint64_t>();
         if (index > std::numeric_limits<std::size_t>::max())
-            throw std::invalid_argument("legacy MPDS track index is out of range");
+            throw std::invalid_argument("legacy MPDS track index is out of range: feature=" + name +
+                                        ", index=" + std::to_string(index));
         if (!assigned.insert(static_cast<std::size_t>(index)).second)
-            throw std::invalid_argument("multiple legacy MPDS features reference one track");
+            throw std::invalid_argument(
+                "multiple legacy MPDS features reference one track: feature=" + name +
+                ", track=" + std::to_string(index));
         const auto type = feature.at("type").get<std::string>();
         V1ColumnInfo setting{.track_index = static_cast<std::size_t>(index)};
         if (type == "application/json")
@@ -254,7 +267,7 @@ utils::Task<std::unique_ptr<Dataset>> Dataset::open(std::shared_ptr<utils::FileI
         std::move(file), container::MP4Container::Mode::Read);
     auto raw = dataset->storage_->metadata("mpds_metadata");
     if (!raw)
-        throw std::invalid_argument("file is not an MPDS dataset");
+        throw std::invalid_argument("file is not an MPDS dataset: missing mpds_metadata");
     const auto metadata = Object::parse(*raw);
     dataset->spec_ = DatasetSpec::parse(metadata);
     require_supported_index(dataset->spec_);
@@ -281,21 +294,23 @@ utils::Task<void> Dataset::write_sample(DatasetSample sample) {
 utils::Task<void> Dataset::write_sample(std::optional<Timestamp> coord, std::string key, Value input) {
     this->begin_operation();
     utils::ScopeExit operation([this] { this->finish_operation(); });
-    if (this->writer_failed_ || this->storage_->mode() != container::MP4Container::Mode::Write)
-        throw std::logic_error("dataset is not writable");
+    if (this->writer_failed_)
+        throw std::logic_error("dataset is not writable: previous write failed");
+    if (this->storage_->mode() != container::MP4Container::Mode::Write)
+        throw std::logic_error("dataset is not writable: opened read-only");
     const auto writer = this->writers_.find(key);
     if (writer == this->writers_.end())
         throw std::out_of_range("unknown column: " + key);
     const auto& type = this->spec_.columns.at(key);
     auto value = cast_value(data_type(type), std::move(input));
-    validate_value(type, value);
+    validate_value(key, type, value);
     co_await writer->second->write(coord, std::move(value));
 }
 
 Dataset::CoordIterator::CoordIterator(Dataset* owner, Selection selection)
     : owner_(owner), selection_(std::move(selection)) {
     if (owner_->storage_->mode() != container::MP4Container::Mode::Read)
-        throw std::logic_error("dataset is not readable");
+        throw std::logic_error("dataset is not readable: opened write-only");
 
     std::vector<std::string> keys;
     if (selection_.keys)
@@ -503,7 +518,7 @@ utils::Task<std::optional<DatasetSample>> Dataset::SampleIterator::next() {
         if (!cursor)
             co_return std::nullopt;
         auto value = co_await cursor->decoder->read(cursor->head->second);
-        validate_value(*cursor->spec, value);
+        validate_value(cursor->column, *cursor->spec, value);
         DatasetSample result{cursor->head->first, cursor->column, std::move(value)};
         coords_.advance(*cursor);
         co_return result;
@@ -542,7 +557,7 @@ utils::Task<std::optional<DatasetSample>> Dataset::SampleIterator::next() {
             if (auto* error = std::get_if<std::exception_ptr>(&completion->result))
                 std::rethrow_exception(*error);
             auto value = std::get<Value>(std::move(completion->result));
-            validate_value(*cursor.spec, value);
+            validate_value(cursor.column, *cursor.spec, value);
             DatasetSample result{cursor.head->first, cursor.column, std::move(value)};
             coords_.advance(cursor);
             co_return result;
@@ -567,11 +582,15 @@ Dataset::SampleIterator Dataset::read_samples(Selection selection, bool group_co
 void Dataset::initialize(DatasetSpec spec,
                          const std::map<std::string, ColumnCreateOptions>& options,
                          std::optional<DeviceSpec> device, const DatasetCodecRegistry& registry) {
-    if (this->closed_ || this->writer_failed_ ||
-        this->storage_->mode() != container::MP4Container::Mode::Write)
-        throw std::logic_error("dataset is not writable");
+    if (this->closed_)
+        throw std::logic_error("dataset is not writable: dataset is closed");
+    if (this->writer_failed_)
+        throw std::logic_error("dataset is not writable: previous write failed");
+    if (this->storage_->mode() != container::MP4Container::Mode::Write)
+        throw std::logic_error("dataset is not writable: opened read-only");
     if (!this->storage_->tracks().empty())
-        throw std::logic_error("MPDS schema is already configured");
+        throw std::logic_error("MPDS schema is already configured: " +
+                               std::to_string(this->storage_->tracks().size()) + " tracks exist");
     spec.validate();
     try {
         this->spec_ = std::move(spec);

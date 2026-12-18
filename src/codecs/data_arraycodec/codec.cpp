@@ -21,7 +21,9 @@ constexpr std::string_view CodecUri = "https://robotodo-platform.github.io/mpds-
 
 std::size_t element_size(TensorDType dtype) {
     if (dtype.lanes != 1 || dtype.bits % 8)
-        throw UnsupportedError("arraycodec requires single-lane, byte-aligned tensor elements");
+        throw UnsupportedError(
+            "arraycodec requires single-lane, byte-aligned tensor elements: bits=" +
+            std::to_string(dtype.bits) + ", lanes=" + std::to_string(dtype.lanes));
     const auto bits = dtype.bits;
     switch (dtype.code) {
     case TensorDTypeCode::Bool:
@@ -40,7 +42,9 @@ std::size_t element_size(TensorDType dtype) {
     default:
         break;
     }
-    throw UnsupportedError("unsupported arraycodec tensor dtype");
+    throw UnsupportedError("unsupported arraycodec tensor dtype: code=" +
+                           std::to_string(static_cast<int>(dtype.code)) +
+                           ", bits=" + std::to_string(bits));
 }
 
 std::string dtype_string(TensorDType dtype) {
@@ -62,14 +66,14 @@ struct ParsedDType {
 
 ParsedDType parse_dtype(std::string_view text) {
     if (text.size() < 3)
-        throw std::invalid_argument("invalid arraycodec numpy dtype");
+        throw std::invalid_argument("invalid arraycodec numpy dtype: " + std::string(text));
     std::size_t size = 0;
     const auto number = text.substr(2);
     const auto [end, error] = std::from_chars(number.data(), number.data() + number.size(), size);
     if (error != std::errc{} || end != number.data() + number.size() || !size)
-        throw std::invalid_argument("invalid arraycodec numpy dtype width");
+        throw std::invalid_argument("invalid arraycodec numpy dtype width: " + std::string(text));
     if (size > 8)
-        throw UnsupportedError("unsupported arraycodec numpy dtype width");
+        throw UnsupportedError("unsupported arraycodec numpy dtype width: " + std::string(text));
 
     TensorDType dtype{};
     switch (text[1]) {
@@ -90,13 +94,13 @@ ParsedDType parse_dtype(std::string_view text) {
                             .lanes = 1};
         break;
     default:
-        throw UnsupportedError("unsupported arraycodec numpy dtype");
+        throw UnsupportedError("unsupported arraycodec numpy dtype: " + std::string(text));
     }
     if (size > 8 || element_size(dtype) != size || (text[1] == 'b' && size != 1))
-        throw UnsupportedError("unsupported arraycodec numpy dtype width");
+        throw UnsupportedError("unsupported arraycodec numpy dtype width: " + std::string(text));
     const auto order = text[0];
     if ((size == 1 && order != '|') || (size != 1 && order != '<' && order != '>' && order != '='))
-        throw std::invalid_argument("invalid arraycodec numpy byte order");
+        throw std::invalid_argument("invalid arraycodec numpy byte order: " + std::string(text));
     const bool swap = size > 1 && order != '=' &&
                       ((order == '<') != (std::endian::native == std::endian::little));
     return ParsedDType{.dtype = dtype, .swap_bytes = swap};
@@ -149,28 +153,40 @@ std::shared_ptr<const Tensor> deserialize(const std::vector<std::uint8_t>& paylo
     const auto& object = handle.get();
     if (offset != payload.size() || object.type != msgpack::type::ARRAY ||
         object.via.array.size != 3)
-        throw std::invalid_argument("arraycodec record must be [dtype, shape, binary data]");
+        throw std::invalid_argument(
+            "arraycodec record must be [dtype, shape, binary data]: consumed=" +
+            std::to_string(offset) + "/" + std::to_string(payload.size()) +
+            ", type=" + std::to_string(static_cast<int>(object.type)) +
+            (object.type == msgpack::type::ARRAY
+                 ? ", elements=" + std::to_string(object.via.array.size)
+                 : ""));
     ArrayRecord record;
     try {
         object.convert(record);
-    } catch (const msgpack::type_error&) {
-        throw std::invalid_argument("invalid arraycodec record");
+    } catch (const msgpack::type_error& error) {
+        throw std::invalid_argument(std::string("invalid arraycodec record: ") + error.what());
     }
     const auto parsed = parse_dtype(record.dtype);
     std::size_t count = 1;
     for (const auto dimension : record.shape) {
         if (dimension < 0)
-            throw std::invalid_argument("invalid arraycodec shape dimension");
+            throw std::invalid_argument("invalid arraycodec shape dimension: " +
+                                        std::to_string(dimension));
         const auto n = static_cast<std::uint64_t>(dimension);
         if (n && count > std::numeric_limits<std::size_t>::max() / n)
-            throw std::overflow_error("arraycodec shape overflow");
+            throw std::overflow_error("arraycodec shape overflow: dim=" +
+                                      std::to_string(dimension));
         count *= static_cast<std::size_t>(n);
     }
     const auto item = element_size(parsed.dtype);
     if (count > std::numeric_limits<std::size_t>::max() / item)
-        throw std::overflow_error("arraycodec data length overflow");
+        throw std::overflow_error("arraycodec data length overflow: elements=" +
+                                  std::to_string(count) + ", item_size=" + std::to_string(item));
     if (record.data.size() != count * item)
-        throw std::invalid_argument("arraycodec data length does not match dtype and shape");
+        throw std::invalid_argument(
+            "arraycodec data length does not match dtype and shape: got " +
+            std::to_string(record.data.size()) + ", expected " + std::to_string(count * item) +
+            " (dtype=" + record.dtype + ")");
     if (parsed.swap_bytes)
         for (std::size_t offset = 0; offset < record.data.size(); offset += item)
             std::reverse(record.data.begin() + offset, record.data.begin() + offset + item);
@@ -237,7 +253,10 @@ void ArrayCodecDecoder::decode(EncodedDataSample sample) {
         throw std::invalid_argument("empty arraycodec sample");
     if (sample.config) {
         if (sample.config->codec_uri != CodecUri || !sample.config->codec_privdata.empty())
-            throw std::invalid_argument("unsupported arraycodec decoder configuration");
+            throw std::invalid_argument("unsupported arraycodec decoder configuration: uri=" +
+                                        sample.config->codec_uri + ", privdata=" +
+                                        std::to_string(sample.config->codec_privdata.size()) +
+                                        " bytes");
         state_ = CodecState::Configured;
     }
     if (!sample.packet)

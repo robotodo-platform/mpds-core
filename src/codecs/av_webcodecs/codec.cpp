@@ -46,7 +46,8 @@ std::shared_ptr<const Tensor> detail::WebCodecsImage::to_tensor() const {
         return Tensor::from_buffer(Buffer::from_vector(std::move(gray)),
                                    {TensorDTypeCode::UInt, 8, 1}, {height_, width_});
     }
-    throw std::logic_error("tensor() supports RGB24 and GRAY8 only");
+    throw std::logic_error("tensor() supports RGB24 and GRAY8 only: format=" +
+                           std::to_string(static_cast<int>(format_)));
 }
 
 struct EncoderInput {
@@ -416,7 +417,9 @@ std::int64_t to_microseconds(utils::Fraction timestamp) {
                                     : (scaled + half) / timestamp.denominator();
     // JS Number cannot represent integer values beyond 2^53 exactly.
     if (rounded > 9'007'199'254'740'991LL || rounded < -9'007'199'254'740'991LL)
-        throw std::overflow_error("WebCodecs timestamp exceeds JS safe integer");
+        throw std::overflow_error("WebCodecs timestamp exceeds JS safe integer: " +
+                                  std::to_string(timestamp.numerator()) + "/" +
+                                  std::to_string(timestamp.denominator()));
     return static_cast<std::int64_t>(rounded);
 }
 
@@ -431,15 +434,21 @@ EMSCRIPTEN_KEEPALIVE void mpds_wc_decoded(unsigned id, const std::uint8_t* bytes
     try {
         if (!std::isfinite(timestamp) || std::trunc(timestamp) != timestamp ||
             std::abs(timestamp) > 9'007'199'254'740'991.0 || width <= 0 || height <= 0)
-            throw std::runtime_error("invalid WebCodecs decoded frame");
+            throw std::runtime_error("invalid WebCodecs decoded frame: " + std::to_string(width) +
+                                     "x" + std::to_string(height) +
+                                     ", timestamp=" + std::to_string(timestamp));
         const auto expected = static_cast<std::uint64_t>(width) * height * 4;
         if (!bytes || size < 0 || expected > INT32_MAX ||
             expected != static_cast<std::uint64_t>(size))
-            throw std::invalid_argument("invalid browser RGBA frame payload");
+            throw std::invalid_argument("invalid browser RGBA frame payload: size=" +
+                                        std::to_string(size) +
+                                        ", expected=" + std::to_string(expected));
         const auto time = static_cast<std::int64_t>(timestamp);
         const auto it = state->submitted.find(time);
         if (it == state->submitted.end())
-            throw std::runtime_error("decoded picture timestamp has no matching MPDS input");
+            throw std::runtime_error(
+                "decoded picture timestamp has no matching MPDS input: timestamp=" +
+                std::to_string(time));
         const auto timing = it->second;
         state->submitted.erase(it);
         if (state->emit) {
@@ -475,7 +484,8 @@ EMSCRIPTEN_KEEPALIVE void mpds_wc_encoded_config(unsigned id, const std::uint8_t
         return;
     try {
         if (!avcc || size < 7 || avcc[0] != 1)
-            throw std::runtime_error("WebCodecs encoder did not return valid avcC");
+            throw std::runtime_error("WebCodecs encoder did not return valid avcC: size=" +
+                                     std::to_string(size));
         // WebCodecs publishes the actual profile/level alongside encoded chunks.
         if (state->emit) {
             constexpr char hex[] = "0123456789abcdef";
@@ -510,11 +520,15 @@ EMSCRIPTEN_KEEPALIVE void mpds_wc_encoded(unsigned id, const std::uint8_t* bytes
             throw std::runtime_error("WebCodecs encoder output before avcC configuration");
         if (size <= 0 || !bytes || !std::isfinite(timestamp) ||
             std::trunc(timestamp) != timestamp || std::abs(timestamp) > 9'007'199'254'740'991.0)
-            throw std::runtime_error("invalid WebCodecs encoded packet");
+            throw std::runtime_error("invalid WebCodecs encoded packet: size=" +
+                                     std::to_string(size) +
+                                     ", timestamp=" + std::to_string(timestamp));
         const auto time = static_cast<std::int64_t>(timestamp);
         const auto it = state->submitted.find(time);
         if (it == state->submitted.end())
-            throw std::runtime_error("WebCodecs encoded packet timestamp has no matching input");
+            throw std::runtime_error(
+                "WebCodecs encoded packet timestamp has no matching input: timestamp=" +
+                std::to_string(time));
         const auto timing = it->second;
         const auto dts = state->decoding_clock.next_dts();
         state->submitted.erase(it);
@@ -561,25 +575,29 @@ make_webcodecs_decoder_session(ImageFormat mode) {
     WebCodecsHost<Packet, VideoFrame> host;
     host.configure_input = [state](const VideoConfig& input) {
         if (input.codec_privdata.size() > INT32_MAX)
-            throw std::overflow_error("WebCodecs decoder configuration is too large");
+            throw std::overflow_error("WebCodecs decoder configuration is too large: " +
+                                      std::to_string(input.codec_privdata.size()) + " bytes");
         if (!wc_configure(state->id, input.codec_id.c_str(), input.codec_privdata.data(),
                           static_cast<int>(input.codec_privdata.size()), input.width, input.height))
-            throw std::runtime_error("WebCodecs VideoDecoder.configure failed");
+            throw std::runtime_error("WebCodecs VideoDecoder.configure failed: " + input.codec_id);
     };
     host.submit = [state](const Packet& input, std::function<void(CodecOutput<VideoFrame>)> emit) {
         if (input.data.size() > INT32_MAX)
-            throw std::overflow_error("WebCodecs encoded frame is too large");
+            throw std::overflow_error("WebCodecs encoded frame is too large: " +
+                                      std::to_string(input.data.size()) + " bytes");
         const auto timestamp = to_microseconds(input.timestamp);
         auto [it, inserted] = state->submitted.emplace(
             timestamp, PresentationTiming{input.timestamp, input.duration});
         if (!inserted)
             throw std::invalid_argument(
-                "MPDS presentation timestamps collide at WebCodecs microsecond precision");
+                "MPDS presentation timestamps collide at WebCodecs microsecond precision: " +
+                std::to_string(timestamp) + " us");
         state->emit = std::move(emit);
         if (!wc_decode(state->id, input.data.data(), static_cast<int>(input.data.size()),
                        static_cast<double>(timestamp), input.type == PacketType::Key)) {
             state->submitted.erase(it);
-            throw std::runtime_error("WebCodecs VideoDecoder.decode failed");
+            throw std::runtime_error("WebCodecs VideoDecoder.decode failed: timestamp=" +
+                                     std::to_string(timestamp));
         }
     };
     host.flush = [state](std::function<void()> complete) {
@@ -596,13 +614,18 @@ static std::shared_ptr<WebCodecsCodecBackend<EncoderInput, Packet>>
 make_webcodecs_encoder_session(WebCodecsEncoderConfig config) {
     if (!config.width || !config.height || !config.keyframe_interval || config.width > 16'384 ||
         config.height > 16'384)
-        throw std::invalid_argument("invalid WebCodecs encoder configuration");
+        throw std::invalid_argument("invalid WebCodecs encoder configuration: " +
+                                    std::to_string(config.width) + "x" +
+                                    std::to_string(config.height) + ", keyframe_interval=" +
+                                    std::to_string(config.keyframe_interval));
     auto state = std::make_shared<WebCodecsEncoderState>();
     state->id = next_id.fetch_add(1);
     state->config = config;
     if (!wc_encoder_create(state->id, config.width, config.height, config.keyframe_interval,
                            config.codec_id.c_str()))
-        throw std::runtime_error("WebCodecs VideoEncoder unavailable or configure failed");
+        throw std::runtime_error("WebCodecs VideoEncoder unavailable or configure failed: " +
+                                 config.codec_id + " (" + std::to_string(config.width) + "x" +
+                                 std::to_string(config.height) + ")");
     encoder_registry.emplace(state->id, state);
 
     WebCodecsHost<EncoderInput, Packet> host;
@@ -611,13 +634,21 @@ make_webcodecs_encoder_session(WebCodecsEncoderConfig config) {
         const auto width = state->config.width, height = state->config.height;
         const auto length = static_cast<std::uint64_t>(width) * height * 4;
         if (length > INT32_MAX)
-            throw std::invalid_argument("WebCodecs encoder frame exceeds byte limit");
+            throw std::invalid_argument("WebCodecs encoder frame exceeds byte limit: " +
+                                        std::to_string(length) + " bytes");
         if (!input.frame.image || input.frame.image->width() != width ||
             input.frame.image->height() != height)
-            throw std::invalid_argument("raw frame dimensions do not match encoder");
+            throw std::invalid_argument(
+                !input.frame.image
+                    ? "raw frame image is null"
+                    : "raw frame dimensions do not match encoder: got " +
+                          std::to_string(input.frame.image->width()) + "x" +
+                          std::to_string(input.frame.image->height()) + ", expected " +
+                          std::to_string(width) + "x" + std::to_string(height));
         const bool rgb = input.frame.image->format() == ImageFormat::RGB;
         if (!rgb && input.frame.image->format() != ImageFormat::GRAY8)
-            throw UnsupportedError("WebCodecs encoder requires RGB24 or GRAY8 input");
+            throw UnsupportedError("WebCodecs encoder requires RGB24 or GRAY8 input: format=" +
+                                   std::to_string(static_cast<int>(input.frame.image->format())));
         std::vector<std::uint8_t> packed;
         std::span<const std::uint8_t> rgba;
         if (const auto* native = dynamic_cast<const WebCodecsImage*>(input.frame.image.get());
@@ -642,14 +673,19 @@ make_webcodecs_encoder_session(WebCodecsEncoderConfig config) {
             rgba = packed;
         }
         if (rgba.size() != static_cast<std::size_t>(width) * height * 4)
-            throw std::invalid_argument("invalid WebCodecs RGBA input");
+            throw std::invalid_argument("invalid WebCodecs RGBA input: got " +
+                                        std::to_string(rgba.size()) + " bytes, expected " +
+                                        std::to_string(static_cast<std::size_t>(width) * height * 4));
         const auto time = to_microseconds(input.frame.timestamp);
         if (state->last_input_pts && time <= *state->last_input_pts)
-            throw std::invalid_argument("WebCodecs encoder requires increasing PTS");
+            throw std::invalid_argument("WebCodecs encoder requires increasing PTS: " +
+                                        std::to_string(time) +
+                                        " <= " + std::to_string(*state->last_input_pts));
         auto [it, inserted] = state->submitted.emplace(
             time, PresentationTiming{input.frame.timestamp, input.frame.duration});
         if (!inserted)
-            throw std::invalid_argument("WebCodecs encoder timestamp collision");
+            throw std::invalid_argument("WebCodecs encoder timestamp collision: " +
+                                        std::to_string(time) + " us");
         state->decoding_clock.submit(input.frame.timestamp);
         state->emit = std::move(emit);
         const auto keyframe =
@@ -657,7 +693,8 @@ make_webcodecs_encoder_session(WebCodecsEncoderConfig config) {
         if (!wc_encoder_submit(state->id, rgba.data(), static_cast<int>(rgba.size()),
                                static_cast<double>(time), keyframe)) {
             state->submitted.erase(it);
-            throw std::runtime_error("WebCodecs VideoEncoder.encode failed");
+            throw std::runtime_error("WebCodecs VideoEncoder.encode failed: timestamp=" +
+                                     std::to_string(time));
         }
         state->last_input_pts = time;
         ++state->frames_submitted;
@@ -704,11 +741,15 @@ WebCodecsEncoderOptions parse_encoder_options(std::map<std::string, std::string>
 WebCodecsEncoderConfig webcodecs_config(const VideoConfig& config,
                                         WebCodecsEncoderOptions options) {
     if (config.input_format != ImageFormat::RGB24 && config.input_format != ImageFormat::GRAY8)
-        throw std::invalid_argument("WebCodecs encoder only accepts RGB24 or GRAY8 images");
+        throw std::invalid_argument(
+            "WebCodecs encoder only accepts RGB24 or GRAY8 images: format=" +
+            std::to_string(static_cast<int>(config.input_format)));
     if (config.codec_id.empty())
         throw std::invalid_argument("WebCodecs encoder requires a codec identifier");
     if (!config.width || !config.height)
-        throw std::invalid_argument("WebCodecs encoder requires nonzero dimensions");
+        throw std::invalid_argument("WebCodecs encoder requires nonzero dimensions: " +
+                                    std::to_string(config.width) + "x" +
+                                    std::to_string(config.height));
     const auto& codec = config.codec_id;
     return {.width = config.width,
             .height = config.height,
@@ -805,7 +846,9 @@ class WebCodecsVideoDecoder final : public VideoDecoder {
             throw std::invalid_argument("empty video sample");
         if (sample.config) {
             if (!this->codec_.empty() && this->codec_ != sample.config->codec_id)
-                throw std::invalid_argument("WebCodecs sample codec differs from requested codec");
+                throw std::invalid_argument(
+                    "WebCodecs sample codec differs from requested codec: got " +
+                    sample.config->codec_id + ", expected " + this->codec_);
             if (!s->session) {
                 s->session = make_webcodecs_decoder_session(s->output_format);
                 s->session->set_activity(s->changed);
@@ -820,7 +863,10 @@ class WebCodecsVideoDecoder final : public VideoDecoder {
             if (s->needs_key && sample.packet->type != PacketType::Key)
                 throw std::invalid_argument("decoder requires a key packet after configuration");
             if (sample.packet->duration && *sample.packet->duration < utils::Fraction{})
-                throw std::invalid_argument("negative packet duration");
+                throw std::invalid_argument("negative packet duration: " +
+                                            std::to_string(sample.packet->duration->numerator()) +
+                                            "/" +
+                                            std::to_string(sample.packet->duration->denominator()));
             s->needs_key = false;
             ++s->queued;
             s->idle = false;
@@ -961,7 +1007,8 @@ class WebCodecsVideoDecoder final : public VideoDecoder {
         if (state_->state != CodecState::Unconfigured)
             throw std::logic_error("decoder output pixel format must be selected before configure");
         if (mode != ImageFormat::RGB24 && mode != ImageFormat::GRAY8)
-            throw std::invalid_argument("WebCodecs decoder only supports RGB24 or GRAY8 output");
+            throw std::invalid_argument("WebCodecs decoder only supports RGB24 or GRAY8 output: " +
+                                        std::to_string(static_cast<int>(mode)));
         state_->output_format = mode;
     }
 
@@ -1156,9 +1203,20 @@ class WebCodecsVideoEncoder final : public VideoEncoder {
         if (!frame.image || frame.image->width() != s.accepted.width ||
             frame.image->height() != s.accepted.height ||
             frame.image->format() != s.accepted.input_format)
-            throw std::invalid_argument("frame dimensions do not match encoder configuration");
+            throw std::invalid_argument(
+                !frame.image
+                    ? "frame image is null"
+                    : "frame dimensions or format do not match encoder configuration: got " +
+                          std::to_string(frame.image->width()) + "x" +
+                          std::to_string(frame.image->height()) + " (format=" +
+                          std::to_string(static_cast<int>(frame.image->format())) + "), expected " +
+                          std::to_string(s.accepted.width) + "x" +
+                          std::to_string(s.accepted.height) + " (format=" +
+                          std::to_string(static_cast<int>(s.accepted.input_format)) + ")");
         if (frame.duration && *frame.duration < utils::Fraction{})
-            throw std::invalid_argument("negative frame duration");
+            throw std::invalid_argument("negative frame duration: " +
+                                        std::to_string(frame.duration->numerator()) + "/" +
+                                        std::to_string(frame.duration->denominator()));
         s.commands.emplace_back(EncoderInput{std::move(frame), key_frame});
         ++s.queued;
         s.idle = false;
@@ -1287,7 +1345,8 @@ void register_av_webcodecs(DatasetCodecRegistry& registry) {
                     // The MPDS WebCodecs encoder currently emits only AVC configuration.
                     if (codec != "avc1")
                         throw UnsupportedError(
-                            "MPDS WebCodecs encoding is currently limited to H.264");
+                            "MPDS WebCodecs encoding is currently limited to H.264: requested " +
+                            codec);
                     return make_webcodecs_encoder("avc1.4d001f", options.encoder_options);
                 },
             });

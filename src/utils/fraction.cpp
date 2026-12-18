@@ -6,6 +6,7 @@
 #include <cmath>
 #include <numeric>
 #include <stdexcept>
+#include <string>
 
 namespace mpds::utils {
 namespace {
@@ -38,7 +39,8 @@ Fraction combine(std::int64_t xn, std::int64_t xd, std::int64_t yn, std::int64_t
 
 void Fraction::validate() const {
     if (denominator_ <= 0)
-        throw std::invalid_argument("fraction denominator must be positive");
+        throw std::invalid_argument("fraction denominator must be positive: " +
+                                    std::to_string(denominator_));
 }
 
 std::int64_t Fraction::numerator() const {
@@ -54,19 +56,21 @@ std::int64_t Fraction::denominator() const {
 }
 
 Fraction Fraction::parse(std::string_view value) {
+    const auto original = value;
     const auto slash = value.find('/');
     if (slash != value.npos) {
         if (value.find('/', slash + 1) != value.npos)
-            throw std::invalid_argument("invalid rational");
+            throw std::invalid_argument("invalid rational: " + std::string(original));
         std::int64_t n = 0, d = 0;
         const auto left = value.substr(0, slash), right = value.substr(slash + 1);
         const auto [np, ne] = std::from_chars(left.data(), left.data() + left.size(), n);
         const auto [dp, de] = std::from_chars(right.data(), right.data() + right.size(), d);
         if (ne != std::errc{} || de != std::errc{} || np != left.data() + left.size() ||
             dp != right.data() + right.size())
-            throw std::invalid_argument("invalid rational");
+            throw std::invalid_argument("invalid rational: " + std::string(original));
         if (d <= 0)
-            throw std::invalid_argument("fraction denominator must be positive");
+            throw std::invalid_argument("fraction denominator must be positive: " +
+                                        std::string(original));
         return {n, d};
     }
     bool negative = false, have_digit = false, dot = false;
@@ -83,19 +87,19 @@ Fraction Fraction::parse(std::string_view value) {
             break;
         if (c == '.') {
             if (dot)
-                throw std::invalid_argument("invalid fraction decimal");
+                throw std::invalid_argument("invalid fraction decimal: " + std::string(original));
             dot = true;
             continue;
         }
         if (c < '0' || c > '9')
-            throw std::invalid_argument("invalid fraction decimal");
+            throw std::invalid_argument("invalid fraction decimal: " + std::string(original));
         have_digit = true;
         digits = checked(static_cast<__int128>(digits) * 10 + (c - '0'));
         if (dot)
             ++decimal_places;
     }
     if (!have_digit)
-        throw std::invalid_argument("invalid fraction decimal");
+        throw std::invalid_argument("invalid fraction decimal: " + std::string(original));
     int exponent = 0;
     if (pos < value.size()) {
         auto exp = value.substr(pos + 1);
@@ -103,7 +107,7 @@ Fraction Fraction::parse(std::string_view value) {
             exp.remove_prefix(1);
         const auto [end, error] = std::from_chars(exp.data(), exp.data() + exp.size(), exponent);
         if (error != std::errc{} || end != exp.data() + exp.size())
-            throw std::invalid_argument("invalid fraction exponent");
+            throw std::invalid_argument("invalid fraction exponent: " + std::string(original));
     }
     if (digits == 0)
         return {0, 1};
@@ -114,7 +118,7 @@ Fraction Fraction::parse(std::string_view value) {
     const auto scale = static_cast<std::int64_t>(decimal_places) - exponent;
     std::int64_t n = digits, d = 1;
     if (scale < -18 || scale > 18)
-        throw std::overflow_error("fraction exceeds int64 bounds");
+        throw std::overflow_error("fraction exceeds int64 bounds: " + std::string(original));
     if (scale > 0) {
         for (int i = 0; i < scale; ++i)
             d = checked(static_cast<__int128>(d) * 10);
@@ -127,7 +131,7 @@ Fraction Fraction::parse(std::string_view value) {
 
 Fraction Fraction::from_double(double value) {
     if (!std::isfinite(value))
-        throw std::invalid_argument("non-finite fraction");
+        throw std::invalid_argument("non-finite fraction: " + std::to_string(value));
     const auto bits = std::bit_cast<std::uint64_t>(value);
     std::uint64_t mantissa = bits & ((std::uint64_t{1} << 52) - 1);
     const int biased = static_cast<int>((bits >> 52) & 0x7ff);
@@ -141,7 +145,8 @@ Fraction Fraction::from_double(double value) {
         ++power;
     }
     if (power > 62 || power < -62)
-        throw std::overflow_error("floating-point fraction exceeds int64 bounds");
+        throw std::overflow_error("floating-point fraction exceeds int64 bounds: " +
+                                  std::to_string(value));
     const auto n = checked(power >= 0 ? static_cast<__int128>(mantissa) << power
                                       : static_cast<__int128>(mantissa));
     const auto d = power < 0 ? std::int64_t{1} << -power : 1;

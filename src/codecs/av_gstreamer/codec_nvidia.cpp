@@ -74,7 +74,8 @@ unsigned reorder_bound(GstElement* encoder) {
     if (!property)
         return 0;
     if (!(property->flags & G_PARAM_READABLE))
-        throw std::runtime_error("NVIDIA encoder has no readable B-frame count");
+        throw std::runtime_error(std::string("NVIDIA encoder has no readable B-frame count: ") +
+                                 name);
     GValue value = G_VALUE_INIT;
     g_value_init(&value, G_PARAM_SPEC_VALUE_TYPE(property));
     g_object_get_property(G_OBJECT(encoder), name, &value);
@@ -84,7 +85,8 @@ unsigned reorder_bound(GstElement* encoder) {
                                                    : -1;
     g_value_unset(&value);
     if (count < 0)
-        throw std::runtime_error("unsupported NVIDIA encoder B-frame count");
+        throw std::runtime_error("unsupported NVIDIA encoder B-frame count: " +
+                                 std::to_string(count));
     return static_cast<unsigned>(count);
 }
 
@@ -102,11 +104,15 @@ GstClockTime segment_position(const GstSegment* segment, utils::Fraction timesta
     const auto sign = gst_segment_position_from_stream_time_full(
         segment, GST_FORMAT_TIME, ticks < 0 ? 0 : ticks, &position);
     if (sign != 1 || !GST_CLOCK_TIME_IS_VALID(position))
-        throw std::runtime_error("NVIDIA DTS cannot be represented in the encoder segment");
+        throw std::runtime_error("NVIDIA DTS cannot be represented in the encoder segment: " +
+                                 std::to_string(timestamp.numerator()) + "/" +
+                                 std::to_string(timestamp.denominator()));
     if (ticks < 0) {
         const auto magnitude = static_cast<guint64>(-ticks);
         if (segment->applied_rate != 1.0 || position < magnitude)
-            throw std::runtime_error("NVIDIA encoder segment lacks negative DTS headroom");
+            throw std::runtime_error(
+                "NVIDIA encoder segment lacks negative DTS headroom: position=" +
+                std::to_string(position) + ", needed=" + std::to_string(magnitude));
         position -= magnitude;
     }
     return position;
@@ -125,7 +131,9 @@ std::string select_nvidia_device_plugin(std::string plugin, int device) {
         return plugin;
     }
     if (backend != NvidiaBackend::NvCodec)
-        throw std::invalid_argument("selected GStreamer codec cannot target the requested CUDA device");
+        throw std::invalid_argument(
+            "selected GStreamer codec cannot target the requested CUDA device: " + plugin +
+            " (cuda:" + std::to_string(device) + ")");
 
     // nvcodec registers per-device factories; cuda-device-id is read-only.
     struct DeviceFactory {
@@ -154,7 +162,9 @@ std::string select_nvidia_device_plugin(std::string plugin, int device) {
             throw std::invalid_argument("GStreamer CUDA device factory unavailable: " + selected);
         return selected;
     }
-    throw std::invalid_argument("selected GStreamer codec cannot target the requested CUDA device");
+    throw std::invalid_argument(
+        "selected GStreamer codec cannot target the requested CUDA device: " + plugin +
+        " (cuda:" + std::to_string(device) + ")");
 }
 
 bool append_nvidia_encoder(GStreamerPipeline& pipeline, const std::string& plugin,
@@ -276,9 +286,13 @@ NvidiaDtsReconstructor::install(GstElement* encoder) {
 void NvidiaDtsReconstructor::submit(GstClockTime pts, utils::Fraction exact_pts) {
     std::lock_guard lock(mutex_);
     if (last_input_ && exact_pts <= *last_input_)
-        throw std::invalid_argument("encoder input PTS must be strictly increasing");
+        throw std::invalid_argument("encoder input PTS must be strictly increasing: " +
+                                    std::to_string(exact_pts.numerator()) + "/" +
+                                    std::to_string(exact_pts.denominator()) + " <= " +
+                                    std::to_string(last_input_->numerator()) + "/" +
+                                    std::to_string(last_input_->denominator()));
     if (!pending_.emplace(pts, exact_pts).second)
-        throw std::invalid_argument("duplicate encoder input PTS");
+        throw std::invalid_argument("duplicate encoder input PTS: " + std::to_string(pts));
     if (!first_input_)
         first_input_ = exact_pts;
     if (!input_interval_ && last_input_)
@@ -290,7 +304,9 @@ void NvidiaDtsReconstructor::adjust_segment(GstPadProbeInfo* info) {
     auto* event = GST_PAD_PROBE_INFO_EVENT(info);
     gst_event_copy_segment(event, &encoder_segment_);
     if (encoder_segment_.format != GST_FORMAT_TIME || encoder_segment_.applied_rate != 1.0)
-        throw std::runtime_error("NVIDIA encoder requires a unit-rate time segment");
+        throw std::runtime_error("NVIDIA encoder requires a unit-rate time segment: format=" +
+                                 std::to_string(static_cast<int>(encoder_segment_.format)) +
+                                 ", applied_rate=" + std::to_string(encoder_segment_.applied_rate));
     parser_segment_ = encoder_segment_;
     // Match nvcodec's native negative-DTS reserve, but shift only the
     // output segment. Jetson must receive the original input timestamps.
@@ -303,7 +319,9 @@ void NvidiaDtsReconstructor::adjust_segment(GstPadProbeInfo* info) {
         if (!GST_CLOCK_TIME_IS_VALID(*field))
             continue;
         if (*field >= GST_CLOCK_TIME_NONE - segment_shift_)
-            throw std::overflow_error("NVIDIA output segment exceeds GstClockTime");
+            throw std::overflow_error("NVIDIA output segment exceeds GstClockTime: value=" +
+                                      std::to_string(*field) +
+                                      ", shift=" + std::to_string(segment_shift_));
         *field += segment_shift_;
     }
     auto* adjusted = gst_event_new_segment(&parser_segment_);
@@ -322,7 +340,8 @@ void NvidiaDtsReconstructor::reconstruct(GstPadProbeInfo* info) {
     std::lock_guard lock(mutex_);
     const auto pending = pending_.find(key);
     if (pending == pending_.end())
-        throw std::runtime_error("NVIDIA encoder output PTS does not match an input frame");
+        throw std::runtime_error("NVIDIA encoder output PTS does not match an input frame: pts=" +
+                                 std::to_string(key));
     // Like FFmpeg's DTS generator, prime a bounded ordered PTS window with
     // extrapolated decode instants preceding the first presentation instant.
     // The first observed interval is only a startup step, not a time base.
@@ -331,7 +350,9 @@ void NvidiaDtsReconstructor::reconstruct(GstPadProbeInfo* info) {
         const auto available = segment_position(segment, anchor);
         const auto max_ticks = std::min<guint64>(available, INT64_MAX) / reorder_;
         if (!max_ticks)
-            throw std::runtime_error("NVIDIA encoder segment lacks DTS headroom");
+            throw std::runtime_error("NVIDIA encoder segment lacks DTS headroom: available=" +
+                                     std::to_string(available) +
+                                     ", reorder=" + std::to_string(reorder_));
         const auto tick = utils::Fraction(1, GST_SECOND);
         const auto step = std::clamp(input_interval_.value_or(tick), tick,
                                      utils::Fraction(max_ticks, GST_SECOND));
@@ -346,16 +367,20 @@ void NvidiaDtsReconstructor::reconstruct(GstPadProbeInfo* info) {
     const auto dts = window_.front();
     window_.erase(window_.begin());
     if ((last_dts_ && dts <= *last_dts_) || dts > pending->second)
-        throw std::runtime_error("NVIDIA encoder exceeded configured decode reorder bound");
+        throw std::runtime_error("NVIDIA encoder exceeded configured decode reorder bound: reorder=" +
+                                 std::to_string(reorder_));
     if (last_dts_ && signed_ticks(dts) <= signed_ticks(*last_dts_))
-        throw std::runtime_error("NVIDIA decode timestamps collide on GstClockTime");
+        throw std::runtime_error("NVIDIA decode timestamps collide on GstClockTime: ticks=" +
+                                 std::to_string(signed_ticks(dts)));
     const auto position = segment_position(segment, dts);
     buffer = gst_buffer_make_writable(buffer);
     GST_PAD_PROBE_INFO_DATA(info) = buffer;
     if (!buffer)
         throw std::bad_alloc();
     if (GST_BUFFER_PTS(buffer) >= GST_CLOCK_TIME_NONE - segment_shift_)
-        throw std::overflow_error("NVIDIA output PTS exceeds GstClockTime");
+        throw std::overflow_error("NVIDIA output PTS exceeds GstClockTime: pts=" +
+                                  std::to_string(GST_BUFFER_PTS(buffer)) +
+                                  ", shift=" + std::to_string(segment_shift_));
     GST_BUFFER_PTS(buffer) += segment_shift_;
     GST_BUFFER_DTS(buffer) = position;
     // A nominal encoder duration is not the reconstructed decode interval.
@@ -369,10 +394,18 @@ utils::Fraction NvidiaDtsReconstructor::receive(GstClockTime pts,
                                                 std::optional<utils::Fraction> transport_dts) {
     std::lock_guard lock(mutex_);
     if (output_.empty() || output_.front().pts != pts)
-        throw std::runtime_error("GStreamer parser changed NVIDIA encoder output PTS or order");
+        throw std::runtime_error(
+            "GStreamer parser changed NVIDIA encoder output PTS or order: got=" +
+            std::to_string(pts) +
+            (output_.empty() ? ", expected none"
+                             : ", expected=" + std::to_string(output_.front().pts)));
     const auto dts = output_.front().dts;
     if (!transport_dts || signed_ticks(*transport_dts) != signed_ticks(dts))
-        throw std::runtime_error("GStreamer parser changed reconstructed NVIDIA DTS");
+        throw std::runtime_error(
+            "GStreamer parser changed reconstructed NVIDIA DTS: expected=" +
+            std::to_string(signed_ticks(dts)) +
+            (transport_dts ? ", got=" + std::to_string(signed_ticks(*transport_dts))
+                           : ", got none"));
     output_.pop_front();
     return dts;
 }
@@ -380,9 +413,13 @@ utils::Fraction NvidiaDtsReconstructor::receive(GstClockTime pts,
 void NvidiaDtsReconstructor::finish() {
     std::lock_guard lock(mutex_);
     if (!pending_.empty())
-        throw std::runtime_error("NVIDIA encoder failed to emit every submitted video frame");
+        throw std::runtime_error(
+            "NVIDIA encoder failed to emit every submitted video frame: missing=" +
+            std::to_string(pending_.size()));
     if (!output_.empty())
-        throw std::runtime_error("GStreamer parser failed to emit every encoded video frame");
+        throw std::runtime_error(
+            "GStreamer parser failed to emit every encoded video frame: remaining=" +
+            std::to_string(output_.size()));
 }
 
 } // namespace mpds::codecs::detail

@@ -22,7 +22,7 @@ export function installMPDSWebCodecs(module, {
 
   function bytesIntoWasm(bytes, callback) {
     const ptr = module._malloc(bytes.length || 1);
-    if (!ptr) throw new Error("WASM allocation failed");
+    if (!ptr) throw new Error(`WASM allocation failed: ${bytes.length || 1} bytes`);
     try {
       module.HEAPU8.set(bytes, ptr);
       return callback(ptr);
@@ -43,12 +43,12 @@ export function installMPDSWebCodecs(module, {
 
   function sessionFor(id) {
     const session = sessions.get(id);
-    if (!session) throw new Error("unknown WebCodecs session");
+    if (!session) throw new Error(`unknown WebCodecs session: ${id}`);
     return session;
   }
 
   function create(id) {
-    if (sessions.has(id)) throw new Error("duplicate WebCodecs session");
+    if (sessions.has(id)) throw new Error(`duplicate WebCodecs session: ${id}`);
     const session = { kind: "decoder", decoder: null, generation: 0,
       copies: new Set(), failed: false };
     sessions.set(id, session);
@@ -69,9 +69,9 @@ export function installMPDSWebCodecs(module, {
             const width = rect.width;
             const height = rect.height;
             if (!Number.isSafeInteger(frame.timestamp))
-              throw new Error("WebCodecs output timestamp is not a safe integer");
+              throw new Error(`WebCodecs output timestamp is not a safe integer: ${frame.timestamp}`);
             if (width <= 0 || height <= 0 || width > 65536 || height > 65536)
-              throw new Error("invalid decoded frame dimensions");
+              throw new Error(`invalid decoded frame dimensions: ${width}x${height}`);
             // WebCodecs owns colorspace conversion; MPDS carries RGBA bytes
             // without interpreting native YUV planes or guessing matrices.
             const bytes = new Uint8Array(width * height * 4);
@@ -100,7 +100,7 @@ export function installMPDSWebCodecs(module, {
                          codec = "avc1.4d001f") {
     if (!VideoEncoderClass || !VideoFrameClass)
       throw new Error("WebCodecs VideoEncoder/VideoFrame unavailable");
-    if (sessions.has(id)) throw new Error("duplicate WebCodecs session");
+    if (sessions.has(id)) throw new Error(`duplicate WebCodecs session: ${id}`);
     const config = { codec,
       width, height,
       latencyMode: "quality",
@@ -153,9 +153,9 @@ export function installMPDSWebCodecs(module, {
   function encode(id, data, timestamp, keyframe) {
     const session = sessionFor(id);
     if (session.kind !== "encoder" || session.failed)
-      throw new Error("WebCodecs encoder unavailable or failed");
+      throw new Error(`WebCodecs encoder unavailable or failed: session=${id}, kind=${session.kind}, failed=${session.failed}`);
     if (!Number.isSafeInteger(timestamp))
-      throw new RangeError("invalid WebCodecs encoder timestamp");
+      throw new RangeError(`invalid WebCodecs encoder timestamp: ${timestamp}`);
     const { width, height } = session.config;
     const frame = new VideoFrameClass(new Uint8Array(data), {
       format: "RGBA", codedWidth: width, codedHeight: height, timestamp,
@@ -169,12 +169,12 @@ export function installMPDSWebCodecs(module, {
 
   function parseCodecIdentifier(codec) {
     if (typeof codec !== "string" || codec.length === 0)
-      throw new TypeError("invalid WebCodecs codec identifier");
+      throw new TypeError(`invalid WebCodecs codec identifier: ${String(codec)}`);
     const separator = codec.indexOf(".");
     const sampleEntry = separator < 0 ? codec : codec.substring(0, separator);
     const parameters = separator < 0 ? "" : codec.substring(separator + 1);
     if (sampleEntry.length === 0 || separator < 0 || parameters.length === 0)
-      throw new TypeError("invalid WebCodecs codec identifier");
+      throw new TypeError(`invalid WebCodecs codec identifier: ${codec}`);
     return { sampleEntry, parameters };
   }
 
@@ -185,24 +185,24 @@ export function installMPDSWebCodecs(module, {
     session.av1 = null;
     if (identifier.sampleEntry === "avc1") {
       if (description.length < 7 || description[0] !== 1)
-        throw new Error("invalid H.264 avcC decoder configuration");
+        throw new Error(`invalid H.264 avcC decoder configuration: ${codec} (${description.length} bytes)`);
       // AVC configuration selects MP4-native length-prefixed NAL units.
       config.description = new Uint8Array(description).buffer;
     } else if (identifier.sampleEntry === "hvc1") {
       if (description.length < 23 || description[0] !== 1)
-        throw new Error("invalid HEVC hvcC decoder configuration");
+        throw new Error(`invalid HEVC hvcC decoder configuration: ${codec} (${description.length} bytes)`);
       // Canonical HEVC sample format: hvcC and length-prefixed access
       // units, as required by the HEVC WebCodecs registration.
       config.description = new Uint8Array(description).buffer;
     }
     else if (identifier.sampleEntry === "av01") {
       if (description.length < 4 || description[0] !== 0x81)
-        throw new Error("invalid AV1 av1C configuration");
+        throw new Error(`invalid AV1 av1C configuration: ${codec} (${description.length} bytes)`);
       session.av1 = new Uint8Array(description).slice(4);
       // AV1 WebCodecs registration disallows decoder description.
       // AV1 temporal units are OBU streams, not NAL access units.
     } else {
-      throw new Error("WebCodecs bridge does not support decoder codec " + codec);
+      throw new Error("WebCodecs bridge does not support decoder codec: " + codec);
     }
     if (width > 0) config.codedWidth = width;
     if (height > 0) config.codedHeight = height;
@@ -211,9 +211,9 @@ export function installMPDSWebCodecs(module, {
 
   function decode(id, data, timestamp, keyframe) {
     const session = sessionFor(id);
-    if (session.failed) throw new Error("WebCodecs decoder has failed");
+    if (session.failed) throw new Error(`WebCodecs decoder has failed: session=${id}`);
     if (!Number.isSafeInteger(timestamp))
-      throw new RangeError("WebCodecs timestamp is not a safe integer");
+      throw new RangeError(`WebCodecs timestamp is not a safe integer: ${timestamp}`);
     const chunk = new EncodedVideoChunkClass({
       type: keyframe ? "key" : "delta",
       timestamp,
