@@ -27,6 +27,7 @@ class WebCodecsImage final : public Image {
     }
 
     std::shared_ptr<const Tensor> to_tensor() const override;
+    std::shared_ptr<const Image> reformat(ImageFormat target) const override;
 
     std::span<const std::uint8_t> rgba_bytes() const noexcept {
         return *pixels_;

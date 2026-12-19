@@ -50,6 +50,12 @@ std::shared_ptr<const Tensor> detail::WebCodecsImage::to_tensor() const {
                            std::to_string(static_cast<int>(format_)));
 }
 
+std::shared_ptr<const Image> detail::WebCodecsImage::reformat(ImageFormat target) const {
+    if (target == ImageFormat::RGB24 || target == ImageFormat::GRAY8)
+        return std::make_shared<WebCodecsImage>(pixels_, width_, height_, target);
+    return Image::reformat(target);
+}
+
 struct EncoderInput {
     VideoFrame frame;
     bool key_frame = false;

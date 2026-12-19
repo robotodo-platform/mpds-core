@@ -53,7 +53,7 @@ foreach(source IN LISTS MPDS_CONSUMER_SOURCES)
     # TODO: Restore H.265 coverage after the x265 CPU-dispatch portability
     # issue is resolved and validated on Orin:
     # https://github.com/Multicorewareinc/x265/issues/735
-    foreach(codec_case IN ITEMS json arraycodec h264 av1 av1-preference jpeg x264-timing)
+    foreach(codec_case IN ITEMS json arraycodec h264 av1 av1-preference jpeg yuv x264-timing)
       add_test(NAME "${target}_${codec_case}" COMMAND ${target} "${codec_case}")
       set_tests_properties("${target}_${codec_case}" PROPERTIES
         SKIP_RETURN_CODE 77 LABELS integration)

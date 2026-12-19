@@ -324,6 +324,85 @@ void run_av1_auto_preference_roundtrip() {
                                {1000, 1, 1, 1, 1}, 67, 0);
 }
 
+void run_yuv_planar_roundtrip() {
+    constexpr std::uint32_t width = 64, height = 48;
+    const TensorDType u8{TensorDTypeCode::UInt, 8, 1};
+    for (const auto format : {ImageFormat::YUV420P, ImageFormat::NV12}) {
+        auto file = std::make_shared<utils::MemoryFile>();
+        CreateOptions create;
+        create.spec.columns.emplace(
+            "camera", ImageSpec{.shape = std::vector<std::size_t>{height, width}, .format = format});
+        create.column_options["camera"] = {.time_base = Timestamp(1, 25)};
+        auto writer = create_dataset(file, std::move(create));
+        for (int i = 0; i < 3; ++i) {
+            const std::uint8_t y_val = static_cast<std::uint8_t>(60 + i * 50);
+            // Use padded row strides to exercise multi-plane strided wrapping.
+            constexpr std::size_t y_stride = width + 16;
+            Bytes y_bytes(y_stride * height, 0xee);
+            for (std::uint32_t r = 0; r < height; ++r)
+                std::fill_n(y_bytes.data() + r * y_stride, width, y_val);
+            auto y = Tensor::from_buffer(Buffer::from_vector(std::move(y_bytes)), u8,
+                                         {height, width},
+                                         std::vector<std::int64_t>{static_cast<std::int64_t>(y_stride), 1});
+            std::shared_ptr<const Image> img;
+            if (format == ImageFormat::NV12) {
+                constexpr std::size_t uv_stride = width + 16;
+                Bytes uv_bytes(uv_stride * (height / 2), 0xee);
+                for (std::uint32_t r = 0; r < height / 2; ++r)
+                    std::fill_n(uv_bytes.data() + r * uv_stride, width, 128);
+                auto uv = Tensor::from_buffer(
+                    Buffer::from_vector(std::move(uv_bytes)), u8, {height / 2, width / 2, 2},
+                    std::vector<std::int64_t>{static_cast<std::int64_t>(uv_stride), 2, 1});
+                img = Image::from_planes({y, uv}, ImageFormat::NV12);
+            } else {
+                constexpr std::size_t c_stride = width / 2 + 8;
+                Bytes u_bytes(c_stride * (height / 2), 0xee);
+                Bytes v_bytes(c_stride * (height / 2), 0xee);
+                for (std::uint32_t r = 0; r < height / 2; ++r) {
+                    std::fill_n(u_bytes.data() + r * c_stride, width / 2, 128);
+                    std::fill_n(v_bytes.data() + r * c_stride, width / 2, 128);
+                }
+                auto u = Tensor::from_buffer(
+                    Buffer::from_vector(std::move(u_bytes)), u8, {height / 2, width / 2},
+                    std::vector<std::int64_t>{static_cast<std::int64_t>(c_stride), 1});
+                auto v = Tensor::from_buffer(
+                    Buffer::from_vector(std::move(v_bytes)), u8, {height / 2, width / 2},
+                    std::vector<std::int64_t>{static_cast<std::int64_t>(c_stride), 1});
+                img = Image::from_planes({y, u, v}, ImageFormat::YUV420P);
+            }
+            writer->write_sample({Timestamp(i, 25), "camera", std::move(img)}).get();
+        }
+        writer->close().get();
+
+        auto reader = open_dataset(file);
+        auto samples = reader->read_samples();
+        for (int i = 0; i < 3; ++i) {
+            auto sample = samples.next().get();
+            assert(sample && sample->coord == Timestamp(i, 25));
+            const auto& img = std::get<std::shared_ptr<const Image>>(sample->value);
+            assert(img->format() == format);
+            assert(img->width() == width && img->height() == height);
+            auto planes = img->planes();
+            assert(planes.size() == (format == ImageFormat::YUV420P ? 3u : 2u));
+            const auto y_packed = planes[0]->to_buffer();
+            assert(y_packed.size() == width * height);
+            const int expected_y = 60 + i * 50;
+            assert(std::abs(int(y_packed.bytes()[width * (height / 2) + width / 2]) - expected_y) <= 12);
+            const auto full = img->to_buffer();
+            assert(full.size() == width * height * 3 / 2);
+            // On-demand GStreamerImage::reformat() to RGB24.
+            auto rgb = img->reformat(ImageFormat::RGB24);
+            assert(rgb->format() == ImageFormat::RGB24);
+            assert(rgb->width() == width && rgb->height() == height);
+            auto rgb_tensor = rgb->to_tensor();
+            assert(rgb_tensor->shape().size() == 3 && rgb_tensor->shape()[2] == 3);
+            assert(img->reformat(format)->format() == format);
+        }
+        assert(!samples.next().get());
+        reader->close().get();
+    }
+}
+
 } // namespace
 
 void test_main(int argc, char** argv) {
@@ -332,6 +411,7 @@ void test_main(int argc, char** argv) {
         run_arraycodec_roundtrip();
         for (const auto& format : image_formats())
             run_image_format_roundtrip(format);
+        run_yuv_planar_roundtrip();
         return;
     }
     assert(argc == 2);
@@ -346,6 +426,10 @@ void test_main(int argc, char** argv) {
     }
     if (selected == "av1-preference") {
         run_av1_auto_preference_roundtrip();
+        return;
+    }
+    if (selected == "yuv") {
+        run_yuv_planar_roundtrip();
         return;
     }
     if (selected == "nvh264" || selected == "nvh265" || selected == "nvav1") {

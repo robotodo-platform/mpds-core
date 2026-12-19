@@ -220,13 +220,71 @@ void test_main(int, char**) {
     assert(std::vector<std::uint8_t>(gray_bytes.begin(), gray_bytes.end()) ==
            std::vector<std::uint8_t>({16, 32, 64, 235}));
 
-    // Planar formats remain images; their canonical Buffer is not forced into one Tensor.
+    // Planar formats remain images; their canonical Buffer is not forced into one Tensor,
+    // while to_planes() exposes spatial per-plane Tensor views.
     for (auto format : {ImageFormat::YUV420P, ImageFormat::NV12}) {
-        auto planar =
-            Image::from_buffer(Buffer::from_vector({16, 81, 235, 16, 90, 240}), 2, 2, format);
+        auto raw = Buffer::from_vector({16, 81, 235, 16, 90, 240});
+        auto planar = Image::from_buffer(raw, 2, 2, format);
         assert(planar->format() == format);
         assert(planar->to_buffer().size() == 6);
+        assert(planar->to_buffer().data() == raw.data()); // zero-copy contiguous roundtrip
+        auto planes = planar->planes();
+        assert(planes.size() == (format == ImageFormat::YUV420P ? 3u : 2u));
+        assert(planes[0]->shape().size() == 2 && planes[0]->shape()[0] == 2 &&
+               planes[0]->shape()[1] == 2);
+        if (format == ImageFormat::NV12) {
+            assert(planes[1]->shape().size() == 3 && planes[1]->shape()[0] == 1 &&
+                   planes[1]->shape()[1] == 1 && planes[1]->shape()[2] == 2);
+        } else {
+            assert(planes[1]->shape().size() == 2 && planes[1]->shape()[0] == 1 &&
+                   planes[1]->shape()[1] == 1);
+            assert(planes[2]->shape().size() == 2 && planes[2]->shape()[0] == 1 &&
+                   planes[2]->shape()[1] == 1);
+        }
+        assert(planar->reformat(format)->format() == format);
+        rejects([&] { (void)planar->reformat(ImageFormat::RGB24); });
         rejects([&] { (void)planar->to_tensor(); });
+    }
+
+    // Strided planar construction via Image::from_planes() preserves native plane strides.
+    {
+        auto y_buf = Buffer::from_vector({10, 20, 0xee, 0xee, 30, 40, 0xee, 0xee});
+        auto uv_buf = Buffer::from_vector({128, 129, 0xee, 0xee});
+        auto y = Tensor::from_buffer(y_buf, u8, {2, 2}, std::vector<std::int64_t>{4, 1});
+        auto uv = Tensor::from_buffer(uv_buf, u8, {1, 1, 2}, std::vector<std::int64_t>{4, 2, 1});
+        auto nv12 = Image::from_planes({y, uv}, ImageFormat::NV12);
+        assert(nv12->width() == 2 && nv12->height() == 2 && nv12->format() == ImageFormat::NV12);
+        assert(nv12->planes().size() == 2);
+        const auto packed_nv12 = nv12->to_buffer();
+        const auto b = packed_nv12.bytes();
+        assert(Bytes(b.begin(), b.end()) == Bytes({10, 20, 30, 40, 128, 129}));
+    }
+
+    // Non-contiguous CPU views (#12): BGR->RGB, RGBA->RGB slice, CHW->HWC, and size-1 dims.
+    {
+        // BGR->RGB (negative channel stride: frame[:, :, ::-1])
+        auto bgr = Tensor::from_buffer(Buffer::from_vector({3, 2, 1, 6, 5, 4}), u8, {1, 2, 3},
+                                       std::vector<std::int64_t>{6, 3, -1}, 2);
+        auto rgb_from_bgr = Image::from_tensor(bgr, ImageFormat::RGB24);
+        const auto bgr_buf = rgb_from_bgr->to_buffer();
+        assert(Bytes(bgr_buf.bytes().begin(), bgr_buf.bytes().end()) ==
+               Bytes({1, 2, 3, 4, 5, 6}));
+
+        // RGBA slice dropping alpha (rgba[:, :, :3]: pixel stride 4 != 3)
+        auto rgba_slice =
+            Tensor::from_buffer(Buffer::from_vector({1, 2, 3, 255, 4, 5, 6, 255}), u8, {1, 2, 3},
+                                std::vector<std::int64_t>{8, 4, 1});
+        auto rgb_from_rgba = Image::from_tensor(rgba_slice, ImageFormat::RGB24);
+        const auto rgba_buf = rgb_from_rgba->to_buffer();
+        assert(Bytes(rgba_buf.bytes().begin(), rgba_buf.bytes().end()) ==
+               Bytes({1, 2, 3, 4, 5, 6}));
+
+        // Size-1 height with stride[0] == 0 (zero-copy)
+        auto one_row_buf = Buffer::from_vector({10, 20, 30, 40, 50, 60});
+        auto one_row =
+            Tensor::from_buffer(one_row_buf, u8, {1, 2, 3}, std::vector<std::int64_t>{0, 3, 1});
+        auto one_row_img = Image::from_tensor(one_row, ImageFormat::RGB24);
+        assert(export_tensor(*one_row_img->to_tensor())->dl_tensor.data == one_row_buf.data());
     }
 
     rejects([&] { (void)TensorImage(*padded, ImageFormat::GRAY8); });
@@ -289,7 +347,19 @@ void test_main(int, char**) {
 
     auto cuda_planar = Buffer::wrap(device_owner, reinterpret_cast<void*>(0x3000), 6,
                                     DeviceSpec{DeviceType::CUDA, 0});
-    rejects([&] { (void)Image::from_buffer(cuda_planar, 2, 2, ImageFormat::YUV420P); });
+    auto cuda_yuv = Image::from_buffer(cuda_planar, 2, 2, ImageFormat::YUV420P);
+    assert(cuda_yuv->width() == 2 && cuda_yuv->height() == 2 &&
+           cuda_yuv->format() == ImageFormat::YUV420P);
+    auto cuda_yuv_planes = cuda_yuv->planes();
+    assert(cuda_yuv_planes.size() == 3);
+    assert(export_tensor(*cuda_yuv_planes[0])->dl_tensor.device.device_type == kDLCUDA);
+    assert(export_tensor(*cuda_yuv_planes[1])->dl_tensor.device.device_type == kDLCUDA);
+    assert(export_tensor(*cuda_yuv_planes[2])->dl_tensor.device.device_type == kDLCUDA);
+    rejects([&] { (void)cuda_yuv->to_buffer(); });
+    // Non-contiguous CUDA tensor must still be rejected explicitly.
+    auto cuda_noncontig = Tensor::from_buffer(
+        cuda, u8, {2, 2, 3}, std::vector<std::int64_t>{16, 4, 1});
+    rejects([&] { (void)Image::from_tensor(cuda_noncontig, ImageFormat::RGB24); });
     rejects([&] { (void)cuda.bytes(); });
     rejects([&] { (void)(cuda == cuda); });
 

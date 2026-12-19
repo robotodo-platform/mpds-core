@@ -32,15 +32,24 @@ class Image {
     virtual std::uint32_t width() const noexcept = 0;
     virtual std::uint32_t height() const noexcept = 0;
     // A single-tensor view is available for packed GRAY8 and RGB24 images.
-    // Planar formats deliberately do not pretend to be one tensor.
+    // Planar formats deliberately do not pretend to be one tensor; use planes().
     virtual std::shared_ptr<const Tensor> to_tensor() const = 0;
+    // Per-plane spatial tensor views on the image's native device:
+    // 1 plane for GRAY8/RGB24, 2 planes for NV12 ([H, W], [H/2, W/2, 2]),
+    // 3 planes for YUV420P ([H, W], [H/2, W/2], [H/2, W/2]).
+    virtual std::vector<std::shared_ptr<const Tensor>> planes() const;
     // Canonical packed CPU bytes in the image's declared format.
     virtual Buffer to_buffer() const;
+    // On-demand pixel format conversion (implemented by codec-backed images).
+    virtual std::shared_ptr<const Image> reformat(ImageFormat target) const;
 
     static std::shared_ptr<const Image>
     from_tensor(const Tensor& tensor, std::optional<ImageFormat> format = std::nullopt);
     static std::shared_ptr<const Image>
     from_tensor(std::shared_ptr<const Tensor> tensor,
+                std::optional<ImageFormat> format = std::nullopt);
+    static std::shared_ptr<const Image>
+    from_planes(std::vector<std::shared_ptr<const Tensor>> planes,
                 std::optional<ImageFormat> format = std::nullopt);
     static std::shared_ptr<const Image> from_buffer(Buffer buffer, std::uint32_t width,
                                                     std::uint32_t height, ImageFormat format);
@@ -52,6 +61,8 @@ class TensorImage final : public Image {
                 std::size_t row_stride = 0);
     TensorImage(const Tensor& tensor, std::optional<ImageFormat> format = std::nullopt);
     TensorImage(std::shared_ptr<const Tensor> tensor,
+                std::optional<ImageFormat> format = std::nullopt);
+    TensorImage(std::vector<std::shared_ptr<const Tensor>> planes,
                 std::optional<ImageFormat> format = std::nullopt);
 
     ImageFormat format() const noexcept override {
@@ -67,14 +78,17 @@ class TensorImage final : public Image {
     }
 
     std::shared_ptr<const Tensor> to_tensor() const override;
+    std::vector<std::shared_ptr<const Tensor>> planes() const override;
+    std::shared_ptr<const Image> reformat(ImageFormat target) const override;
 
   private:
-    void init_from_tensor(const Tensor& tensor, std::optional<ImageFormat> format);
-    Buffer data_;
-    std::shared_ptr<const Tensor> source_tensor_;
+    void init_from_tensor(const Tensor& tensor, std::shared_ptr<const Tensor> owned,
+                          std::optional<ImageFormat> format);
+    void init_from_planes(std::vector<std::shared_ptr<const Tensor>> planes,
+                          std::optional<ImageFormat> format);
+    std::vector<std::shared_ptr<const Tensor>> planes_;
     std::uint32_t width_, height_;
     ImageFormat format_;
-    std::size_t stride_;
 };
 
 struct ImageSpec {

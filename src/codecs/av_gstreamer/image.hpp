@@ -27,7 +27,8 @@ class GStreamerImage final : public Image {
     }
 
     std::shared_ptr<const Tensor> to_tensor() const override;
-    Buffer to_buffer() const override;
+    std::vector<std::shared_ptr<const Tensor>> planes() const override;
+    std::shared_ptr<const Image> reformat(ImageFormat target) const override;
 
   private:
     friend GstSample* native_image_sample(const Image&) noexcept;
