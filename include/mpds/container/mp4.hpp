@@ -125,6 +125,7 @@ class MP4Container final {
     std::vector<Timestamp> origins_;
     std::uint32_t movie_timescale_ = 1;
     void configure_track(TrackIndex, const codecs::CodecConfig&);
+    bool decode_order_is_presentation_order(TrackIndex track_index) const;
     void ensure_pts_index(TrackIndex track_index);
     void ensure_sync_index(TrackIndex track_index);
 };

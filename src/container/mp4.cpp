@@ -1005,6 +1005,11 @@ void MP4Container::write_sample(TrackIndex index, Packet s, u32 description) {
     sync_index_ready_[i] = false;
 }
 
+bool MP4Container::decode_order_is_presentation_order(TrackIndex index) const {
+    return mode_ == Mode::Read &&
+           !gf_isom_has_time_offset(backend_->file, static_cast<u32>(index + 1));
+}
+
 void MP4Container::ensure_pts_index(TrackIndex index) {
     if (index >= infos_.size())
         throw std::out_of_range("unknown track index: " + std::to_string(index) + " (tracks=" +
@@ -1028,7 +1033,8 @@ void MP4Container::ensure_pts_index(TrackIndex index) {
             built.emplace_back(sample_time(info.DTS, info.CTS_Offset, origins_[index]), n);
         }
         backend_->io.check_io();
-        std::sort(built.begin(), built.end());
+        if (!decode_order_is_presentation_order(index))
+            std::sort(built.begin(), built.end());
         entries.swap(built);
         sorted_indices_[index] = true;
     } else if (!sorted_indices_[index]) {
@@ -1084,6 +1090,17 @@ utils::Fraction MP4Container::presentation_time(TrackIndex track, std::size_t sa
 std::pair<utils::Fraction, std::size_t>
 MP4Container::presentation_sample_at(TrackIndex track, std::size_t presentation_index) {
     std::lock_guard lock(mutex_);
+    if (track >= infos_.size())
+        throw std::out_of_range("unknown track index: " + std::to_string(track) + " (tracks=" +
+                                std::to_string(infos_.size()) + ")");
+    if (!shared_index_ && !sorted_indices_[track] && decode_order_is_presentation_order(track)) {
+        const auto count = count_samples(track);
+        if (presentation_index >= count)
+            throw std::out_of_range("MP4 presentation-order index out of range: " +
+                                    std::to_string(presentation_index) +
+                                    " (size=" + std::to_string(count) + ")");
+        return {presentation_time(track, presentation_index), presentation_index};
+    }
     ensure_pts_index(track);
     const auto& entries = shared_index_ ? shared_index_->pts[track] : indices_[track];
     if (presentation_index >= entries.size())
@@ -1098,6 +1115,27 @@ std::size_t MP4Container::presentation_index_bound(TrackIndex track,
                                                    utils::Fraction timestamp,
                                                    bool upper, std::size_t first) {
     std::lock_guard lock(mutex_);
+    if (track >= infos_.size())
+        throw std::out_of_range("unknown track index: " + std::to_string(track) + " (tracks=" +
+                                std::to_string(infos_.size()) + ")");
+    if (!shared_index_ && !sorted_indices_[track] && decode_order_is_presentation_order(track)) {
+        const auto count = count_samples(track);
+        if (first > count)
+            throw std::out_of_range("MP4 presentation-order index out of range: " +
+                                    std::to_string(first) +
+                                    " (size=" + std::to_string(count) + ")");
+        std::size_t lo = first;
+        std::size_t hi = count;
+        while (lo < hi) {
+            const auto mid = lo + (hi - lo) / 2;
+            const auto mid_ts = presentation_time(track, mid);
+            if (upper ? (timestamp < mid_ts) : !(mid_ts < timestamp))
+                hi = mid;
+            else
+                lo = mid + 1;
+        }
+        return lo;
+    }
     ensure_pts_index(track);
     const auto& entries = shared_index_ ? shared_index_->pts[track] : indices_[track];
     const auto scale = infos_[track].timescale;
