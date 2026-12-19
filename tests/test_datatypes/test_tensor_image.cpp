@@ -262,10 +262,12 @@ void test_main(int, char**) {
 
     // Non-contiguous CPU views (#12): BGR->RGB, RGBA->RGB slice, CHW->HWC, and size-1 dims.
     {
-        // BGR->RGB (negative channel stride: frame[:, :, ::-1])
+        // BGR->RGB (negative channel stride: frame[:, :, ::-1]) is retained zero-copy
+        // in TensorImage and packed lazily by to_buffer() / codecs.
         auto bgr = Tensor::from_buffer(Buffer::from_vector({3, 2, 1, 6, 5, 4}), u8, {1, 2, 3},
                                        std::vector<std::int64_t>{6, 3, -1}, 2);
         auto rgb_from_bgr = Image::from_tensor(bgr, ImageFormat::RGB24);
+        assert(rgb_from_bgr->to_tensor() == bgr);
         const auto bgr_buf = rgb_from_bgr->to_buffer();
         assert(Bytes(bgr_buf.bytes().begin(), bgr_buf.bytes().end()) ==
                Bytes({1, 2, 3, 4, 5, 6}));
@@ -275,6 +277,7 @@ void test_main(int, char**) {
             Tensor::from_buffer(Buffer::from_vector({1, 2, 3, 255, 4, 5, 6, 255}), u8, {1, 2, 3},
                                 std::vector<std::int64_t>{8, 4, 1});
         auto rgb_from_rgba = Image::from_tensor(rgba_slice, ImageFormat::RGB24);
+        assert(rgb_from_rgba->to_tensor() == rgba_slice);
         const auto rgba_buf = rgb_from_rgba->to_buffer();
         assert(Bytes(rgba_buf.bytes().begin(), rgba_buf.bytes().end()) ==
                Bytes({1, 2, 3, 4, 5, 6}));
@@ -356,10 +359,13 @@ void test_main(int, char**) {
     assert(export_tensor(*cuda_yuv_planes[1])->dl_tensor.device.device_type == kDLCUDA);
     assert(export_tensor(*cuda_yuv_planes[2])->dl_tensor.device.device_type == kDLCUDA);
     rejects([&] { (void)cuda_yuv->to_buffer(); });
-    // Non-contiguous CUDA tensor must still be rejected explicitly.
+    // Non-contiguous CUDA tensor is accepted zero-copy at Image construction.
     auto cuda_noncontig = Tensor::from_buffer(
         cuda, u8, {2, 2, 3}, std::vector<std::int64_t>{16, 4, 1});
-    rejects([&] { (void)Image::from_tensor(cuda_noncontig, ImageFormat::RGB24); });
+    auto cuda_noncontig_img = Image::from_tensor(cuda_noncontig, ImageFormat::RGB24);
+    assert(cuda_noncontig_img->to_tensor() == cuda_noncontig);
+    assert(export_tensor(*cuda_noncontig_img->to_tensor())->dl_tensor.device.device_type == kDLCUDA);
+    rejects([&] { (void)cuda_noncontig_img->to_buffer(); });
     rejects([&] { (void)cuda.bytes(); });
     rejects([&] { (void)(cuda == cuda); });
 

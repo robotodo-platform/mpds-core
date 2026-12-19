@@ -651,6 +651,12 @@ struct ImagePlaneView {
     std::size_t row_stride;
     std::size_t row_bytes;
     std::size_t rows;
+    std::size_t cols;
+    std::size_t channels;
+    bool row_packed = true;
+    std::int64_t s0 = 0;
+    std::int64_t s1 = 0;
+    std::int64_t s2 = 0;
 };
 
 struct ImagePlanes {
@@ -680,14 +686,9 @@ ImagePlanes extract_image_planes(const mpds::Image& image) {
         const auto cols = static_cast<std::size_t>(view.shape[1]);
         const auto channels = view.ndim == 3 ? static_cast<std::size_t>(view.shape[2]) : 1u;
         const auto row_bytes = cols * channels;
-        const auto row_stride =
-            (view.strides && rows > 1) ? static_cast<std::size_t>(view.strides[0]) : row_bytes;
-        if (row_stride > G_MAXINT || row_stride < row_bytes)
-            throw std::invalid_argument("GStreamer plane row stride is invalid: " +
-                                        std::to_string(row_stride));
-        const auto size = (rows - 1) * row_stride + row_bytes;
-        const auto* address = reinterpret_cast<const void*>(
-            reinterpret_cast<std::uintptr_t>(view.data) + view.byte_offset);
+        if (row_bytes > static_cast<std::size_t>(G_MAXINT))
+            throw std::invalid_argument("GStreamer plane row width exceeds integer range: " +
+                                        std::to_string(row_bytes));
         DeviceSpec device;
         if (view.device.device_type == kDLCPU)
             device = {DeviceType::CPU, view.device.device_id};
@@ -701,18 +702,132 @@ ImagePlanes extract_image_planes(const mpds::Image& image) {
             result.device = device;
         else if (device != result.device)
             throw std::invalid_argument("Image planes must reside on the same device");
-        result.planes.push_back(
-            {Buffer::wrap(std::move(managed), address, size, device), row_stride, row_bytes, rows});
+
+        bool row_packed = true;
+        std::size_t row_stride = row_bytes;
+        std::int64_t s0 = static_cast<std::int64_t>(row_bytes);
+        std::int64_t s1 = static_cast<std::int64_t>(channels);
+        std::int64_t s2 = 1;
+        if (view.strides) {
+            s0 = view.strides[0];
+            s1 = view.strides[1];
+            s2 = view.ndim == 3 ? view.strides[2] : 1;
+            const bool channel_ok = (channels == 1) || (s2 == 1);
+            const bool pixel_ok = (cols == 1) || (s1 == static_cast<std::int64_t>(channels));
+            const bool row_ok =
+                (rows == 1) || (s0 >= 0 && s0 <= G_MAXINT &&
+                                static_cast<std::uint64_t>(s0) >= row_bytes);
+            if (channel_ok && pixel_ok && row_ok) {
+                row_stride = rows == 1 ? row_bytes : static_cast<std::size_t>(s0);
+            } else {
+                row_packed = false;
+            }
+        }
+
+        if (!row_packed && device.type == DeviceType::CPU) {
+            // Lazily pack arbitrary-strided CPU plane into GstVideoMeta-compatible bytes.
+            auto packed = tensor->to_buffer();
+            result.planes.push_back(ImagePlaneView{
+                .buffer = std::move(packed),
+                .row_stride = row_bytes,
+                .row_bytes = row_bytes,
+                .rows = rows,
+                .cols = cols,
+                .channels = channels,
+                .row_packed = true,
+                .s0 = static_cast<std::int64_t>(row_bytes),
+                .s1 = static_cast<std::int64_t>(channels),
+                .s2 = 1,
+            });
+            continue;
+        }
+
+        const auto* address = reinterpret_cast<const void*>(
+            reinterpret_cast<std::uintptr_t>(view.data) + view.byte_offset);
+        const auto size = row_packed ? (rows - 1) * row_stride + row_bytes : rows * row_bytes;
+        result.planes.push_back(ImagePlaneView{
+            .buffer = Buffer::wrap(std::move(managed), address, size, device),
+            .row_stride = row_stride,
+            .row_bytes = row_bytes,
+            .rows = rows,
+            .cols = cols,
+            .channels = channels,
+            .row_packed = row_packed,
+            .s0 = s0,
+            .s1 = s1,
+            .s2 = s2,
+        });
     }
     return result;
 }
 
 #ifdef MPDS_HAS_GSTREAMER_CUDA
+constexpr const char* kPackU8Ptx = R"ptx(
+.version 6.5
+.target sm_50
+.address_size 64
+.visible .entry mpds_pack_u8_3d(
+    .param .u64 p_dst,
+    .param .u64 p_src,
+    .param .u32 p_rows,
+    .param .u32 p_cols,
+    .param .u32 p_channels,
+    .param .u64 p_dst_pitch,
+    .param .s64 p_s0,
+    .param .s64 p_s1,
+    .param .s64 p_s2
+) {
+    .reg .pred %p<2>;
+    .reg .b16 %rs<2>;
+    .reg .b32 %r<12>;
+    .reg .b64 %rd<16>;
+    ld.param.u64 %rd1, [p_dst];
+    ld.param.u64 %rd2, [p_src];
+    ld.param.u32 %r1, [p_rows];
+    ld.param.u32 %r2, [p_cols];
+    ld.param.u32 %r3, [p_channels];
+    ld.param.u64 %rd3, [p_dst_pitch];
+    ld.param.s64 %rd4, [p_s0];
+    ld.param.s64 %rd5, [p_s1];
+    ld.param.s64 %rd6, [p_s2];
+    mov.u32 %r4, %ctaid.x;
+    mov.u32 %r5, %ntid.x;
+    mov.u32 %r6, %tid.x;
+    mad.lo.u32 %r7, %r4, %r5, %r6;
+    mul.lo.u32 %r8, %r1, %r2;
+    mul.lo.u32 %r8, %r8, %r3;
+    setp.ge.u32 %p1, %r7, %r8;
+    @%p1 bra DONE;
+    rem.u32 %r9, %r7, %r3;
+    div.u32 %r10, %r7, %r3;
+    rem.u32 %r11, %r10, %r2;
+    div.u32 %r10, %r10, %r2;
+    cvt.u64.u32 %rd7, %r10;
+    cvt.u64.u32 %rd8, %r11;
+    cvt.u64.u32 %rd9, %r9;
+    mul.lo.s64 %rd10, %rd7, %rd4;
+    mad.lo.s64 %rd10, %rd8, %rd5, %rd10;
+    mad.lo.s64 %rd10, %rd9, %rd6, %rd10;
+    add.s64 %rd11, %rd2, %rd10;
+    ld.global.u8 %rs1, [%rd11];
+    cvt.u64.u32 %rd12, %r3;
+    mul.lo.u64 %rd13, %rd7, %rd3;
+    mad.lo.u64 %rd13, %rd8, %rd12, %rd13;
+    add.u64 %rd13, %rd13, %rd9;
+    add.u64 %rd14, %rd1, %rd13;
+    st.global.u8 [%rd14], %rs1;
+DONE:
+    ret;
+}
+)ptx";
+
 struct CudaInput {
     int device;
     GstCudaContext* context;
     GstCudaStream* stream;
     GstCudaAllocator* allocator;
+    CUmodule pack_module = nullptr;
+    CUfunction pack_kernel = nullptr;
     explicit CudaInput(int index)
         : device(index), context(gst_cuda_context_new(index)), stream(nullptr), allocator(nullptr) {
         if (!context)
@@ -731,7 +846,34 @@ struct CudaInput {
             throw std::bad_alloc();
         }
     }
+    CUfunction ensure_pack_kernel() {
+        if (pack_kernel)
+            return pack_kernel;
+        if (!gst_cuda_context_push(context))
+            throw std::runtime_error("unable to push GStreamer CUDA context for strided pack");
+        CUmodule mod = nullptr;
+        CUfunction fn = nullptr;
+        const CUresult load_rc = cuModuleLoadData(&mod, kPackU8Ptx);
+        const CUresult fn_rc =
+            load_rc == CUDA_SUCCESS ? cuModuleGetFunction(&fn, mod, "mpds_pack_u8_3d") : load_rc;
+        gst_cuda_context_pop(nullptr);
+        if (load_rc != CUDA_SUCCESS || fn_rc != CUDA_SUCCESS) {
+            if (mod) {
+                gst_cuda_context_push(context);
+                cuModuleUnload(mod);
+                gst_cuda_context_pop(nullptr);
+            }
+            throw std::runtime_error("unable to load CUDA strided-pack kernel");
+        }
+        pack_module = mod;
+        pack_kernel = fn;
+        return pack_kernel;
+    }
     ~CudaInput() {
+        if (pack_module && gst_cuda_context_push(context)) {
+            cuModuleUnload(pack_module);
+            gst_cuda_context_pop(nullptr);
+        }
         gst_object_unref(allocator);
         gst_cuda_stream_unref(stream);
         gst_object_unref(context);
@@ -784,6 +926,10 @@ GstBuffer* wrap_image(const mpds::Image& image, [[maybe_unused]] CudaInput* cuda
         bool single_allocation = true;
         std::size_t span_end = 0;
         for (std::size_t i = 0; i < planes.planes.size(); ++i) {
+            if (!planes.planes[i].row_packed) {
+                single_allocation = false;
+                break;
+            }
             const auto addr = reinterpret_cast<std::uintptr_t>(planes.planes[i].buffer.opaque_address());
             if (addr < static_cast<std::uintptr_t>(base_addr)) {
                 single_allocation = false;
@@ -823,7 +969,7 @@ GstBuffer* wrap_image(const mpds::Image& image, [[maybe_unused]] CudaInput* cuda
                                          std::to_string(planes.device.id));
             }
         } else {
-            // Separate non-contiguous CUDA plane allocations: pack into one CUDA GstMemory.
+            // Separate or arbitrary-strided CUDA plane allocations: pack into one CUDA GstMemory.
             gst_video_info_set_format(&info, gst_pixel_format(image.format()), image.width(),
                                       image.height());
             memory = gst_cuda_allocator_alloc(cuda_input->allocator, cuda_input->context,
@@ -840,20 +986,51 @@ GstBuffer* wrap_image(const mpds::Image& image, [[maybe_unused]] CudaInput* cuda
                 gst_cuda_stream_get_handle(cuda_input->stream));
             const auto dst_base = reinterpret_cast<std::uintptr_t>(dst_map.data);
             for (std::size_t i = 0; i < planes.planes.size(); ++i) {
-                CUDA_MEMCPY2D copy{};
-                copy.srcMemoryType = CU_MEMORYTYPE_DEVICE;
-                copy.srcDevice = static_cast<CUdeviceptr>(
-                    reinterpret_cast<std::uintptr_t>(planes.planes[i].buffer.opaque_address()));
-                copy.srcPitch = planes.planes[i].row_stride;
-                copy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
-                copy.dstDevice = static_cast<CUdeviceptr>(dst_base + info.offset[i]);
-                copy.dstPitch = static_cast<std::size_t>(info.stride[i]);
-                copy.WidthInBytes = planes.planes[i].row_bytes;
-                copy.Height = planes.planes[i].rows;
-                if (cuMemcpy2DAsync(&copy, cu_stream) != CUDA_SUCCESS) {
-                    gst_memory_unmap(memory, &dst_map);
-                    gst_memory_unref(memory);
-                    throw std::runtime_error("cuMemcpy2DAsync failed packing CUDA planar Image");
+                const auto& p = planes.planes[i];
+                if (p.row_packed) {
+                    CUDA_MEMCPY2D copy{};
+                    copy.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+                    copy.srcDevice = static_cast<CUdeviceptr>(
+                        reinterpret_cast<std::uintptr_t>(p.buffer.opaque_address()));
+                    copy.srcPitch = p.row_stride;
+                    copy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+                    copy.dstDevice = static_cast<CUdeviceptr>(dst_base + info.offset[i]);
+                    copy.dstPitch = static_cast<std::size_t>(info.stride[i]);
+                    copy.WidthInBytes = p.row_bytes;
+                    copy.Height = p.rows;
+                    if (cuMemcpy2DAsync(&copy, cu_stream) != CUDA_SUCCESS) {
+                        gst_memory_unmap(memory, &dst_map);
+                        gst_memory_unref(memory);
+                        throw std::runtime_error("cuMemcpy2DAsync failed packing CUDA planar Image");
+                    }
+                } else {
+                    auto fn = cuda_input->ensure_pack_kernel();
+                    auto dst_ptr = static_cast<std::uint64_t>(dst_base + info.offset[i]);
+                    auto src_ptr = static_cast<std::uint64_t>(
+                        reinterpret_cast<std::uintptr_t>(p.buffer.opaque_address()));
+                    auto rows_u32 = static_cast<std::uint32_t>(p.rows);
+                    auto cols_u32 = static_cast<std::uint32_t>(p.cols);
+                    auto ch_u32 = static_cast<std::uint32_t>(p.channels);
+                    auto dst_pitch = static_cast<std::uint64_t>(info.stride[i]);
+                    std::int64_t s0 = p.s0, s1 = p.s1, s2 = p.s2;
+                    void* params[] = {&dst_ptr, &src_ptr, &rows_u32, &cols_u32, &ch_u32,
+                                      &dst_pitch, &s0, &s1, &s2};
+                    const auto total = static_cast<std::uint64_t>(rows_u32) * cols_u32 * ch_u32;
+                    constexpr unsigned int block = 256;
+                    const auto grid = static_cast<unsigned int>((total + block - 1) / block);
+                    if (!gst_cuda_context_push(cuda_input->context)) {
+                        gst_memory_unmap(memory, &dst_map);
+                        gst_memory_unref(memory);
+                        throw std::runtime_error("unable to push CUDA context for strided pack");
+                    }
+                    const CUresult launch_rc = cuLaunchKernel(
+                        fn, grid, 1, 1, block, 1, 1, 0, cu_stream, params, nullptr);
+                    gst_cuda_context_pop(nullptr);
+                    if (launch_rc != CUDA_SUCCESS) {
+                        gst_memory_unmap(memory, &dst_map);
+                        gst_memory_unref(memory);
+                        throw std::runtime_error("CUDA strided-pack kernel launch failed");
+                    }
                 }
             }
             gst_memory_unmap(memory, &dst_map);

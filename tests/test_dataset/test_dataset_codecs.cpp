@@ -401,6 +401,42 @@ void run_yuv_planar_roundtrip() {
         assert(!samples.next().get());
         reader->close().get();
     }
+
+    // Non-contiguous BGR->RGB view (negative channel stride) encodes cleanly via lazy packing.
+    {
+        auto file = std::make_shared<utils::MemoryFile>();
+        CreateOptions create;
+        create.spec.columns.emplace(
+            "camera",
+            ImageSpec{.shape = std::vector<std::size_t>{height, width, 3},
+                      .format = ImageFormat::RGB24});
+        create.column_options["camera"] = {.time_base = Timestamp(1, 25)};
+        auto writer = create_dataset(file, std::move(create));
+        Bytes bgr_bytes(width * height * 3);
+        for (std::size_t p = 0; p < width * height; ++p) {
+            bgr_bytes[p * 3 + 0] = 30;  // B
+            bgr_bytes[p * 3 + 1] = 120; // G
+            bgr_bytes[p * 3 + 2] = 210; // R
+        }
+        auto bgr_view = Tensor::from_buffer(
+            Buffer::from_vector(std::move(bgr_bytes)), u8, {height, width, 3},
+            std::vector<std::int64_t>{static_cast<std::int64_t>(width * 3), 3, -1}, 2);
+        auto img = Image::from_tensor(bgr_view, ImageFormat::RGB24);
+        writer->write_sample({Timestamp(0, 25), "camera", std::move(img)}).get();
+        writer->close().get();
+
+        auto reader = open_dataset(file);
+        auto sample = reader->read_samples().next().get();
+        assert(sample);
+        const auto& decoded = std::get<std::shared_ptr<const Image>>(sample->value);
+        const auto rgb = decoded->to_buffer();
+        const auto px = rgb.bytes();
+        const std::size_t mid = (width * (height / 2) + width / 2) * 3;
+        assert(std::abs(int(px[mid + 0]) - 210) <= 15);
+        assert(std::abs(int(px[mid + 1]) - 120) <= 15);
+        assert(std::abs(int(px[mid + 2]) - 30) <= 15);
+        reader->close().get();
+    }
 }
 
 } // namespace

@@ -27,17 +27,6 @@ std::string image_format_name(ImageFormat format) {
     return std::to_string(static_cast<int>(format));
 }
 
-std::string format_strides(const std::int64_t* strides, int ndim) {
-    std::string out = "[";
-    for (int i = 0; i < ndim; ++i) {
-        if (i)
-            out += ", ";
-        out += std::to_string(strides[i]);
-    }
-    out += "]";
-    return out;
-}
-
 std::size_t image_buffer_size(std::uint32_t width, std::uint32_t height, ImageFormat format) {
     if (!width || !height)
         throw std::invalid_argument("Image dimensions must be positive: " + std::to_string(width) +
@@ -93,8 +82,12 @@ NormalizedPlane normalize_plane_tensor(const Tensor& tensor, std::shared_ptr<con
                                        std::uint32_t channels, ImageFormat format,
                                        std::optional<std::uint32_t> expected_height = std::nullopt,
                                        std::optional<std::uint32_t> expected_width = std::nullopt) {
+    auto* raw_managed = tensor.to_dlpack();
     std::shared_ptr<DLManagedTensorVersioned> managed(
-        tensor.to_dlpack(), [](DLManagedTensorVersioned* p) { p->deleter(p); });
+        raw_managed, [](DLManagedTensorVersioned* p) {
+            if (p && p->deleter)
+                p->deleter(p);
+        });
     const auto& view = managed->dl_tensor;
     const auto device = dlpack_device(view.device);
     if (tensor.dtype() != kUInt8) {
@@ -123,63 +116,13 @@ NormalizedPlane normalize_plane_tensor(const Tensor& tensor, std::shared_ptr<con
             std::to_string(expected_height.value_or(height)) + " (" + image_format_name(format) +
             ")");
 
-    const auto row_bytes = static_cast<std::size_t>(width) * channels;
-    if (row_bytes > static_cast<std::size_t>(std::numeric_limits<int>::max()))
-        throw std::invalid_argument("tensor image row stride exceeds supported range: " +
-                                    std::to_string(row_bytes));
-
-    auto row_stride = row_bytes;
-    bool row_packed = true;
-    if (view.strides) {
-        const bool channel_ok = (channels == 1) || (view.strides[2] == 1);
-        const bool pixel_ok =
-            (width == 1) || (view.strides[1] == static_cast<std::int64_t>(channels));
-        const bool row_ok =
-            (height == 1) ||
-            (view.strides[0] >= 0 && view.strides[0] <= std::numeric_limits<int>::max() &&
-             static_cast<std::uint64_t>(view.strides[0]) >= row_bytes);
-        if (channel_ok && pixel_ok && row_ok) {
-            row_stride = height == 1 ? row_bytes : static_cast<std::size_t>(view.strides[0]);
-        } else {
-            row_packed = false;
-        }
-    }
-
-    if (!row_packed) {
-        if (device.type != DeviceType::CPU)
-            throw UnsupportedError(
-                "repacking non-contiguous tensor image layout requires CPU storage: device=" +
-                device.serialize() + ", strides=" + format_strides(view.strides, view.ndim) +
-                ", row_bytes=" + std::to_string(row_bytes));
-        auto packed = tensor.to_buffer();
-        std::vector<std::int64_t> shape =
-            channels > 1 ? std::vector<std::int64_t>{height, width, channels}
-                         : std::vector<std::int64_t>{height, width};
-        return {Tensor::from_buffer(std::move(packed), kUInt8, std::move(shape)), width, height,
-                device};
-    }
-
     if (owned)
         return {std::move(owned), width, height, device};
 
-    const auto* first = reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(view.data) +
-                                                      view.byte_offset);
-    if (static_cast<std::size_t>(height - 1) > (SIZE_MAX - row_bytes) / row_stride)
-        throw std::overflow_error("Image row stride exceeds addressable memory: stride=" +
-                                  std::to_string(row_stride) + ", height=" +
-                                  std::to_string(height));
-    const auto size = static_cast<std::size_t>(height - 1) * row_stride + row_bytes;
-    auto wrapped = Buffer::wrap(std::move(managed), first, size, device);
-    if (channels > 1)
-        return {Tensor::from_buffer(std::move(wrapped), kUInt8, {height, width, channels},
-                                    std::vector<std::int64_t>{static_cast<std::int64_t>(row_stride),
-                                                              static_cast<std::int64_t>(channels),
-                                                              1}),
-                width, height, device};
-    return {Tensor::from_buffer(std::move(wrapped), kUInt8, {height, width},
-                                std::vector<std::int64_t>{static_cast<std::int64_t>(row_stride),
-                                                          1}),
-            width, height, device};
+    // Borrowed Tensor reference: adopt an independent DLPack handle zero-copy,
+    // preserving arbitrary (including negative or non-packed) strides and device.
+    managed.reset();
+    return {Tensor::from_dlpack(tensor.to_dlpack()), width, height, device};
 }
 
 } // namespace
