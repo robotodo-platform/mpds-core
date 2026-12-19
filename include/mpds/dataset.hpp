@@ -191,6 +191,9 @@ class Dataset {
     // Keep the dataset and iterator alive until all next() tasks complete.
     SampleIterator read_samples(Selection selection = {}, bool group_coord = false);
     CoordIterator read_coords(Selection selection = {});
+    // Minimum / maximum presentation coordinate per non-empty selected column.
+    std::map<std::string, Timestamp> min_coord(Selection selection = {});
+    std::map<std::string, Timestamp> max_coord(Selection selection = {});
 
     utils::Task<void> close();
 

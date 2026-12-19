@@ -114,10 +114,42 @@ void test_main(int, char**) {
             observed_selected[sample->key].push_back(sample->coord);
         }
         assert(observed_selected == expected_selected);
+        std::map<std::string, Timestamp> expected_min;
+        std::map<std::string, Timestamp> expected_max;
+        for (const auto& [key, coords] : expected_selected) {
+            expected_min.emplace(key, coords.front());
+            expected_max.emplace(key, coords.back());
+        }
+        assert(reader->min_coord(selection) == expected_min);
+        assert(reader->max_coord(selection) == expected_max);
     }
+    assert((reader->min_coord() == std::map<std::string, Timestamp>{
+                {"sample_image", Timestamp(0, 25)},
+                {"sample_object", Timestamp(0, 25)},
+                {"sample_tensor", Timestamp(1, 25)}}));
+    assert((reader->max_coord() == std::map<std::string, Timestamp>{
+                {"sample_image", Timestamp(3, 25)},
+                {"sample_object", Timestamp(2, 25)},
+                {"sample_tensor", Timestamp(2, 25)}}));
+    assert((reader->min_coord({.coords = Interval{std::nullopt, Timestamp(1, 25), true, false}}) ==
+            std::map<std::string, Timestamp>{
+                {"sample_image", Timestamp(0, 25)}, {"sample_object", Timestamp(0, 25)}}));
+    assert((reader->max_coord({.coords = Interval{Timestamp(2, 25), std::nullopt, true, true}}) ==
+            std::map<std::string, Timestamp>{
+                {"sample_image", Timestamp(3, 25)},
+                {"sample_object", Timestamp(2, 25)},
+                {"sample_tensor", Timestamp(2, 25)}}));
+    assert((reader->min_coord({.coords = Interval{Timestamp(5, 25), std::nullopt, true, true}})
+                .empty()));
+    assert((reader->max_coord({.coords = Interval{std::nullopt, Timestamp(0, 25), true, false}})
+                .empty()));
     rejects([&] { reader->read_coords({.keys = std::vector<std::string>{"missing"}}); });
+    rejects([&] { reader->min_coord({.keys = std::vector<std::string>{"missing"}}); });
+    rejects([&] { reader->max_coord({.keys = std::vector<std::string>{"missing"}}); });
     reader->close().get();
     rejects([&] { reader->read_samples(); });
+    rejects([&] { reader->min_coord(); });
+    rejects([&] { reader->max_coord(); });
 
     // Empty schema and declared-but-idle columns survive round-trip.
     {
@@ -128,6 +160,8 @@ void test_main(int, char**) {
         auto r = open_dataset(storage);
         assert(r->spec().serialize() == empty_schema.serialize());
         assert(!r->read_coords().next().get());
+        assert(r->min_coord().empty());
+        assert(r->max_coord().empty());
         assert(!r->userdata());
         assert(!r->read_samples().next().get());
         r->close().get();

@@ -579,6 +579,161 @@ Dataset::SampleIterator Dataset::read_samples(Selection selection, bool group_co
     return SampleIterator(CoordIterator(this, std::move(selection)), group_coord);
 }
 
+namespace {
+
+std::vector<std::string> resolve_selected_keys(
+    const DatasetSpec& spec, const std::optional<std::vector<std::string>>& requested) {
+    std::vector<std::string> keys;
+    if (requested) {
+        keys = *requested;
+    } else {
+        keys.reserve(spec.columns.size());
+        for (const auto& [name, _] : spec.columns)
+            keys.push_back(name);
+    }
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+    return keys;
+}
+
+bool is_empty_interval(const Interval& interval) {
+    const auto& [begin, end, include_begin, include_end] = interval;
+    return begin && end && (*end < *begin || (*begin == *end && (!include_begin || !include_end)));
+}
+
+} // namespace
+
+std::map<std::string, Timestamp> Dataset::min_coord(Selection selection) {
+    this->begin_operation();
+    utils::ScopeExit operation([this] { this->finish_operation(); });
+    if (this->storage_->mode() != container::MP4Container::Mode::Read)
+        throw std::logic_error("dataset is not readable: opened write-only");
+
+    const auto keys = resolve_selected_keys(this->spec_, selection.keys);
+    const auto* interval = selection.coords ? std::get_if<Interval>(&*selection.coords) : nullptr;
+    std::vector<Timestamp>* discrete = nullptr;
+    if (selection.coords) {
+        discrete = std::get_if<std::vector<Timestamp>>(&*selection.coords);
+        if (discrete) {
+            std::sort(discrete->begin(), discrete->end());
+            discrete->erase(std::unique(discrete->begin(), discrete->end()), discrete->end());
+        }
+    }
+
+    std::map<std::string, Timestamp> result;
+    const bool empty_coords =
+        (interval && is_empty_interval(*interval)) || (discrete && discrete->empty());
+    for (const auto& name : keys) {
+        const auto it = this->readers_.find(name);
+        if (it == this->readers_.end())
+            throw std::out_of_range("unknown column: " + name);
+        if (empty_coords)
+            continue;
+        const auto track = it->second->track_index();
+        const auto count = this->storage_->count_samples(track);
+        if (count == 0)
+            continue;
+        if (interval) {
+            const auto& [begin, end, include_begin, include_end] = *interval;
+            const std::size_t first = begin
+                ? this->storage_->presentation_index_bound(track, *begin, !include_begin)
+                : 0;
+            if (first >= count)
+                continue;
+            const auto ts = this->storage_->presentation_sample_at(track, first).first;
+            if (end && (include_end ? (*end < ts) : !(*end > ts)))
+                continue;
+            result.emplace(name, ts);
+        } else if (discrete) {
+            std::size_t idx = 0;
+            std::size_t di = 0;
+            while (idx < count && di < discrete->size()) {
+                const auto ts = this->storage_->presentation_sample_at(track, idx).first;
+                if ((*discrete)[di] < ts) {
+                    di = std::lower_bound(discrete->begin() + di + 1, discrete->end(), ts) -
+                         discrete->begin();
+                    if (di == discrete->size())
+                        break;
+                }
+                if ((*discrete)[di] == ts) {
+                    result.emplace(name, ts);
+                    break;
+                }
+                idx = this->storage_->presentation_index_bound(track, (*discrete)[di], false,
+                                                               idx + 1);
+            }
+        } else {
+            result.emplace(name, this->storage_->presentation_sample_at(track, 0).first);
+        }
+    }
+    return result;
+}
+
+std::map<std::string, Timestamp> Dataset::max_coord(Selection selection) {
+    this->begin_operation();
+    utils::ScopeExit operation([this] { this->finish_operation(); });
+    if (this->storage_->mode() != container::MP4Container::Mode::Read)
+        throw std::logic_error("dataset is not readable: opened write-only");
+
+    const auto keys = resolve_selected_keys(this->spec_, selection.keys);
+    const auto* interval = selection.coords ? std::get_if<Interval>(&*selection.coords) : nullptr;
+    std::vector<Timestamp>* discrete = nullptr;
+    if (selection.coords) {
+        discrete = std::get_if<std::vector<Timestamp>>(&*selection.coords);
+        if (discrete) {
+            std::sort(discrete->begin(), discrete->end());
+            discrete->erase(std::unique(discrete->begin(), discrete->end()), discrete->end());
+        }
+    }
+
+    std::map<std::string, Timestamp> result;
+    const bool empty_coords =
+        (interval && is_empty_interval(*interval)) || (discrete && discrete->empty());
+    for (const auto& name : keys) {
+        const auto it = this->readers_.find(name);
+        if (it == this->readers_.end())
+            throw std::out_of_range("unknown column: " + name);
+        if (empty_coords)
+            continue;
+        const auto track = it->second->track_index();
+        const auto count = this->storage_->count_samples(track);
+        if (count == 0)
+            continue;
+        if (interval) {
+            const auto& [begin, end, include_begin, include_end] = *interval;
+            const std::size_t last = end
+                ? this->storage_->presentation_index_bound(track, *end, include_end)
+                : count;
+            if (last == 0)
+                continue;
+            const auto ts = this->storage_->presentation_sample_at(track, last - 1).first;
+            if (begin && (include_begin ? (ts < *begin) : !(ts > *begin)))
+                continue;
+            result.emplace(name, ts);
+        } else if (discrete) {
+            std::size_t end_idx = count;
+            std::size_t di = discrete->size();
+            while (end_idx > 0 && di > 0) {
+                const auto ts = this->storage_->presentation_sample_at(track, end_idx - 1).first;
+                if ((*discrete)[di - 1] > ts) {
+                    di = std::upper_bound(discrete->begin(), discrete->begin() + di - 1, ts) -
+                         discrete->begin();
+                    if (di == 0)
+                        break;
+                }
+                if ((*discrete)[di - 1] == ts) {
+                    result.emplace(name, ts);
+                    break;
+                }
+                end_idx = this->storage_->presentation_index_bound(track, (*discrete)[di - 1], true);
+            }
+        } else {
+            result.emplace(name, this->storage_->presentation_sample_at(track, count - 1).first);
+        }
+    }
+    return result;
+}
+
 void Dataset::initialize(DatasetSpec spec,
                          const std::map<std::string, ColumnCreateOptions>& options,
                          std::optional<DeviceSpec> device, const DatasetCodecRegistry& registry) {
