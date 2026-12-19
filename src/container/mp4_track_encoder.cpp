@@ -51,7 +51,7 @@ MP4TrackEncoder::MP4TrackEncoder(MP4Container& container, std::string title,
                                  codecs::Encoder encoder, std::optional<utils::Fraction> time_base,
                                  bool time_rounding)
     : container_(container), encoder_(std::move(encoder)),
-      time_base_(time_base.value_or(utils::Fraction(1, MP4Container::DefaultTimescale))),
+      time_base_(time_base.value_or(utils::Fraction(1, MP4Container::DefaultTimescale)).reduce()),
       time_rounding_(time_rounding),
       state_changed_(std::make_shared<utils::AsyncEvent>()) {
     std::visit(

@@ -603,6 +603,77 @@ bool is_empty_interval(const Interval& interval) {
 
 } // namespace
 
+std::map<std::string, std::size_t> Dataset::count(Selection selection) {
+    this->begin_operation();
+    utils::ScopeExit operation([this] { this->finish_operation(); });
+    if (this->storage_->mode() != container::MP4Container::Mode::Read)
+        throw std::logic_error("dataset is not readable: opened write-only");
+
+    const auto keys = resolve_selected_keys(this->spec_, selection.keys);
+    const auto* interval = selection.coords ? std::get_if<Interval>(&*selection.coords) : nullptr;
+    std::vector<Timestamp>* discrete = nullptr;
+    if (selection.coords) {
+        discrete = std::get_if<std::vector<Timestamp>>(&*selection.coords);
+        if (discrete) {
+            std::sort(discrete->begin(), discrete->end());
+            discrete->erase(std::unique(discrete->begin(), discrete->end()), discrete->end());
+        }
+    }
+
+    std::map<std::string, std::size_t> result;
+    const bool empty_coords =
+        (interval && is_empty_interval(*interval)) || (discrete && discrete->empty());
+    for (const auto& name : keys) {
+        const auto it = this->readers_.find(name);
+        if (it == this->readers_.end())
+            throw std::out_of_range("unknown column: " + name);
+        if (empty_coords) {
+            result.emplace(name, 0);
+            continue;
+        }
+        const auto track = it->second->track_index();
+        const auto total = this->storage_->count_samples(track);
+        if (total == 0) {
+            result.emplace(name, 0);
+            continue;
+        }
+        if (interval) {
+            const auto& [begin, end, include_begin, include_end] = *interval;
+            const std::size_t first = begin
+                ? this->storage_->presentation_index_bound(track, *begin, !include_begin)
+                : 0;
+            const std::size_t last = end
+                ? this->storage_->presentation_index_bound(track, *end, include_end, first)
+                : total;
+            result.emplace(name, last > first ? last - first : 0);
+        } else if (discrete) {
+            std::size_t matched = 0;
+            std::size_t idx = 0;
+            std::size_t di = 0;
+            while (idx < total && di < discrete->size()) {
+                const auto ts = this->storage_->presentation_sample_at(track, idx).first;
+                if ((*discrete)[di] < ts) {
+                    di = std::lower_bound(discrete->begin() + di + 1, discrete->end(), ts) -
+                         discrete->begin();
+                    if (di == discrete->size())
+                        break;
+                }
+                if ((*discrete)[di] == ts) {
+                    ++matched;
+                    ++idx;
+                    continue;
+                }
+                idx = this->storage_->presentation_index_bound(track, (*discrete)[di], false,
+                                                               idx + 1);
+            }
+            result.emplace(name, matched);
+        } else {
+            result.emplace(name, total);
+        }
+    }
+    return result;
+}
+
 std::map<std::string, Timestamp> Dataset::min_coord(Selection selection) {
     this->begin_operation();
     utils::ScopeExit operation([this] { this->finish_operation(); });
@@ -828,8 +899,23 @@ utils::Task<void> Dataset::close() {
         if (this->writer_failed_)
             throw std::logic_error("dataset writer failed; cannot finalize");
         if (this->storage_->mode() == container::MP4Container::Mode::Write) {
+            std::vector<utils::Task<void>> flushes;
+            flushes.reserve(this->writers_.size());
             for (auto& [name, writer] : this->writers_)
-                co_await writer->flush();
+                flushes.push_back(writer->flush());
+            for (auto& flush : flushes)
+                flush.start();
+            std::exception_ptr flush_error;
+            for (auto& flush : flushes) {
+                try {
+                    co_await flush;
+                } catch (...) {
+                    if (!flush_error)
+                        flush_error = std::current_exception();
+                }
+            }
+            if (flush_error)
+                std::rethrow_exception(flush_error);
             if (this->userdata_)
                 this->storage_->set_metadata("mpds_userdata", this->userdata_->dump());
             this->storage_->finalize();

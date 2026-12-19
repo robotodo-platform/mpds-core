@@ -100,7 +100,9 @@ class MP4Container final {
         std::vector<TrackInfo> tracks;
         std::vector<Timestamp> origins;
         std::vector<std::size_t> counts;
+        std::vector<bool> decode_is_presentation;
         std::vector<std::vector<std::pair<Timestamp, std::uint32_t>>> pts;
+        std::vector<bool> all_sync;
         std::vector<std::vector<std::size_t>> sync;
         std::unordered_map<std::string, std::string> metadata;
     };
@@ -122,6 +124,7 @@ class MP4Container final {
     std::vector<bool> sorted_indices_;
     mutable std::vector<std::vector<std::size_t>> sync_indices_;
     mutable std::vector<bool> sync_index_ready_;
+    mutable std::vector<bool> all_samples_sync_;
     std::vector<Timestamp> origins_;
     std::uint32_t movie_timescale_ = 1;
     void configure_track(TrackIndex, const codecs::CodecConfig&);

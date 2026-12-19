@@ -449,26 +449,43 @@ bool independently_decodable_avc(utils::FileIO& file, std::uint64_t sample_offse
     if (avcc.size() < 5 || avcc[0] != 1)
         return false;
     const auto length_bytes = static_cast<std::size_t>((avcc[4] & 3) + 1);
+    std::array<std::uint8_t, 512> prefetched{};
+    const auto prefetch_len = std::min(sample_length, prefetched.size());
+    std::size_t prefetched_got = 0;
+    if (prefetch_len > 0) {
+        prefetched_got = file.read_at(sample_offset, std::span(prefetched.data(), prefetch_len));
+        if (prefetched_got != prefetch_len)
+            throw std::runtime_error(
+                "short FileIO read while checking AVC sync sample: offset=" +
+                std::to_string(sample_offset) + ", expected " +
+                std::to_string(prefetch_len) + ", got " + std::to_string(prefetched_got));
+    }
     std::array<std::uint8_t, 5> header{};
     std::size_t offset = 0;
     bool idr = false;
     while (offset < sample_length) {
         if (sample_length - offset <= length_bytes)
             return false;
-        auto prefix = std::span(header.data(), length_bytes + 1);
-        const auto got = file.read_at(sample_offset + offset, prefix);
-        if (got != prefix.size())
-            throw std::runtime_error(
-                "short FileIO read while checking AVC sync sample: offset=" +
-                std::to_string(sample_offset + offset) + ", expected " +
-                std::to_string(prefix.size()) + ", got " + std::to_string(got));
+        const std::uint8_t* prefix_ptr = nullptr;
+        if (offset + length_bytes + 1 <= prefetched_got) {
+            prefix_ptr = prefetched.data() + offset;
+        } else {
+            auto prefix = std::span(header.data(), length_bytes + 1);
+            const auto got = file.read_at(sample_offset + offset, prefix);
+            if (got != prefix.size())
+                throw std::runtime_error(
+                    "short FileIO read while checking AVC sync sample: offset=" +
+                    std::to_string(sample_offset + offset) + ", expected " +
+                    std::to_string(prefix.size()) + ", got " + std::to_string(got));
+            prefix_ptr = header.data();
+        }
         std::size_t length = 0;
         for (std::size_t i = 0; i < length_bytes; ++i)
-            length = (length << 8) | header[i];
+            length = (length << 8) | prefix_ptr[i];
         offset += length_bytes;
         if (length == 0 || length > sample_length - offset)
             return false;
-        const auto nal_type = header[length_bytes] & 0x1f;
+        const auto nal_type = prefix_ptr[length_bytes] & 0x1f;
         if (nal_type >= 1 && nal_type <= 5) {
             if (nal_type != 5)
                 return false;
@@ -684,6 +701,7 @@ MP4Container::MP4Container(std::shared_ptr<utils::FileIO> file, Mode mode,
         sorted_indices_.resize(infos_.size(), false);
         sync_indices_.resize(infos_.size());
         sync_index_ready_.resize(infos_.size(), false);
+        all_samples_sync_.resize(infos_.size(), false);
         backend_->io.check_io();
     } catch (...) {
         // The destructor does not run when construction throws. Release
@@ -716,10 +734,16 @@ std::shared_ptr<MP4Container> MP4Container::fork_reader() {
             const auto n = infos_.size();
             // Finish all fallible work before moving index storage.
             built->counts.reserve(n);
+            built->decode_is_presentation.reserve(n);
             built->pts.reserve(n);
+            built->all_sync.reserve(n);
             built->sync.reserve(n);
             for (TrackIndex track_index = 0; track_index < n; ++track_index) {
-                ensure_pts_index(track_index);
+                const bool no_ctts =
+                    !sorted_indices_[track_index] && decode_order_is_presentation_order(track_index);
+                built->decode_is_presentation.push_back(no_ctts);
+                if (!no_ctts)
+                    ensure_pts_index(track_index);
                 ensure_sync_index(track_index);
                 built->counts.push_back(count_samples(track_index));
             }
@@ -732,6 +756,7 @@ std::shared_ptr<MP4Container> MP4Container::fork_reader() {
             }
             for (TrackIndex track_index = 0; track_index < n; ++track_index) {
                 built->pts.push_back(std::move(indices_[track_index]));
+                built->all_sync.push_back(all_samples_sync_[track_index]);
                 built->sync.push_back(std::move(sync_indices_[track_index]));
             }
             shared_index_ = std::move(built);
@@ -790,6 +815,7 @@ TrackIndex MP4Container::add_track(const TrackInfo& info) {
     sorted_indices_.push_back(false);
     sync_indices_.emplace_back();
     sync_index_ready_.push_back(false);
+    all_samples_sync_.push_back(false);
     return track - 1;
 }
 
@@ -1003,6 +1029,7 @@ void MP4Container::write_sample(TrackIndex index, Packet s, u32 description) {
     last_decode_duration_[i] = duration;
     sorted_indices_[i] = false;
     sync_index_ready_[i] = false;
+    all_samples_sync_[i] = false;
 }
 
 bool MP4Container::decode_order_is_presentation_order(TrackIndex index) const {
@@ -1049,6 +1076,38 @@ MP4Container::find_sample_index(TrackIndex index, utils::Fraction timestamp, Sea
     if (index >= infos_.size())
         throw std::out_of_range("unknown track index: " + std::to_string(index) + " (tracks=" +
                                 std::to_string(infos_.size()) + ")");
+    const bool direct_pts =
+        shared_index_ ? shared_index_->decode_is_presentation[index]
+                      : (!sorted_indices_[index] && decode_order_is_presentation_order(index));
+    if (direct_pts) {
+        const auto count = count_samples(index);
+        if (count == 0)
+            return std::nullopt;
+        if (mode == SearchMode::Before) {
+            std::size_t lo = 0;
+            std::size_t hi = count;
+            while (lo < hi) {
+                const auto mid = lo + (hi - lo) / 2;
+                if (timestamp < presentation_time(index, mid))
+                    hi = mid;
+                else
+                    lo = mid + 1;
+            }
+            return lo == 0 ? std::nullopt : std::optional{lo - 1};
+        }
+        std::size_t lo = 0;
+        std::size_t hi = count;
+        while (lo < hi) {
+            const auto mid = lo + (hi - lo) / 2;
+            if (presentation_time(index, mid) < timestamp)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        if (lo == count || (mode == SearchMode::Exact && presentation_time(index, lo) != timestamp))
+            return std::nullopt;
+        return lo;
+    }
     ensure_pts_index(index);
     const auto& entries = shared_index_ ? shared_index_->pts[index] : indices_[index];
     const auto scale = infos_[index].timescale;
@@ -1093,7 +1152,10 @@ MP4Container::presentation_sample_at(TrackIndex track, std::size_t presentation_
     if (track >= infos_.size())
         throw std::out_of_range("unknown track index: " + std::to_string(track) + " (tracks=" +
                                 std::to_string(infos_.size()) + ")");
-    if (!shared_index_ && !sorted_indices_[track] && decode_order_is_presentation_order(track)) {
+    const bool direct_pts =
+        shared_index_ ? shared_index_->decode_is_presentation[track]
+                      : (!sorted_indices_[track] && decode_order_is_presentation_order(track));
+    if (direct_pts) {
         const auto count = count_samples(track);
         if (presentation_index >= count)
             throw std::out_of_range("MP4 presentation-order index out of range: " +
@@ -1118,7 +1180,10 @@ std::size_t MP4Container::presentation_index_bound(TrackIndex track,
     if (track >= infos_.size())
         throw std::out_of_range("unknown track index: " + std::to_string(track) + " (tracks=" +
                                 std::to_string(infos_.size()) + ")");
-    if (!shared_index_ && !sorted_indices_[track] && decode_order_is_presentation_order(track)) {
+    const bool direct_pts =
+        shared_index_ ? shared_index_->decode_is_presentation[track]
+                      : (!sorted_indices_[track] && decode_order_is_presentation_order(track));
+    if (direct_pts) {
         const auto count = count_samples(track);
         if (first > count)
             throw std::out_of_range("MP4 presentation-order index out of range: " +
@@ -1158,6 +1223,29 @@ std::size_t MP4Container::presentation_index_bound(TrackIndex track,
 
 std::vector<utils::Fraction> MP4Container::presentation_times(TrackIndex track) {
     std::lock_guard lock(mutex_);
+    if (track >= infos_.size())
+        throw std::out_of_range("unknown track index: " + std::to_string(track) + " (tracks=" +
+                                std::to_string(infos_.size()) + ")");
+    const bool direct_pts =
+        shared_index_ ? shared_index_->decode_is_presentation[track]
+                      : (!sorted_indices_[track] && decode_order_is_presentation_order(track));
+    if (direct_pts) {
+        const auto count = count_samples(track);
+        const auto track_num = static_cast<u32>(track + 1);
+        const auto scale = infos_[track].timescale;
+        const auto origin = origins_[track];
+        std::vector<utils::Fraction> result;
+        result.reserve(count);
+        GF_ISOSample info{};
+        for (u32 n = 1; n <= count; ++n) {
+            if (!gf_isom_get_sample_info_ex(backend_->file, track_num, n, nullptr, nullptr, &info))
+                throw std::runtime_error("sample info failed: track=" + std::to_string(track) +
+                                         ", sample=" + std::to_string(n - 1));
+            result.emplace_back(sample_time(info.DTS, info.CTS_Offset, origin), scale);
+        }
+        backend_->io.check_io();
+        return result;
+    }
     ensure_pts_index(track);
     const auto& entries = shared_index_ ? shared_index_->pts[track] : indices_[track];
     std::vector<utils::Fraction> result;
@@ -1195,7 +1283,55 @@ MP4Container::StoredSample MP4Container::read_sample(TrackIndex track_index,
     // There is no need to ask GPAC to resolve stsc when only one stsd entry
     // exists; keep the inexpensive single-description read path.
     u32 description = descriptions_[track_index].size() == 1 ? 1 : 0;
-    auto* sample = gf_isom_get_sample(backend_->file, track, static_cast<u32>(sample_index + 1),
+    const auto sample_num = static_cast<u32>(sample_index + 1);
+
+    // Single-allocation fast path in Read mode: query offset/metadata via
+    // gf_isom_get_sample_info_ex and read payload directly into the output vector.
+    if (mode_ == Mode::Read) {
+        GF_ISOSample info{};
+        u64 data_offset = 0;
+        if (gf_isom_get_sample_info_ex(backend_->file, track, sample_num,
+                                       description ? nullptr : &description, &data_offset,
+                                       &info) != nullptr) {
+            backend_->io.check_io();
+            if (info.dataLength == 0 || data_offset > 0) {
+                if (!description || description > descriptions_[track_index].size())
+                    throw std::runtime_error("invalid MP4 sample-description index: " +
+                                             std::to_string(description) + " (track=" +
+                                             std::to_string(track_index) + ", descriptions=" +
+                                             std::to_string(descriptions_[track_index].size()) +
+                                             ")");
+                std::vector<std::uint8_t> payload;
+                if (info.dataLength) {
+                    payload.resize(info.dataLength);
+                    const auto got = backend_->io.file->read_at(data_offset, payload);
+                    if (got != info.dataLength)
+                        throw std::runtime_error(
+                            "short FileIO read while reading MP4 sample: track=" +
+                            std::to_string(track_index) + ", sample=" +
+                            std::to_string(sample_index) + ", expected " +
+                            std::to_string(info.dataLength) + ", got " + std::to_string(got));
+                }
+                const auto dts =
+                    checked_timestamp(static_cast<__int128>(info.DTS) + origins_[track_index]);
+                const auto pts = sample_time(info.DTS, info.CTS_Offset, origins_[track_index]);
+                const auto scale = infos_[track_index].timescale;
+                Packet result{
+                    .data = std::move(payload),
+                    .timestamp = utils::Fraction(pts, scale),
+                    // MP4 has no general per-sample presentation-duration field.
+                    .duration = std::nullopt,
+                    .type = info.IsRAP != 0 ? PacketType::Key : PacketType::Delta,
+                    .decode_timestamp = utils::Fraction(dts, scale),
+                    .decode_duration = utils::Fraction(
+                        gf_isom_get_sample_duration(backend_->file, track, sample_num), scale),
+                };
+                return {.packet = std::move(result), .description_index = description};
+            }
+        }
+    }
+
+    auto* sample = gf_isom_get_sample(backend_->file, track, sample_num,
                                       description ? nullptr : &description);
     if (backend_->io.io_failure) {
         if (sample)
@@ -1252,20 +1388,54 @@ void MP4Container::ensure_sync_index(TrackIndex track_index) {
                                 " (tracks=" + std::to_string(infos_.size()) + ")");
     if (shared_index_ || sync_index_ready_[track_index])
         return;
-    std::vector<std::size_t> built;
-    const auto n = count_samples(track_index);
+    const auto track = static_cast<u32>(track_index + 1);
     const auto& descriptions = descriptions_[track_index];
     const bool single_description = descriptions.size() == 1;
+    const auto sync_mode = gf_isom_has_sync_points(backend_->file, track);
+
+    // Empty stss: no samples are sync points.
+    if (sync_mode == 2) {
+        sync_indices_[track_index].clear();
+        all_samples_sync_[track_index] = false;
+        sync_index_ready_[track_index] = true;
+        return;
+    }
+
+    bool any_avc = false;
+    if (infos_[track_index].kind == TrackKind::Video) {
+        for (u32 d = 1; d <= descriptions.size(); ++d) {
+            const auto fmt = gf_isom_get_media_subtype(backend_->file, track, d);
+            if (fmt == GF_4CC('a', 'v', 'c', '1') || fmt == GF_4CC('a', 'v', 'c', '3')) {
+                any_avc = true;
+                break;
+            }
+        }
+    }
+
+    // No stss box means every sample is a sync point. For non-AVC tracks (including
+    // all Data tracks and intra-only HEVC/AV1/MJPEG), represent this implicitly in O(1).
+    if (sync_mode == 0 && !any_avc) {
+        sync_indices_[track_index].clear();
+        all_samples_sync_[track_index] = true;
+        sync_index_ready_[track_index] = true;
+        return;
+    }
+
+    std::vector<std::size_t> built;
+    const auto n = count_samples(track_index);
+    if (sync_mode == 1)
+        built.reserve(gf_isom_get_sync_point_count(backend_->file, track));
+    else
+        built.reserve(n);
     for (std::size_t i = 0; i < n; ++i) {
-        if (gf_isom_get_sample_sync(backend_->file, static_cast<u32>(track_index + 1),
-                                    static_cast<u32>(i + 1))) {
+        if (sync_mode == 0 ||
+            gf_isom_get_sample_sync(backend_->file, track, static_cast<u32>(i + 1))) {
             u32 description = single_description ? 1 : 0;
             GF_ISOSample info{};
             u64 sample_offset = 0;
             if (!single_description &&
-                !gf_isom_get_sample_info_ex(backend_->file, static_cast<u32>(track_index + 1),
-                                            static_cast<u32>(i + 1), &description, &sample_offset,
-                                            &info))
+                !gf_isom_get_sample_info_ex(backend_->file, track, static_cast<u32>(i + 1),
+                                            &description, &sample_offset, &info))
                 throw std::runtime_error("MP4 sync sample description lookup failed: track=" +
                                          std::to_string(track_index) +
                                          ", sample=" + std::to_string(i));
@@ -1274,10 +1444,13 @@ void MP4Container::ensure_sync_index(TrackIndex track_index) {
                                          std::to_string(description) + " (track=" +
                                          std::to_string(track_index) + ", descriptions=" +
                                          std::to_string(descriptions.size()) + ")");
-            const auto format = gf_isom_get_media_subtype(
-                backend_->file, static_cast<u32>(track_index + 1), description);
             const bool avc =
-                format == GF_4CC('a', 'v', 'c', '1') || format == GF_4CC('a', 'v', 'c', '3');
+                any_avc && (single_description || [&] {
+                    const auto format =
+                        gf_isom_get_media_subtype(backend_->file, track, description);
+                    return format == GF_4CC('a', 'v', 'c', '1') ||
+                           format == GF_4CC('a', 'v', 'c', '3');
+                }());
             // An MP4 stss entry can refer to an open-GOP recovery picture,
             // not an independently decodable IDR. Without its roll/preroll
             // dependencies, beginning there silently loses requested frames.
@@ -1286,9 +1459,8 @@ void MP4Container::ensure_sync_index(TrackIndex track_index) {
                 if (!descriptions[description - 1])
                     continue;
                 if (single_description &&
-                    !gf_isom_get_sample_info_ex(backend_->file, static_cast<u32>(track_index + 1),
-                                                 static_cast<u32>(i + 1), nullptr, &sample_offset,
-                                                 &info))
+                    !gf_isom_get_sample_info_ex(backend_->file, track, static_cast<u32>(i + 1),
+                                                 nullptr, &sample_offset, &info))
                     throw std::runtime_error("AVC sync sample info failed: track=" +
                                              std::to_string(track_index) +
                                              ", sample=" + std::to_string(i));
@@ -1303,6 +1475,7 @@ void MP4Container::ensure_sync_index(TrackIndex track_index) {
     }
     backend_->io.check_io();
     sync_indices_[track_index].swap(built);
+    all_samples_sync_[track_index] = false;
     sync_index_ready_[track_index] = true;
 }
 
@@ -1319,6 +1492,10 @@ std::optional<std::size_t> MP4Container::find_sync_sample_index(TrackIndex track
                                 ", count=" + std::to_string(sample_count) + ")");
     if (!shared_index_)
         const_cast<MP4Container*>(this)->ensure_sync_index(track_index);
+    const bool all_sync =
+        shared_index_ ? shared_index_->all_sync[track_index] : all_samples_sync_[track_index];
+    if (all_sync)
+        return sample_index;
     const auto& indices =
         shared_index_ ? shared_index_->sync[track_index] : sync_indices_[track_index];
     const auto next = std::upper_bound(indices.begin(), indices.end(), sample_index);

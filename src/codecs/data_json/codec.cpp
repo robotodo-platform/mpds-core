@@ -87,9 +87,8 @@ void JsonDecoder::decode(EncodedDataSample sample) {
         throw std::logic_error("JSON decoder requires a decoder configuration");
     const auto& packet = *sample.packet;
     try {
-        const auto text = std::string(packet.data.begin(), packet.data.end());
         this->output_.push_back({
-            .value = Value{nlohmann::ordered_json::parse(text)},
+            .value = Value{nlohmann::ordered_json::parse(packet.data.begin(), packet.data.end())},
             .timestamp = packet.timestamp,
             .duration = packet.duration,
         });

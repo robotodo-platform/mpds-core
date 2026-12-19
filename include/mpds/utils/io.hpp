@@ -40,6 +40,9 @@ class DiskFile final : public FileIO {
     enum class Mode { Read, Create };
 
     explicit DiskFile(std::filesystem::path path, Mode mode = Mode::Read);
+    ~DiskFile() override;
+    DiskFile(const DiskFile&) = delete;
+    DiskFile& operator=(const DiskFile&) = delete;
 
     std::uint64_t size() const override;
     std::size_t read_at(std::uint64_t offset, std::span<std::uint8_t> out) override;
@@ -50,8 +53,12 @@ class DiskFile final : public FileIO {
   private:
     std::filesystem::path path_;
     bool writable_;
+#if defined(_WIN32)
     mutable std::mutex mutex_;
     mutable std::fstream stream_;
+#else
+    int fd_ = -1;
+#endif
 };
 
 } // namespace mpds::utils

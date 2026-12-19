@@ -22,7 +22,7 @@ constexpr std::string_view CodecUri = "https://robotodo-platform.github.io/mpds-
 struct ArrayRecord {
     std::string dtype;
     std::vector<std::int64_t> shape;
-    std::vector<std::uint8_t> data;
+    msgpack::type::raw_ref data;
 
     MSGPACK_DEFINE_ARRAY(dtype, shape, data);
 };
@@ -42,33 +42,40 @@ std::vector<std::uint8_t> serialize(const Tensor& tensor) {
     const auto shape = tensor.shape();
     const auto packed = tensor.to_buffer();
     const auto bytes = packed.bytes();
+    if (bytes.size() > std::numeric_limits<std::uint32_t>::max())
+        throw std::overflow_error("arraycodec payload exceeds MessagePack binary limit: " +
+                                  std::to_string(bytes.size()) + " bytes");
+
     const ArrayRecord record{
         .dtype = tensor.dtype().to_string(),
         .shape = {shape.begin(), shape.end()},
-        .data = {bytes.begin(), bytes.end()},
+        .data = {reinterpret_cast<const char*>(bytes.data()),
+                 static_cast<std::uint32_t>(bytes.size())},
     };
     MessagePackBuffer output;
+    output.bytes.reserve(bytes.size() + record.dtype.size() + shape.size() * 9 + 32);
     msgpack::pack(output, record);
     return std::move(output.bytes);
 }
 
-std::shared_ptr<const Tensor> deserialize(const std::vector<std::uint8_t>& payload) {
+std::shared_ptr<const Tensor> deserialize(std::vector<std::uint8_t> payload) {
+    auto owned = std::make_shared<std::vector<std::uint8_t>>(std::move(payload));
     msgpack::object_handle handle;
     std::size_t offset = 0;
     try {
         handle = msgpack::unpack(
-            reinterpret_cast<const char*>(payload.data()), payload.size(), offset,
+            reinterpret_cast<const char*>(owned->data()), owned->size(), offset,
             [](msgpack::type::object_type, std::size_t, void*) { return true; }, nullptr,
-            msgpack::unpack_limit(payload.size(), 0, payload.size(), payload.size(), 0, 2));
+            msgpack::unpack_limit(owned->size(), 0, owned->size(), owned->size(), 0, 2));
     } catch (const std::exception& error) {
         throw std::invalid_argument(std::string("invalid arraycodec MessagePack: ") + error.what());
     }
     const auto& object = handle.get();
-    if (offset != payload.size() || object.type != msgpack::type::ARRAY ||
+    if (offset != owned->size() || object.type != msgpack::type::ARRAY ||
         object.via.array.size != 3)
         throw std::invalid_argument(
             "arraycodec record must be [dtype, shape, binary data]: consumed=" +
-            std::to_string(offset) + "/" + std::to_string(payload.size()) +
+            std::to_string(offset) + "/" + std::to_string(owned->size()) +
             ", type=" + std::to_string(static_cast<int>(object.type)) +
             (object.type == msgpack::type::ARRAY
                  ? ", elements=" + std::to_string(object.via.array.size)
@@ -95,23 +102,38 @@ std::shared_ptr<const Tensor> deserialize(const std::vector<std::uint8_t>& paylo
     if (item && count > std::numeric_limits<std::size_t>::max() / item)
         throw std::overflow_error("arraycodec data length overflow: elements=" +
                                   std::to_string(count) + ", item_size=" + std::to_string(item));
-    if (record.data.size() != count * item)
+    if (record.data.size != count * item)
         throw std::invalid_argument(
             "arraycodec data length does not match dtype and shape: got " +
-            std::to_string(record.data.size()) + ", expected " + std::to_string(count * item) +
+            std::to_string(record.data.size) + ", expected " + std::to_string(count * item) +
             " (dtype=" + record.dtype + ")");
-    if (!dtype.descriptor.empty() &&
+
+    const bool needs_swap =
+        !dtype.descriptor.empty() &&
         (dtype.code == TensorDTypeCode::Int || dtype.code == TensorDTypeCode::UInt ||
-         dtype.code == TensorDTypeCode::Float || dtype.code == TensorDTypeCode::Complex)) {
+         dtype.code == TensorDTypeCode::Float || dtype.code == TensorDTypeCode::Complex);
+    if (record.data.size == 0) {
+        if (needs_swap) {
+            dtype.descriptor.clear();
+            dtype.itemsize = 0;
+        }
+        return Tensor::from_buffer(Buffer::from_vector({}), std::move(dtype),
+                                   std::move(record.shape));
+    }
+
+    const auto data_offset = static_cast<std::size_t>(
+        reinterpret_cast<const std::uint8_t*>(record.data.ptr) - owned->data());
+    if (needs_swap) {
         const std::size_t swap_unit =
             dtype.code == TensorDTypeCode::Complex ? item / 2 : item;
-        for (std::size_t pos = 0; pos < record.data.size(); pos += swap_unit)
-            std::reverse(record.data.begin() + pos, record.data.begin() + pos + swap_unit);
+        auto* ptr = owned->data() + data_offset;
+        for (std::size_t pos = 0; pos < record.data.size; pos += swap_unit)
+            std::reverse(ptr + pos, ptr + pos + swap_unit);
         dtype.descriptor.clear();
         dtype.itemsize = 0;
     }
-    return Tensor::from_buffer(Buffer::from_vector(std::move(record.data)), std::move(dtype),
-                               std::move(record.shape));
+    auto buf = Buffer::wrap(owned, owned->data() + data_offset, record.data.size, {});
+    return Tensor::from_buffer(std::move(buf), std::move(dtype), std::move(record.shape));
 }
 
 } // namespace
@@ -184,7 +206,7 @@ void ArrayCodecDecoder::decode(EncodedDataSample sample) {
     if (state_ != CodecState::Configured)
         throw std::logic_error("arraycodec decoder requires a configuration");
     auto& packet = *sample.packet;
-    output_.push_back({.value = Value{deserialize(packet.data)},
+    output_.push_back({.value = Value{deserialize(std::move(packet.data))},
                        .timestamp = packet.timestamp,
                        .duration = packet.duration});
 }

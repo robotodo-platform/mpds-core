@@ -779,7 +779,7 @@ constexpr const char* kPackU8Ptx = R"ptx(
 ) {
     .reg .pred %p<2>;
     .reg .b16 %rs<2>;
-    .reg .b32 %r<12>;
+    .reg .b32 %r<9>;
     .reg .b64 %rd<16>;
     ld.param.u64 %rd1, [p_dst];
     ld.param.u64 %rd2, [p_src];
@@ -794,17 +794,17 @@ constexpr const char* kPackU8Ptx = R"ptx(
     mov.u32 %r5, %ntid.x;
     mov.u32 %r6, %tid.x;
     mad.lo.u32 %r7, %r4, %r5, %r6;
-    mul.lo.u32 %r8, %r1, %r2;
-    mul.lo.u32 %r8, %r8, %r3;
-    setp.ge.u32 %p1, %r7, %r8;
+    setp.ge.u32 %p1, %r7, %r2;
     @%p1 bra DONE;
-    rem.u32 %r9, %r7, %r3;
-    div.u32 %r10, %r7, %r3;
-    rem.u32 %r11, %r10, %r2;
-    div.u32 %r10, %r10, %r2;
-    cvt.u64.u32 %rd7, %r10;
-    cvt.u64.u32 %rd8, %r11;
-    cvt.u64.u32 %rd9, %r9;
+    mov.u32 %r8, %ctaid.y;
+    setp.ge.u32 %p1, %r8, %r1;
+    @%p1 bra DONE;
+    mov.u32 %r4, %ctaid.z;
+    setp.ge.u32 %p1, %r4, %r3;
+    @%p1 bra DONE;
+    cvt.u64.u32 %rd7, %r8;
+    cvt.u64.u32 %rd8, %r7;
+    cvt.u64.u32 %rd9, %r4;
     mul.lo.s64 %rd10, %rd7, %rd4;
     mad.lo.s64 %rd10, %rd8, %rd5, %rd10;
     mad.lo.s64 %rd10, %rd9, %rd6, %rd10;
@@ -1015,16 +1015,15 @@ GstBuffer* wrap_image(const mpds::Image& image, [[maybe_unused]] CudaInput* cuda
                     std::int64_t s0 = p.s0, s1 = p.s1, s2 = p.s2;
                     void* params[] = {&dst_ptr, &src_ptr, &rows_u32, &cols_u32, &ch_u32,
                                       &dst_pitch, &s0, &s1, &s2};
-                    const auto total = static_cast<std::uint64_t>(rows_u32) * cols_u32 * ch_u32;
                     constexpr unsigned int block = 256;
-                    const auto grid = static_cast<unsigned int>((total + block - 1) / block);
+                    const auto grid_x = static_cast<unsigned int>((cols_u32 + block - 1) / block);
                     if (!gst_cuda_context_push(cuda_input->context)) {
                         gst_memory_unmap(memory, &dst_map);
                         gst_memory_unref(memory);
                         throw std::runtime_error("unable to push CUDA context for strided pack");
                     }
                     const CUresult launch_rc = cuLaunchKernel(
-                        fn, grid, 1, 1, block, 1, 1, 0, cu_stream, params, nullptr);
+                        fn, grid_x, rows_u32, ch_u32, block, 1, 1, 0, cu_stream, params, nullptr);
                     gst_cuda_context_pop(nullptr);
                     if (launch_rc != CUDA_SUCCESS) {
                         gst_memory_unmap(memory, &dst_map);
@@ -1290,6 +1289,12 @@ template <bool Encoding> class Pipeline {
     mutable std::mutex description_mutex;
     std::shared_ptr<GstCaps> negotiated_caps;
     std::optional<VideoConfig> output_config_;
+    std::shared_ptr<GstCaps> last_decoded_caps_;
+    GstVideoInfo last_decoded_info_{};
+    mpds::ImageFormat last_decoded_format_ = mpds::ImageFormat::RGB24;
+    std::optional<std::string> expected_input_format_;
+    std::optional<int> expected_input_width_;
+    std::optional<int> expected_input_height_;
     std::shared_ptr<utils::AsyncEvent> activity_ =
         std::make_shared<utils::AsyncEvent>();
 #ifdef MPDS_HAS_GSTREAMER_CUDA
@@ -1418,6 +1423,10 @@ template <bool Encoding> class Pipeline {
             output_config_.reset();
             negotiated_caps.reset();
         }
+        last_decoded_caps_.reset();
+        expected_input_format_.reset();
+        expected_input_width_.reset();
+        expected_input_height_.reset();
     }
 
     void check_bus() {
@@ -1645,6 +1654,16 @@ template <bool Encoding> class Pipeline {
             input_caps = std::shared_ptr<GstCaps>(build_caps(config.input_caps), gst_caps_unref);
             auto* caps = input_caps.get();
             sync_caps = gst_caps_ref(caps);
+            if constexpr (Encoding) {
+                const auto* s = gst_caps_get_structure(caps, 0);
+                if (const auto* fmt = gst_structure_get_string(s, "format"))
+                    expected_input_format_ = fmt;
+                int w = 0, h = 0;
+                if (gst_structure_get_int(s, "width", &w))
+                    expected_input_width_ = w;
+                if (gst_structure_get_int(s, "height", &h))
+                    expected_input_height_ = h;
+            }
             if (std::strcmp(gst_structure_get_name(gst_caps_get_structure(caps, 0)),
                             "video/x-raw") == 0) {
                 // Apply an explicit keyframe request on the input pad immediately
@@ -1721,7 +1740,6 @@ void submit(Input input) {
         // Validate the image's pixel layout. GStreamer handles the memory
         // domain from the native sample caps when it receives the sample.
         const char* expected_format = gst_pixel_format_name(image->format());
-        auto* caps = input_caps.get();
         if (auto* native = detail::native_image_sample(*image)) {
             auto* source_caps = gst_sample_get_caps(native);
             if (!source_caps || !gst_caps_is_fixed(source_caps))
@@ -1736,23 +1754,23 @@ void submit(Input input) {
                     std::to_string(image->width()) + "x" + std::to_string(image->height()) + " " +
                     expected_format);
         }
-        const auto* structure = gst_caps_get_structure(caps, 0);
-        const auto* declared_format = gst_structure_get_string(structure, "format");
-        if (!declared_format)
+        if (!expected_input_format_)
             throw std::invalid_argument("Image input requires an explicit raw-video format");
-        if (std::strcmp(declared_format, expected_format) != 0)
+        if (*expected_input_format_ != expected_format)
             throw std::invalid_argument("Image format does not match raw-video caps: got " +
                                         std::string(expected_format) + ", expected " +
-                                        std::string(declared_format));
-        int width = 0, height = 0;
-        if ((gst_structure_get_int(structure, "width", &width) &&
-             (width <= 0 || image->width() != static_cast<std::uint32_t>(width))) ||
-            (gst_structure_get_int(structure, "height", &height) &&
-             (height <= 0 || image->height() != static_cast<std::uint32_t>(height))))
-            throw std::invalid_argument("Image dimensions do not match raw-video caps: got " +
-                                        std::to_string(image->width()) + "x" +
-                                        std::to_string(image->height()) + ", expected " +
-                                        std::to_string(width) + "x" + std::to_string(height));
+                                        *expected_input_format_);
+        if ((expected_input_width_ &&
+             (*expected_input_width_ <= 0 ||
+              image->width() != static_cast<std::uint32_t>(*expected_input_width_))) ||
+            (expected_input_height_ &&
+             (*expected_input_height_ <= 0 ||
+              image->height() != static_cast<std::uint32_t>(*expected_input_height_))))
+            throw std::invalid_argument(
+                "Image dimensions do not match raw-video caps: got " +
+                std::to_string(image->width()) + "x" + std::to_string(image->height()) +
+                ", expected " + std::to_string(expected_input_width_.value_or(0)) + "x" +
+                std::to_string(expected_input_height_.value_or(0)));
     } else {
         bytes = &input.data;
         timestamp = input.timestamp;
@@ -1950,14 +1968,21 @@ drain_filtered(std::optional<utils::Fraction> min_pts) {
             continue;
         if constexpr (!Encoding) {
             auto* caps = gst_sample_get_caps(sample.get());
-            GstVideoInfo info{};
-            if (!caps || !gst_video_info_from_caps(&info, caps))
+            if (!caps)
                 throw std::runtime_error("decoded GStreamer frame has invalid video caps");
+            if (!last_decoded_caps_ || last_decoded_caps_.get() != caps) {
+                GstVideoInfo info{};
+                if (!gst_video_info_from_caps(&info, caps))
+                    throw std::runtime_error("decoded GStreamer frame has invalid video caps");
+                last_decoded_info_ = info;
+                last_decoded_format_ = image_pixel_format(GST_VIDEO_INFO_FORMAT(&info));
+                last_decoded_caps_ =
+                    std::shared_ptr<GstCaps>(gst_caps_ref(caps), &gst_caps_unref);
+            }
             auto retained =
                 std::shared_ptr<GstSample>(gst_sample_ref(sample.get()), &gst_sample_unref);
-            const auto format = GST_VIDEO_INFO_FORMAT(&info);
-            return VideoFrame{.image = std::make_shared<GStreamerImage>(std::move(retained), info,
-                                                                        image_pixel_format(format)),
+            return VideoFrame{.image = std::make_shared<GStreamerImage>(
+                                  std::move(retained), last_decoded_info_, last_decoded_format_),
                               .timestamp = *pts,
                               .duration = duration};
         } else {
@@ -3299,7 +3324,7 @@ std::unique_ptr<VideoEncoder> make_gstreamer_encoder_for_codec(
 }
 
 std::pair<int, int> default_framerate(std::optional<utils::Fraction> time_base) {
-    const auto tb = time_base.value_or(utils::Fraction(1, 1'000'000));
+    const auto tb = time_base.value_or(utils::Fraction(1, 1'000'000)).reduce();
     const auto num = tb.denominator();
     const auto den = tb.numerator();
     if (num > 0 && den > 0 && num <= INT_MAX && den <= INT_MAX && num >= den && num <= 240 * den)

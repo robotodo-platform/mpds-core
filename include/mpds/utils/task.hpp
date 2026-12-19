@@ -89,12 +89,14 @@ class TaskPromiseBase {
   public:
     std::exception_ptr error;
     std::coroutine_handle<> continuation;
-    std::shared_ptr<ExecutionGate> gate = std::make_shared<ExecutionGate>();
+    std::shared_ptr<ExecutionGate> gate;
     std::mutex mutex;
     std::condition_variable completed_cv;
     bool completed = false;
 
-    std::shared_ptr<ExecutionGate> execution_gate() const {
+    std::shared_ptr<ExecutionGate> execution_gate() {
+        if (!gate)
+            gate = std::make_shared<ExecutionGate>();
         return gate;
     }
 
@@ -205,9 +207,12 @@ template <class T> class Task {
     ~Task() {
         if (handle_) {
             // Keep the gate alive until after the lock guard releases it.
-            auto gate = handle_.promise().gate;
-            std::lock_guard lock(*gate);
-            handle_.destroy();
+            if (auto gate = handle_.promise().gate) {
+                std::lock_guard lock(*gate);
+                handle_.destroy();
+            } else {
+                handle_.destroy();
+            }
         }
     }
 
@@ -225,12 +230,18 @@ template <class T> class Task {
             return std::noop_coroutine();
         if constexpr (requires(P& p) { p.execution_gate(); })
             promise.gate = parent.promise().execution_gate();
+        else
+            (void)promise.execution_gate();
         return handle_;
     }
 
     T await_resume() {
-        std::lock_guard lock(*handle_.promise().gate);
         auto& p = handle_.promise();
+        if (auto gate = p.gate) {
+            std::lock_guard lock(*gate);
+            p.rethrow();
+            return std::move(*p.result);
+        }
         p.rethrow();
         return std::move(*p.result);
     }
@@ -242,7 +253,7 @@ template <class T> class Task {
 
     void start() {
         if (!std::exchange(started_, true)) {
-            auto gate = handle_.promise().gate;
+            auto gate = handle_.promise().execution_gate();
             std::lock_guard lock(*gate);
             handle_.resume();
         }
@@ -287,9 +298,12 @@ template <> class Task<void> {
     ~Task() {
         if (handle_) {
             // Keep the gate alive until after the lock guard releases it.
-            auto gate = handle_.promise().gate;
-            std::lock_guard lock(*gate);
-            handle_.destroy();
+            if (auto gate = handle_.promise().gate) {
+                std::lock_guard lock(*gate);
+                handle_.destroy();
+            } else {
+                handle_.destroy();
+            }
         }
     }
 
@@ -307,12 +321,19 @@ template <> class Task<void> {
             return std::noop_coroutine();
         if constexpr (requires(P& p) { p.execution_gate(); })
             promise.gate = parent.promise().execution_gate();
+        else
+            (void)promise.execution_gate();
         return handle_;
     }
 
     void await_resume() {
-        std::lock_guard lock(*handle_.promise().gate);
-        handle_.promise().rethrow();
+        auto& p = handle_.promise();
+        if (auto gate = p.gate) {
+            std::lock_guard lock(*gate);
+            p.rethrow();
+            return;
+        }
+        p.rethrow();
     }
 
     bool ready() const {
@@ -322,7 +343,7 @@ template <> class Task<void> {
 
     void start() {
         if (!std::exchange(started_, true)) {
-            auto gate = handle_.promise().gate;
+            auto gate = handle_.promise().execution_gate();
             std::lock_guard lock(*gate);
             handle_.resume();
         }

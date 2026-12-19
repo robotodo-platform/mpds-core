@@ -116,13 +116,25 @@ void test_main(int, char**) {
         assert(observed_selected == expected_selected);
         std::map<std::string, Timestamp> expected_min;
         std::map<std::string, Timestamp> expected_max;
+        std::map<std::string, std::size_t> expected_count;
+        if (selection.keys) {
+            for (const auto& k : *selection.keys)
+                expected_count.emplace(k, 0);
+        } else {
+            for (const auto& [k, _] : reader->spec().columns)
+                expected_count.emplace(k, 0);
+        }
         for (const auto& [key, coords] : expected_selected) {
             expected_min.emplace(key, coords.front());
             expected_max.emplace(key, coords.back());
+            expected_count[key] = coords.size();
         }
+        assert(reader->count(selection) == expected_count);
         assert(reader->min_coord(selection) == expected_min);
         assert(reader->max_coord(selection) == expected_max);
     }
+    assert((reader->count() == std::map<std::string, std::size_t>{
+                {"sample_image", 3}, {"sample_object", 2}, {"sample_tensor", 2}}));
     assert((reader->min_coord() == std::map<std::string, Timestamp>{
                 {"sample_image", Timestamp(0, 25)},
                 {"sample_object", Timestamp(0, 25)},
@@ -144,10 +156,12 @@ void test_main(int, char**) {
     assert((reader->max_coord({.coords = Interval{std::nullopt, Timestamp(0, 25), true, false}})
                 .empty()));
     rejects([&] { reader->read_coords({.keys = std::vector<std::string>{"missing"}}); });
+    rejects([&] { reader->count({.keys = std::vector<std::string>{"missing"}}); });
     rejects([&] { reader->min_coord({.keys = std::vector<std::string>{"missing"}}); });
     rejects([&] { reader->max_coord({.keys = std::vector<std::string>{"missing"}}); });
     reader->close().get();
     rejects([&] { reader->read_samples(); });
+    rejects([&] { reader->count(); });
     rejects([&] { reader->min_coord(); });
     rejects([&] { reader->max_coord(); });
 
@@ -160,6 +174,7 @@ void test_main(int, char**) {
         auto r = open_dataset(storage);
         assert(r->spec().serialize() == empty_schema.serialize());
         assert(!r->read_coords().next().get());
+        assert(r->count().empty());
         assert(r->min_coord().empty());
         assert(r->max_coord().empty());
         assert(!r->userdata());
